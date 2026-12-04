@@ -70,6 +70,7 @@ impl CommandStore {
         if c_command.id.is_empty() {
             c_command.id = uuid::Uuid::new_v4().to_string();
         }
+        c_command.command = normalize_command_newlines(&c_command.command);
         validate(&c_command)?;
         c_command.group = normalize_group(&c_command.group).to_owned();
         let mut z_cache = self
@@ -243,6 +244,7 @@ impl CommandStore {
         for mut z_command in z_import.commands {
             z_command.id = uuid::Uuid::new_v4().to_string();
             z_command.group = normalize_group(&z_command.group).to_owned();
+            z_command.command = normalize_command_newlines(&z_command.command);
             // 先校验再改动分组表: 跳过的命令不能留下非法或多余的分组, 否则整份配置下次加载会校验失败.
             let l_duplicate = z_next.commands.iter().any(|c| c.group == z_command.group && c.name == z_command.name && c.command == z_command.command);
             let l_group_ready = z_next.groups.contains(&z_command.group) || z_next.groups.len() < MAX_GROUPS;
@@ -351,5 +353,22 @@ fn normalize_group(c_name: &str) -> &str {
         DEFAULT_GROUP
     } else {
         c_name
+    }
+}
+
+// 统一命令内容换行为 LF, 避免 Windows 粘贴或导入的 CRLF 发往 Linux Shell 报 $'\r' 或双回车.
+pub(crate) fn normalize_command_newlines(c_command: &str) -> String {
+    c_command.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_command_newlines;
+
+    #[test]
+    fn normalize_command_newlines_converts_crlf_and_cr() {
+        assert_eq!(normalize_command_newlines("echo a\r\necho b\r\n"), "echo a\necho b\n");
+        assert_eq!(normalize_command_newlines("echo a\recho b\n"), "echo a\necho b\n");
+        assert_eq!(normalize_command_newlines("ls -la"), "ls -la");
     }
 }

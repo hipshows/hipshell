@@ -33,6 +33,8 @@ impl SessionViews {
         c_ui.set_active_error(SharedString::default());
         c_ui.set_active_error_detail(SharedString::default());
         c_ui.set_active_dropped(false);
+        c_ui.set_active_reconnecting(false);
+        c_ui.set_active_reconnect_text(SharedString::default());
         c_ui.set_active_latency_ms(-1);
         c_ui.set_peer_status(
             if z_row.as_ref().is_some_and(|c| c.empty) { crate::i18n::t("快速连接", "Quick Connect") } else { "" }.into(),
@@ -75,6 +77,8 @@ impl SessionViews {
             if c_discard {
                 z_view.files = ModelRc::default();
                 z_view.directory_tree = ModelRc::default();
+                z_view.terminal_scroll_offset = 0;
+                z_view.terminal_history_base = None;
             }
             z_view.remote_listed_session = SharedString::default();
             z_view.remote_ready = false;
@@ -93,6 +97,7 @@ struct SessionView {
     terminal_display_rows: i32,
     terminal_wrapped_rows: ModelRc<i32>,
     terminal_history_lines: i32,
+    terminal_history_base: Option<u64>,
     terminal_view_offset: i32,
     cursor_row: i32,
     cursor_col: i32,
@@ -118,6 +123,7 @@ struct SessionView {
     tree_scroll_y: f32,
     network_interface_name: SharedString,
     network_interface_index: i32,
+    saved_command_id: SharedString,
     command_text: SharedString,
 }
 
@@ -130,6 +136,7 @@ impl SessionView {
             terminal_display_rows: c_ui.get_terminal_display_rows(),
             terminal_wrapped_rows: c_ui.get_terminal_wrapped_rows(),
             terminal_history_lines: c_ui.get_terminal_history_lines(),
+            terminal_history_base: crate::ui::rendered_history_base(),
             terminal_view_offset: c_ui.get_terminal_view_offset(),
             cursor_row: c_ui.get_cursor_row(),
             cursor_col: c_ui.get_cursor_col(),
@@ -160,6 +167,7 @@ impl SessionView {
             tree_scroll_y: c_ui.get_tree_scroll_y(),
             network_interface_name: c_ui.get_network_interface_name(),
             network_interface_index: c_ui.get_network_interface_index(),
+            saved_command_id: c_ui.get_saved_command_id(),
             command_text: c_ui.get_command_text(),
         }
     }
@@ -170,6 +178,7 @@ impl SessionView {
         c_ui.set_terminal_display_rows(self.terminal_display_rows);
         c_ui.set_terminal_wrapped_rows(self.terminal_wrapped_rows.clone());
         c_ui.set_terminal_history_lines(self.terminal_history_lines);
+        crate::ui::set_rendered_history_base(self.terminal_history_base);
         c_ui.set_terminal_view_offset(self.terminal_view_offset);
         c_ui.set_cursor_row(self.cursor_row);
         c_ui.set_cursor_col(self.cursor_col);
@@ -204,6 +213,7 @@ impl SessionView {
         c_ui.set_tree_scroll_y(self.tree_scroll_y);
         c_ui.set_network_interface_name(self.network_interface_name.clone());
         c_ui.set_network_interface_index(self.network_interface_index);
+        c_ui.set_saved_command_id(self.saved_command_id.clone());
         c_ui.set_command_text(self.command_text.clone());
     }
 }

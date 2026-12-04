@@ -18,7 +18,7 @@ use std::{
     io::SeekFrom,
     path::{Path, PathBuf},
     // 锁中毒只在持锁线程 panic 后出现, 数据仍可用, 统一直接取回而不逐处转换为错误.
-    sync::{Arc, Mutex, PoisonError, Weak, atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering}},
+    sync::{Arc, Mutex, PoisonError, Weak, atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -47,14 +47,19 @@ const UPLOAD_WINDOW: usize = 48;
 const UPLOAD_MAIN_WINDOW: usize = 16;
 // 留足 SFTP 写头与长句柄余量, 常见的 32 KiB SSH 通道包无需拆分.
 const UPLOAD_CHUNK: usize = 32 * 1024 - 256;
-// 下载使用与上传相同的 RawSftpSession 精确滑窗: 单块留出 13 字节 SFTP DATA 头, 匹配 32 KiB SSH 包且避免短读清空整条流水线.
-const DOWNLOAD_WINDOW: usize = 96;
-const DOWNLOAD_MAIN_WINDOW: usize = 24;
+// 下载使用与上传相同的 RawSftpSession 精确滑窗: 默认 32 KiB 匹配老服务器, 支持 limits@openssh.com 时最高协商到 64 KiB (2 个 32 KiB SSH 包), 避免大块队头阻塞与突发.
 const DOWNLOAD_CHUNK: usize = 32 * 1024 - 128;
+const DOWNLOAD_MAX_NEGOTIATED_CHUNK: usize = 64 * 1024 - 128;
+// 独立连接与主连接下载在途字节预算: 独立连接 3 MiB (适配高 RTT 代理 BDP 同时避免灌满代理缓冲触发 TCP 锯齿震荡), 主连接 1 MiB (低于 2 MiB 主通道窗口).
+const DOWNLOAD_DEDICATED_INFLIGHT_BYTES: usize = 3 * 1024 * 1024;
+const DOWNLOAD_MAIN_INFLIGHT_BYTES: usize = 1024 * 1024;
+// 文件夹内小文件受控并发阈值与并发度: 复用同条独立连接多通道并行, 消除高 RTT 代理下逐个文件串行往返放大.
+const DIR_SMALL_FILE_LIMIT: u64 = 1024 * 1024;
+const DIR_SMALL_FILE_CONCURRENCY: usize = 3;
 // 上传下载自适应爬升的起始并发块数: 既能 1-2 个 RTT 拉满高速线路, 又能避免极慢线路起步即堆积大量在途请求.
 const TRANSFER_INITIAL_WINDOW: usize = 8;
 const TRANSFER_SPEED_SAMPLE: Duration = Duration::from_millis(250);
-const TRANSFER_SPEED_WINDOW: Duration = Duration::from_secs(1);
+const TRANSFER_SPEED_WINDOW: Duration = Duration::from_secs(2);
 const TRANSFER_STALL: Duration = Duration::from_secs(60);
 const SSH_IO_TIMEOUT: Duration = Duration::from_secs(180);
 // 传输遇到网络错误时连续自动重连续传的次数上限 (有新进度即重新计数).
@@ -62,8 +67,9 @@ const TRANSFER_RETRIES: u32 = 10;
 // 传输用完的 SFTP 会话最多留这么久、这么多个 (与最大同时传输数一致); 过期的不再复用, 服务器也可能已回收.
 const TRANSFER_IDLE: Duration = Duration::from_secs(60);
 const TRANSFER_IDLE_MAX: usize = 16;
-// 独立传输连接连续未收到数据的探活阈值 (毫秒): 高于 15 秒底层保活间隔, 避免选文件或短暂停顿后多一次 ping 往返.
+// 独立传输连接连续未收到数据的探活阈值 (毫秒): 直连 30 秒, 代理链路收紧至 12 秒以尽早识破代理静默掐线.
 const TRANSFER_IDLE_PROBE_MS: u64 = 30_000;
+const TRANSFER_PROXY_IDLE_PROBE_MS: u64 = 12_000;
 // 已结束任务保留的输出合计上限; 超出后从最早的任务开始释放输出, 任务记录保留.
 const TASK_OUTPUT_BUDGET: usize = 32 * 1024 * 1024;
 // 所有终端历史合计的内存预算 (每个字符格约 32 字节); 新终端的历史行数在设置值和剩余预算间取小, 至少 1000 行.
@@ -79,6 +85,95 @@ const MAX_LIST_NAME_BYTES: usize = 2 * 1024 * 1024;
 // 一次删除的项数上限, 与单个目录列出的条目上限一致.
 const MAX_DELETE_ITEMS: usize = MAX_LIST_ENTRIES;
 const MAX_MONITOR_HISTORY: usize = 120;
+// 意外断线后的有限自动重连次数与基础退避序列 (毫秒): 1.5s -> 3s -> 6s -> 12s -> 24s, 叠加 ±25% 随机抖动.
+const AUTO_RECONNECT_MAX_ATTEMPTS: u32 = 5;
+const AUTO_RECONNECT_BASE_DELAYS_MS: [u64; 5] = [1_500, 3_000, 6_000, 12_000, 24_000];
+// 自动重连产生的新会话稳定在线满 30 秒后, 连续短命自动重连计数清零.
+const AUTO_RECONNECT_STABLE_SECS: u64 = 30;
+// 纯 SSH 协议握手 (KEX + banner) 的网络超时上限, 不包含等待用户确认主机指纹的 120 秒.
+const SSH_HANDSHAKE_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+const SSH_HANDSHAKE_TOTAL_CAP: Duration = Duration::from_secs(180);
+
+// 终端单元格原始色彩: 保留默认色、ANSI 256 索引色与 24 位真彩色语义, 供桌面界面按深浅主题实时映射.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalColor {
+    Default,
+    Ansi(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl From<vt100::Color> for TerminalColor {
+    fn from(c_color: vt100::Color) -> Self {
+        match c_color {
+            vt100::Color::Default => Self::Default,
+            vt100::Color::Idx(i) => Self::Ansi(i),
+            vt100::Color::Rgb(r, g, b) => Self::Rgb(r, g, b),
+        }
+    }
+}
+
+// 强类型终端文本片段: 供同进程桌面界面直接读取渲染, 避免每帧 JSON 序列化与颜色字符串解析开销.
+// inverse 为 true 时 fg/bg 已完成前背景交换; fg_default/bg_default 同步标明交换后是否跟随主题默认色.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalRunData {
+    pub row: i32,
+    pub col: u16,
+    pub cells: u16,
+    pub text: String,
+    pub fg: TerminalColor,
+    pub bg: TerminalColor,
+    pub fg_default: bool,
+    pub bg_default: bool,
+    pub bold: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub dim: bool,
+    pub italic: bool,
+}
+
+// 强类型终端帧快照: unchanged 为 true 时仍携带当前最新尺寸、历史行数、备用屏状态、输入模式、剪贴板与 OSC 7 目录.
+#[derive(Clone, Debug)]
+pub struct TerminalView {
+    pub unchanged: bool,
+    pub seq: u64,
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub alternate_screen: bool,
+    pub bracketed_paste: bool,
+    pub application_cursor: bool,
+    pub hide_cursor: bool,
+    pub modified_keys: u8,
+    pub cursor_shape: u8,
+    pub mouse: u8,
+    pub mouse_tracking: u8,
+    pub history_lines: usize,
+    // 累计已滚入历史的总行数 (当前历史行数 + 缓冲满后顶部淘汰行数), 用于前后端精确对齐冻结画面与选区行差.
+    pub history_base: u64,
+    pub scroll_offset: usize,
+    pub text: String,
+    pub wrapped: Vec<u16>,
+    pub runs: Vec<TerminalRunData>,
+    pub clipboard: Option<String>,
+    pub cwd: Option<String>,
+}
+
+// 终端网格选区单行高亮范围 (视口 0-based 行列坐标).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSelectionSpan {
+    pub row: i32,
+    pub col: i32,
+    pub cells: i32,
+}
+
+// 基于 vt100::Screen 真实单元格计算的精确选区结果.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub spans: Vec<TerminalSelectionSpan>,
+    pub text: String,
+    pub truncated: bool,
+}
 
 pub struct Backend {
     store: Arc<ConfigStore>,
@@ -86,6 +181,8 @@ pub struct Backend {
     state: Mutex<State>,
     // 目录请求和补全标识共用全局序号, 标签重连后旧标识也不会重复.
     list_seq: AtomicU64,
+    // 全局单调递增会话代次, 即使同毫秒重连也能严格区分新旧会话.
+    session_link_seq: AtomicU64,
     // 传输与独立命令分开限流, 两个大文件传输不会挡住命令执行.
     transfer_slots: TransferSlots,
     command_slots: Arc<Semaphore>,
@@ -140,6 +237,8 @@ impl Drop for TransferSlot<'_> {
 struct State {
     sessions: HashMap<String, Arc<LiveSession>>,
     tabs: Vec<ConnectionTab>,
+    // 正在执行手动重连的标签集合: 在全局状态锁内占坑, 防止双击或用户与 MCP 并发重入重连.
+    reconnecting_tabs: HashSet<String>,
     tasks: HashMap<String, Arc<Mutex<Task>>>,
     active_session_id: Option<String>,
     // 监控侧栏是否展开: 与 active_session_id/sessions 共用同一把 state 锁, 避免启停竞态泄漏后台监控任务.
@@ -150,6 +249,15 @@ struct State {
     // 最近的 MCP 操作: (方法, 客户端, 摘要, 是否成功, 时间), 新的在前.
     // MCP 最近操作: (方法, 客户端, 对象, 成功, 时间, 执行内容, 失败原因); 内容与原因各限 500 字.
     mcp_activity: VecDeque<(String, String, String, bool, u64, String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct AutoReconnectState {
+    active: bool,
+    attempt: u32,
+    max_attempts: u32,
+    next_retry_at_ms: Option<u64>,
+    last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -170,8 +278,10 @@ struct LiveSession {
     file_details: Mutex<Option<FileDetailsTask>>,
     // 本终端历史按预算分配的字节数 (行数 x 列数 x 每格约 32 字节), 各终端合计用于新终端的额度计算.
     history_bytes: std::sync::atomic::AtomicUsize,
-    // 传输专用 SSH 连接 (按需建立, 会话内复用), 以及上次建立失败的时间和原因; 失败后一段时间内直接用主连接.
-    transfer: tokio::sync::Mutex<(Option<SshLink>, Option<(Instant, String)>)>,
+    // 传输专用 SSH 连接 (按需建立, 会话内复用), 以及上次建立失败的 (冷却截止时间, 原因, 连续失败次数); 失败后阶梯冷却.
+    transfer: tokio::sync::Mutex<(Option<SshLink>, Option<(Instant, String, u32)>)>,
+    // 通过 limits@openssh.com 协商出的安全下载块大小缓存, 会话内仅探测一次.
+    sftp_download_chunk: Mutex<Option<usize>>,
     // 主连接认证成功后可重用的凭据, 只驻留内存.
     transfer_auth: Mutex<Option<TransferAuth>>,
     // 独立连接上成功传完的 SFTP 会话 (上传与下载统一复用 RawSftpSession), 下一个文件直接复用, 省去开通道、启动和初始化的往返.
@@ -213,10 +323,25 @@ struct LiveSession {
     // 远端已明确返回无 /proc (退出码 42), 再次展开侧栏时不重复拉起脚本.
     monitor_unsupported: AtomicBool,
     trust: Mutex<Option<TrustPrompt>>,
+    // 正在等待用户确认主机指纹弹窗: 握手网络超时计时在此期间暂停, 不因人工思考触发误超时.
+    trust_waiting: AtomicBool,
     // 待回答的认证请求: (随机请求标识, 提示, 回答通道). 三者放在一起: 状态快照拿到的提示与标识一定属于同一轮,
     // 界面带回标识在同一把锁内核对并取走, 迟到或重复的回答不会交给下一轮.
     auth_answers: Mutex<Option<(String, Vec<AuthPrompt>, oneshot::Sender<Vec<String>>)>>,
     connect_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    // 会话主动关闭广播: 唤醒正在建连或探活的传输连接任务立即中止, 避免关闭后残留后台建连.
+    closed_notify: Arc<Notify>,
+    // 断线收尾只执行一次: run_shell 与 watch_connection 竞态发现断连时避免重复收尾或拉起两个自动重连任务.
+    drop_handled: AtomicBool,
+    // 本会话是否请求过交互终端 (非仅文件模式): 自动重连成功后据此决定是否自动恢复终端.
+    had_shell: AtomicBool,
+    // 断线自动重连的进度状态与取消信号.
+    reconnect_state: Mutex<AutoReconnectState>,
+    reconnect_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    // 本会话已累计经历的连续短命自动重连次数 (手动新建/重连为 0, 稳定在线满 30 秒后在下一次断线时清零).
+    auto_reconnect_streak: u32,
+    // OSC 7 上报的远端当前工作目录镜像: state_json 无须争抢 terminal 锁即可读取.
+    cwd: Mutex<Option<String>>,
     lease: Mutex<Option<Lease>>,
     last_user_input: Mutex<Option<Instant>>,
     // 终端输入行状态: (用户输入未回车的字符数, 正处于括号粘贴中, 上一块末尾未完的控制序列).
@@ -258,11 +383,16 @@ impl SshLink {
     }
 
     fn transfer_idle(&self) -> bool {
-        mono_ms().saturating_sub(self.state.last_rx_mono()) >= TRANSFER_IDLE_PROBE_MS
+        let z_limit = if self.state.via_proxy() {
+            TRANSFER_PROXY_IDLE_PROBE_MS
+        } else {
+            TRANSFER_IDLE_PROBE_MS
+        };
+        mono_ms().saturating_sub(self.state.last_rx_mono()) >= z_limit
     }
 
     async fn probe_transfer(&self) -> bool {
-        if stale_opens(self.key(), Duration::from_secs(30)) != 0 || !ssh_ping(&self.handle, 10).await {
+        if stale_opens(self.key(), Duration::from_secs(30)) != 0 || !ssh_ping(&self.handle, 6).await {
             return false;
         }
         self.state.mark_pong();
@@ -400,6 +530,24 @@ impl SshLinkState {
         self.diag.lock().unwrap_or_else(PoisonError::into_inner).error.is_some()
     }
 
+    fn via_proxy(&self) -> bool {
+        self.diag.lock().unwrap_or_else(PoisonError::into_inner).via_proxy
+    }
+
+    fn has_authenticated(&self) -> bool {
+        self.diag.lock().unwrap_or_else(PoisonError::into_inner).connected_mono != 0
+    }
+
+    // 返回自本次认证上线以来已存活的毫秒数; 尚未认证返回 0.
+    fn uptime_ms(&self) -> u64 {
+        let z_connected = self.diag.lock().unwrap_or_else(PoisonError::into_inner).connected_mono;
+        if z_connected == 0 {
+            0
+        } else {
+            mono_ms().saturating_sub(z_connected)
+        }
+    }
+
     fn error(&self) -> Option<String> {
         self.diag.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
     }
@@ -446,8 +594,64 @@ struct SshHandler {
     session: Weak<LiveSession>,
     store: Arc<ConfigStore>,
     link: Arc<SshLinkState>,
+    // 建连时固化的目标名称快照: 即使自动重连后旧会话 Weak 失效, 断连日志仍保留真实目标名.
+    target: String,
     // 传输专用连接: 只接受主连接已确认的主机指纹.
     transfer: bool,
+    // 自动重连等无需弹窗场景直接携带已确认指纹, 避免旧会话释放后重协商找不到指纹.
+    confirmed_fingerprint: Option<String>,
+    // 自动重连期间检测到主机指纹不一致时置位, 立即永久停止自动重连.
+    host_key_mismatch: Option<Arc<AtomicBool>>,
+}
+
+// 统一格式化断连日志与探活使用的连接目标名称.
+fn connection_target(c_conn: &Connection) -> String {
+    format!("{} ({}:{})", c_conn.name, c_conn.host, c_conn.port)
+}
+
+// 断开会话的返回结果: 区分“仅限离线时因在线跳过”与“实际摘除的当前会话 (用于同标签重连平滑移交终端)”.
+enum DisconnectOutcome {
+    Skipped,
+    Disconnected(Option<Arc<LiveSession>>),
+}
+
+// 3 路小文件并发批状态协调: 只要仍有健康在途子任务, 单文件重试不把共享任务覆盖为 retrying/preparing.
+#[derive(Default)]
+struct ParallelBatchSync {
+    active: AtomicUsize,
+    retrying: AtomicUsize,
+}
+
+impl ParallelBatchSync {
+    fn enter_worker(self: &Arc<Self>) -> ParallelBatchGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        ParallelBatchGuard { sync: self.clone(), retrying: false }
+    }
+
+    fn enter_retry(self: &Arc<Self>) -> ParallelBatchGuard {
+        self.retrying.fetch_add(1, Ordering::AcqRel);
+        ParallelBatchGuard { sync: self.clone(), retrying: true }
+    }
+
+    fn all_retrying(&self) -> bool {
+        let z_active = self.active.load(Ordering::Acquire);
+        z_active > 0 && self.retrying.load(Ordering::Acquire) >= z_active
+    }
+}
+
+struct ParallelBatchGuard {
+    sync: Arc<ParallelBatchSync>,
+    retrying: bool,
+}
+
+impl Drop for ParallelBatchGuard {
+    fn drop(&mut self) {
+        if self.retrying {
+            self.sync.retrying.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            self.sync.active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 struct TerminalInput {
     data: Vec<u8>,
@@ -548,8 +752,22 @@ struct MonitorHistory {
     rx_bytes_per_sec: VecDeque<u64>,
     tx_bytes_per_sec: VecDeque<u64>,
 }
+// 追踪普通屏历史缓冲区顶部累计被淘汰 (含 CSI 3 J 清空) 的行数, 与 scrollback_len 组成单调累计滚出行基址.
+#[derive(Default)]
+struct ScrollTracker {
+    evicted: u64,
+}
+
+impl vt100::Callbacks for ScrollTracker {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, c_alternate_screen: bool) {
+        if !c_alternate_screen {
+            self.evicted = self.evicted.saturating_add(1);
+        }
+    }
+}
+
 struct Terminal {
-    parser: vt100::Parser,
+    parser: vt100::Parser<ScrollTracker>,
     // 本终端保留的历史行数, 重新打开终端时沿用.
     scrollback: usize,
     seq: u64,
@@ -565,6 +783,8 @@ struct Terminal {
     sync_since: Option<Instant>,
     osc: Vec<u8>,
     clipboard: Option<String>,
+    // 远端 Shell 通过 OSC 7 上报的当前工作目录 (已做百分号解码与安全校验).
+    cwd: Option<String>,
     // 解析器出错后已重建 (见 recover), 读取循环据此请求远端重绘一次.
     recovered: bool,
 }
@@ -578,6 +798,36 @@ enum TerminalFilter {
     OscEscape,
 }
 impl Terminal {
+    fn new(c_rows: u16, c_cols: u16, c_scrollback: usize) -> Self {
+        Self {
+            parser: vt100::Parser::new_with_callbacks(
+                non_zero(c_rows),
+                non_zero(c_cols),
+                c_scrollback,
+                ScrollTracker::default(),
+            ),
+            scrollback: c_scrollback,
+            // 同一标签重连会沿用会话 ID, 序号从时间戳开始, 界面不会把新终端误判为未变化.
+            seq: epoch_ms(),
+            filter: TerminalFilter::default(),
+            decoded: Vec::with_capacity(MAX_TERMINAL_DECODED_CHUNK),
+            csi: Vec::with_capacity(64),
+            modified_keys: 0,
+            kitty_keys: Default::default(),
+            cursor_shape: 0,
+            sync_since: None,
+            osc: Vec::new(),
+            clipboard: None,
+            cwd: None,
+            recovered: false,
+        }
+    }
+
+    // 同标签重连移交原终端历史时用来占位的最小空壳, 不占内存预算.
+    fn empty() -> Self {
+        Self::new(1, 1, 0)
+    }
+
     // vt100 0.16 在宽字符 (如中文) 贴近行尾、尺寸变化与插删、滚动区域等序列组合时会数组越界 panic (0.18 已修复).
     // panic 若发生在读取循环持画面锁期间: 读取任务随之结束、画面锁中毒, 终端从此不再更新, 输入通道也关闭.
     // 因此解析和改尺寸仍隔离 panic 作为防御, 出错时按当前画面重建解析器 (见 recover), 终端继续工作.
@@ -590,7 +840,12 @@ impl Terminal {
     }
 
     fn resize(&mut self, c_rows: u16, c_cols: u16) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.parser.screen_mut().set_size(non_zero(c_rows), non_zero(c_cols)))).is_err() {
+        // 使用 parser.set_size 确保缩高导致历史顶行淘汰时同样触发 on_scroll 计数.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.parser.set_size(non_zero(c_rows), non_zero(c_cols))
+        }))
+        .is_err()
+        {
             self.recover(c_rows, c_cols);
         }
         self.seq = self.seq.wrapping_add(1);
@@ -604,7 +859,12 @@ impl Terminal {
             let l_screen = self.parser.screen();
             (l_screen.alternate_screen(), l_screen.contents_formatted(), l_screen.input_mode_formatted())
         }));
-        self.parser = vt100::Parser::new(non_zero(c_rows), non_zero(c_cols), self.scrollback);
+        self.parser = vt100::Parser::new_with_callbacks(
+            non_zero(c_rows),
+            non_zero(c_cols),
+            self.scrollback,
+            ScrollTracker::default(),
+        );
         if let Ok((l_alternate, l_contents, l_modes)) = z_saved {
             let l_restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if l_alternate {
@@ -614,7 +874,12 @@ impl Terminal {
                 self.parser.process(l_modes.as_bytes());
             }));
             if l_restored.is_err() {
-                self.parser = vt100::Parser::new(non_zero(c_rows), non_zero(c_cols), self.scrollback);
+                self.parser = vt100::Parser::new_with_callbacks(
+                    non_zero(c_rows),
+                    non_zero(c_cols),
+                    self.scrollback,
+                    ScrollTracker::default(),
+                );
             }
         }
         self.filter = TerminalFilter::default();
@@ -727,8 +992,11 @@ impl Terminal {
                     self.filter = TerminalFilter::OscEscape;
                 }
                 TerminalFilter::Osc => {
-                    // 只保留 OSC 52 写剪贴板请求, 其他 OSC 不累积内容.
-                    if self.osc.len() < 3 || (self.osc.starts_with(b"52;") && self.osc.len() <= MAX_OUTPUT.div_ceil(3) * 4 + 32) {
+                    // 仅保留 OSC 52 (写剪贴板) 与 OSC 7 (当前工作目录), 其他 OSC 不累积内容.
+                    if self.osc.len() < 3
+                        || (self.osc.starts_with(b"52;") && self.osc.len() <= MAX_OUTPUT.div_ceil(3) * 4 + 32)
+                        || (self.osc.starts_with(b"7;") && self.osc.len() <= 4096 + 128)
+                    {
                         self.osc.push(byte);
                     }
                 }
@@ -812,6 +1080,10 @@ impl Terminal {
                         }
                     }
                 }
+            } else if let Some(z_payload) = self.osc.strip_prefix(b"7;") {
+                if let Some(z_cwd) = parse_osc7_cwd(z_payload) {
+                    self.cwd = Some(z_cwd);
+                }
             }
         }
         self.osc.clear();
@@ -839,20 +1111,118 @@ impl Terminal {
         self.modified_keys | if self.kitty_keys[z_screen].last().is_some_and(|c| *c & 1 != 0) { 4 } else { 0 }
     }
 
-    // 画面未变或只取事件 (翻看历史、拖选) 时的结果: 仍带上按键编码所需的输入模式, 回到底部后的第一次输入按最新模式编码.
+    fn history_lines(&self) -> usize {
+        self.parser.screen().scrollback_len().min(MAX_SCROLLBACK)
+    }
+
+    // 累计已滚入历史的总行数 (顶部已淘汰行数 + 当前保留的历史行数).
+    // 缓冲未满时随 history_lines 增长, 缓冲满淘汰旧行时随 evicted 增长, 始终精确反映滚出行数变化.
+    fn history_base(&self) -> u64 {
+        self.parser
+            .callbacks()
+            .evicted
+            .saturating_add(self.history_lines() as u64)
+    }
+
+    // 按前端冻结帧对应的 history_base 补偿后台新增输出造成的滚动行差, 计算当前应读取的真实 scrollback 偏移.
+    fn effective_scroll_offset(&self, c_scroll_offset: usize, c_frame_history_base: Option<u64>) -> usize {
+        let z_history_lines = self.history_lines();
+        if self.parser.screen().alternate_screen() {
+            return 0;
+        }
+        let z_delta = c_frame_history_base
+            .map(|l_base| self.history_base().saturating_sub(l_base).min(usize::MAX as u64) as usize)
+            .unwrap_or(0);
+        c_scroll_offset.saturating_add(z_delta).min(z_history_lines)
+    }
+
+    // 画面未变或只取事件 (翻看历史、拖选) 时的 JSON 结果 (MCP / 旧调用路径兼容).
     fn unchanged(&self, c_clipboard: Option<String>) -> Value {
-        // 也带上终端尺寸: 界面拖选或翻看历史时只走这条轻量结果, 据此仍能发现尺寸与界面不符并重新同步.
+        let z_history_lines = self.history_lines();
+        let z_history_base = self.history_base();
         let z_screen = self.parser.screen();
-        json!({"unchanged":true,"seq":self.seq,"rows":z_screen.size().0,"cols":z_screen.size().1,"clipboard":c_clipboard,"bracketed_paste":z_screen.bracketed_paste(),"application_cursor":z_screen.application_cursor(),"modified_keys":self.key_mode(),"mouse":mouse_mode(z_screen),"mouse_tracking":mouse_tracking(z_screen)})
+        let (z_rows, z_cols) = screen_size(z_screen);
+        json!({"unchanged":true,"seq":self.seq,"rows":z_rows,"cols":z_cols,"alternate_screen":z_screen.alternate_screen(),"scrollback_lines":z_history_lines,"history_base":z_history_base,"clipboard":c_clipboard,"cwd":self.cwd,"bracketed_paste":z_screen.bracketed_paste(),"application_cursor":z_screen.application_cursor(),"modified_keys":self.key_mode(),"mouse":mouse_mode(z_screen),"mouse_tracking":mouse_tracking(z_screen)})
+    }
+
+    // 画面未变或只取事件时的强类型结果: 携带最新历史行数、累计滚出行基址、备用屏状态、尺寸、输入模式、剪贴板与目录, 供桌面端稳定锚定阅读行号.
+    fn unchanged_view(&self, c_scroll_offset: usize, c_clipboard: Option<String>) -> TerminalView {
+        let z_history_lines = self.history_lines();
+        let z_history_base = self.history_base();
+        let z_screen = self.parser.screen();
+        let (z_rows, z_cols) = screen_size(z_screen);
+        let (z_cursor_row, z_cursor_col) = z_screen.cursor_position();
+        TerminalView {
+            unchanged: true,
+            seq: self.seq,
+            rows: z_rows,
+            cols: z_cols,
+            cursor_row: z_cursor_row,
+            cursor_col: z_cursor_col,
+            alternate_screen: z_screen.alternate_screen(),
+            bracketed_paste: z_screen.bracketed_paste(),
+            application_cursor: z_screen.application_cursor(),
+            hide_cursor: z_screen.hide_cursor(),
+            modified_keys: self.key_mode(),
+            cursor_shape: self.cursor_shape,
+            mouse: mouse_mode(z_screen),
+            mouse_tracking: mouse_tracking(z_screen),
+            history_lines: z_history_lines,
+            history_base: z_history_base,
+            scroll_offset: c_scroll_offset.min(z_history_lines),
+            text: String::new(),
+            wrapped: Vec::new(),
+            runs: Vec::new(),
+            clipboard: c_clipboard,
+            cwd: self.cwd.clone(),
+        }
+    }
+
+    // 同标签重连保留完整历史: 退出备用屏、复位鼠标/粘贴/键盘/光标模式, 写入灰字分隔线并保留 scrollback 与 cwd.
+    fn prepare_for_reconnect(&mut self, c_notice: &str) {
+        let (z_rows, z_cols) = screen_size(self.parser.screen());
+        let z_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.parser.screen().alternate_screen() {
+                self.parser.process(b"\x1b[?1049l");
+            }
+            // 关闭鼠标上报、括号粘贴、应用光标, 恢复显示光标并清除前景色/背景色属性.
+            self.parser.process(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[0m");
+            if !c_notice.is_empty() {
+                let l_screen = self.parser.screen();
+                let (l_cur_row, l_cur_col) = l_screen.cursor_position();
+                let l_has_content = l_cur_row > 0
+                    || l_cur_col > 0
+                    || !l_screen.contents().trim().is_empty();
+                let l_prefix = if l_has_content { "\r\n" } else { "" };
+                let l_line = format!("{l_prefix}\x1b[0;90m--- {c_notice} ---\x1b[0m\r\n");
+                self.parser.process(l_line.as_bytes());
+            }
+        }));
+        if z_ok.is_err() {
+            self.recover(z_rows, z_cols);
+        }
+        self.filter = TerminalFilter::default();
+        self.decoded.clear();
+        self.csi.clear();
+        self.osc.clear();
+        self.clipboard = None;
+        self.reset_modes();
+        self.seq = self.seq.max(epoch_ms()).wrapping_add(1);
     }
 
     // 换成同尺寸的空白终端 (清空历史与模式), 用于终端关闭和重新打开.
     fn reset_screen(&mut self) {
         let (z_rows, z_cols) = self.parser.screen().size();
-        self.parser = vt100::Parser::new(z_rows, z_cols, self.scrollback);
+        self.parser = vt100::Parser::new_with_callbacks(
+            z_rows,
+            z_cols,
+            self.scrollback,
+            ScrollTracker::default(),
+        );
         self.filter = TerminalFilter::default();
         // 旧终端尚未取走的复制请求一并作废, 不覆盖用户之后的剪贴板.
         self.clipboard = None;
+        self.cwd = None;
         self.reset_modes();
         self.seq = self.seq.wrapping_add(1);
     }
@@ -918,11 +1288,28 @@ impl Backend {
             store: c_store,
             state: Mutex::new(State::default()),
             list_seq: AtomicU64::new(0),
+            session_link_seq: AtomicU64::new(0),
             transfer_slots: TransferSlots::new(z_transfers),
             command_slots: Arc::new(Semaphore::new(4)),
             terminal_changed: tokio::sync::Notify::new(),
             mcp_http: tokio::sync::Mutex::new((None, Err("MCP 服务未启动".into()))),
         })
+    }
+
+    // 生成全局单调递增的会话代次 (毫秒时间戳下界), 即使同毫秒重连也能严格区分新旧会话.
+    fn next_session_link(&self) -> u64 {
+        let z_now = epoch_ms();
+        let mut z_cur = self.session_link_seq.load(Ordering::Relaxed);
+        loop {
+            let l_next = z_now.max(z_cur.saturating_add(1));
+            match self
+                .session_link_seq
+                .compare_exchange_weak(z_cur, l_next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return l_next,
+                Err(l_actual) => z_cur = l_actual,
+            }
+        }
     }
 
     // 界面同步监控侧栏展开状态: 仅在展开时对当前活跃且带终端的会话启动监控脚本.
@@ -1362,7 +1749,8 @@ impl Backend {
     async fn send_command(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
         let z_session_id = required_string(&c_args, "session_id")?;
-        let z_command = required_string(&c_args, "command")?.trim_end_matches(['\r', '\n']);
+        // 统一规范 Windows \r\n 为终端回车 \r, 避免多行命令发往 PTY 时每行多执行空回车.
+        let z_command = normalize_terminal_command(required_string(&c_args, "command")?);
         ensure!(!z_command.trim().is_empty() && z_command.len() <= 8192 && !z_command.contains('\0'), "命令为空、含 NUL 或超过 8 KiB");
         let z_session = self.session_args(&c_args, c_actor)?;
         // 读取粘贴模式时记下终端代次随输入核对: 按这个终端的模式编码的内容, 不写入期间重开的新终端.
@@ -1404,7 +1792,7 @@ impl Backend {
                 let Ok(z_entry) = z_entry else { continue };
                 let z_file_path = z_entry.path();
                 let z_name = z_entry.file_name().to_string_lossy().into_owned();
-                let z_path_text = z_file_path.to_string_lossy().into_owned();
+                let z_path_text = display_local_path(&z_file_path);
                 z_name_bytes = z_name_bytes.saturating_add(z_name.len() + z_path_text.len());
                 if z_entries.len() >= MAX_LIST_ENTRIES || z_name_bytes > MAX_LIST_NAME_BYTES { z_truncated = true; break; }
                 let Ok(z_metadata) = std::fs::symlink_metadata(&z_file_path) else { continue };
@@ -1443,7 +1831,7 @@ impl Backend {
             let z_offset = c_args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let z_limit = c_args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
             let z_entries = z_entries.into_iter().skip(z_offset).take(z_limit).collect::<Vec<_>>();
-            Ok(json!({"path":z_path.to_string_lossy(),"entries":z_entries,"total":z_total,"offset":z_offset,"truncated":z_truncated}))
+            Ok(json!({"path":display_local_path(&z_path),"entries":z_entries,"total":z_total,"offset":z_offset,"truncated":z_truncated}))
         }).await.context("读取本地目录失败")?
     }
 
@@ -1494,6 +1882,15 @@ impl Backend {
     }
 
     fn connect(self: &Arc<Self>, c_args: Value, c_actor: Actor) -> Result<Value> {
+        self.connect_with_terminal(c_args, c_actor, None)
+    }
+
+    fn connect_with_terminal(
+        self: &Arc<Self>,
+        c_args: Value,
+        c_actor: Actor,
+        c_preserved: Option<(Terminal, usize)>,
+    ) -> Result<Value> {
         let z_conn = self.store.get(required_string(&c_args, "connection_id")?)?;
         authorize(&z_conn, c_actor)?;
         let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1522,23 +1919,39 @@ impl Backend {
         }
         let z_rows = bounded_u16(&c_args, "rows", 30, 1, MAX_TERMINAL_LINES);
         let z_cols = bounded_u16(&c_args, "cols", 100, 1, MAX_TERMINAL_COLS);
-        let z_scrollback = self.store.settings().map(|c| c.terminal_scrollback as usize).unwrap_or(2000).clamp(1000, MAX_SCROLLBACK);
-        // 按各终端已记录的分配额统计, 不需要锁住终端, 不会漏算. 宽度至少按 200 列估算, 窗口后来变宽也大多在额度内;
-        // 超过时调整尺寸处会把实际占用记回. 最低 1000 行优先于总预算, 保证每个标签都有可用的历史.
-        let z_used = z_state.sessions.values().map(|c| c.history_bytes.load(Ordering::Relaxed)).sum::<usize>();
-        let z_width = usize::from(z_cols).max(200);
-        let z_scrollback = z_scrollback.min((TERMINAL_HISTORY_BUDGET.saturating_sub(z_used) / (z_width * 32)).max(1000));
+        let (z_terminal, z_history_bytes) = if let Some((mut l_term, l_bytes)) = c_preserved {
+            let (l_cur_rows, l_cur_cols) = screen_size(l_term.parser.screen());
+            if c_args.get("rows").is_some() || c_args.get("cols").is_some() {
+                if l_cur_rows != z_rows || l_cur_cols != z_cols {
+                    l_term.resize(z_rows, z_cols);
+                }
+            }
+            let l_width = usize::from(screen_size(l_term.parser.screen()).1).max(200);
+            let l_final_bytes = l_bytes.max(l_term.scrollback * l_width * 32);
+            (l_term, l_final_bytes)
+        } else {
+            let z_scrollback = self.store.settings().map(|c| c.terminal_scrollback as usize).unwrap_or(2000).clamp(1000, MAX_SCROLLBACK);
+            // 按各终端已记录的分配额统计, 不需要锁住终端, 不会漏算. 宽度至少按 200 列估算, 窗口后来变宽也大多在额度内;
+            // 超过时调整尺寸处会把实际占用记回. 最低 1000 行优先于总预算, 保证每个标签都有可用的历史.
+            let z_used = z_state.sessions.values().map(|c| c.history_bytes.load(Ordering::Relaxed)).sum::<usize>();
+            let z_width = usize::from(z_cols).max(200);
+            let z_scrollback = z_scrollback.min((TERMINAL_HISTORY_BUDGET.saturating_sub(z_used) / (z_width * 32)).max(1000));
+            (Terminal::new(z_rows, z_cols, z_scrollback), z_scrollback * z_width * 32)
+        };
+        let z_initial_cwd = z_terminal.cwd.clone();
+        let z_files_only = c_args.get("files_only").and_then(Value::as_bool) == Some(true);
         let (z_tx, z_rx) = mpsc::channel::<TerminalInput>(32);
         let (z_resize_tx, z_resize_rx) = tokio::sync::watch::channel((0u16, 0u16));
         let (z_cancel_tx, z_cancel_rx) = oneshot::channel();
         let z_session = Arc::new(LiveSession {
             id: z_id.clone(),
-            link: epoch_ms(),
+            link: self.next_session_link(),
             file_slot: Arc::new(tokio::sync::Mutex::new(())),
             browse_sftp: Mutex::new(None),
             file_details: Mutex::new(None),
-            history_bytes: std::sync::atomic::AtomicUsize::new(z_scrollback * z_width * 32),
+            history_bytes: std::sync::atomic::AtomicUsize::new(z_history_bytes),
             transfer: tokio::sync::Mutex::new((None, None)),
+            sftp_download_chunk: Mutex::new(None),
             transfer_auth: Mutex::new(None),
             idle_sftp: Mutex::new(Vec::new()),
             proxy: Mutex::new(None),
@@ -1557,23 +1970,9 @@ impl Backend {
             terminal_tx: Mutex::new(Some(z_tx)),
             terminal_gen: AtomicU64::new(epoch_ms()),
             resize_tx: Mutex::new(Some(z_resize_tx)),
-            terminal: Mutex::new(Terminal {
-                parser: vt100::Parser::new(non_zero(z_rows), non_zero(z_cols), z_scrollback),
-                scrollback: z_scrollback,
-                // 同一标签重连会沿用会话 ID, 序号从时间戳开始, 界面不会把新终端误判为未变化.
-                seq: epoch_ms(),
-                filter: TerminalFilter::default(),
-                decoded: Vec::with_capacity(MAX_TERMINAL_DECODED_CHUNK),
-                csi: Vec::with_capacity(64),
-                modified_keys: 0,
-                kitty_keys: Default::default(),
-                cursor_shape: 0,
-                sync_since: None,
-                osc: Vec::new(),
-                clipboard: None,
-                recovered: false,
-            }),
+            terminal: Mutex::new(z_terminal),
             trust: Mutex::new(None),
+            trust_waiting: AtomicBool::new(false),
             auth_answers: Mutex::new(None),
             shell: AtomicBool::new(false),
             shell_ready: AtomicBool::new(false),
@@ -1582,6 +1981,13 @@ impl Backend {
             monitor_unsupported: AtomicBool::new(false),
             // 取消句柄在会话公开前装好: 刚登记就被断开时也能停下连接任务.
             connect_cancel: Mutex::new(Some(z_cancel_tx)),
+            closed_notify: Arc::new(Notify::new()),
+            drop_handled: AtomicBool::new(false),
+            had_shell: AtomicBool::new(!z_files_only),
+            reconnect_state: Mutex::new(AutoReconnectState::default()),
+            reconnect_cancel: Mutex::new(None),
+            auto_reconnect_streak: 0,
+            cwd: Mutex::new(z_initial_cwd),
             lease: Mutex::new(None),
             last_user_input: Mutex::new(None),
             input_line: Mutex::new((0, false, String::new())),
@@ -1600,7 +2006,6 @@ impl Backend {
             .get("password")
             .and_then(Value::as_str)
             .map(|s| Zeroizing::new(s.to_owned()));
-        let z_files_only = c_args.get("files_only").and_then(Value::as_bool) == Some(true);
         let z_backend = self.clone();
         tokio::spawn(async move {
             let z_cancel_session = z_session.clone();
@@ -1621,20 +2026,50 @@ impl Backend {
     async fn reconnect(self: &Arc<Self>, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_id = required_string(&c_args, "session_id")?.to_owned();
         let z_connection_id = {
-            let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let z_tab = z_state.tabs.iter().find(|c| c.id == z_id).context("标签已关闭")?;
-            z_tab.connection_id.clone().context("请先选择服务器")?
+            let z_conn_id = z_tab.connection_id.clone().context("请先选择服务器")?;
+            // 同一标签串行化重连: 防止双击重连或用户与 MCP 并发重入造成会话竞态.
+            if !z_state.reconnecting_tabs.insert(z_id.clone()) {
+                return Ok(json!({"session_id":z_id,"skipped":true}));
+            }
+            z_conn_id
         };
+        struct ReconnectGuard<'a>(&'a Mutex<State>, String);
+        impl Drop for ReconnectGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(PoisonError::into_inner).reconnecting_tabs.remove(&self.1);
+            }
+        }
+        let _z_guard = ReconnectGuard(&self.state, z_id.clone());
+
         let z_connection = self.store.get(&z_connection_id)?;
         authorize(&z_connection, c_actor)?;
         // 在原标签内重连: 先断开旧会话但保留标签, 再用同一标签 ID 建立新会话.
         // 新会话在认证完成前拒绝终端输入, 旧会话残留的排队输入不会进入新连接.
         // 进行中的传输不取消: 旧连接关闭后转入自动重连, 在新会话上从断点继续.
-        // MCP 只能重连已断开或失败的标签 (与工具说明一致), 不能借重连打断用户在线的终端; 是否离线在断开时对同一会话对象判断.
+        // MCP 只能重连已断开、失败或自动重连中的标签, 不能借重连打断用户在线的终端; 是否离线在断开时对同一会话对象判断.
         let z_only_offline = c_actor == Actor::Mcp || c_args.get("only_disconnected").and_then(Value::as_bool) == Some(true);
-        if !self.disconnect_session(&z_id, c_actor, false, true, z_only_offline).await? {
-            return Ok(json!({"session_id":z_id,"skipped":true}));
-        }
+        let z_removed = match self.disconnect_session(&z_id, c_actor, false, true, z_only_offline).await? {
+            DisconnectOutcome::Skipped => return Ok(json!({"session_id":z_id,"skipped":true})),
+            DisconnectOutcome::Disconnected(l_session) => l_session,
+        };
+        // 同标签、同连接重连时从本次实际摘除的会话平滑移交终端及历史 (不读取放锁前的旧引用, 避免与自动重连交错拿到空壳).
+        let z_files_only = c_args.get("files_only").and_then(Value::as_bool) == Some(true);
+        let z_preserved = if !z_files_only
+            && let Some(l_old) = z_removed
+            && l_old.connection.id == z_connection.id
+        {
+            let mut l_term = {
+                let mut l_slot = l_old.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::replace(&mut *l_slot, Terminal::empty())
+            };
+            l_term.prepare_for_reconnect("已重新连接");
+            let l_bytes = l_old.history_bytes.load(Ordering::Relaxed);
+            Some((l_term, l_bytes))
+        } else {
+            None
+        };
         // 断开期间用户可能已切到别的标签: 未指定时按此刻的当前标签判断是否聚焦 (之后 connect 同步完成, 不再有等待),
         // 避免抢回焦点让输入落到别的服务器.
         let z_active = self.state.lock().unwrap_or_else(PoisonError::into_inner).active_session_id.as_deref() == Some(z_id.as_str());
@@ -1644,7 +2079,7 @@ impl Backend {
                 z_args[z_key] = z_value.clone();
             }
         }
-        self.connect(z_args, c_actor)
+        self.connect_with_terminal(z_args, c_actor, z_preserved)
     }
 
     async fn connect_task(
@@ -1663,7 +2098,10 @@ impl Backend {
             session: Arc::downgrade(&c_session),
             store: self.store.clone(),
             link: c_session.main_link.clone(),
+            target: connection_target(&c_session.connection),
             transfer: false,
+            confirmed_fingerprint: None,
+            host_key_mismatch: None,
         };
         // 代理在会话开始时取一次, 主连接与之后的传输连接用同一份配置.
         let z_proxy = match c_session.connection.proxy_id.as_deref() {
@@ -1677,29 +2115,29 @@ impl Backend {
             },
         };
         *c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner) = z_proxy.clone();
-        // 期限覆盖 TCP 与代理 (最多 50 秒)、指纹确认弹窗 (120 秒) 和握手往返, 不在用户核对指纹时提前结束.
-        let z_connected = tokio::time::timeout(
-            Duration::from_secs(210),
-            ssh_connect(&c_session.connection, z_proxy.as_deref(), z_handler, &c_session.socket),
+        // TCP/代理建连与纯 SSH 握手各自独立限时 (30 秒), 仅在弹出指纹确认时暂停网络计时并保留 120 秒人工确认窗口.
+        let z_connected = ssh_connect(
+            &c_session.connection,
+            z_proxy.as_deref(),
+            z_handler,
+            &c_session.socket,
+            Some(&c_session.trust_waiting),
         )
         .await;
         // 握手由 russh 在后台任务里进行, 放弃等待后它可能仍在等指纹确认或卡在密钥交换: 撤下弹窗并关闭套接字, 让握手随之结束.
-        if !matches!(z_connected, Ok(Ok(_))) {
+        if z_connected.is_err() {
             c_session.trust.lock().unwrap_or_else(PoisonError::into_inner).take();
+            c_session.trust_waiting.store(false, Ordering::Release);
             c_session.main_link.mark_user_closed();
             kill_socket(&c_session);
         }
         let mut z_handle = match z_connected {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(err)) => {
+            Ok(handle) => handle,
+            Err(err) => {
                 set_status(
                     &c_session,
                     format!("error: {}", safe_error(&format!("{err:#}"))),
                 );
-                return;
-            }
-            Err(_) => {
-                set_status(&c_session, "error: SSH连接超时".into());
                 return;
             }
         };
@@ -1739,7 +2177,8 @@ impl Backend {
                     // 未选私钥 (如从 FinalShell 导入的私钥连接) 或文件已移走时给出明确提示, 界面提供"编辑连接".
                     let z_key_file = self.store.private_key_file(&c_session.connection)?;
                     let path = z_key_file.to_str().context("私钥路径包含无效字符")?;
-                    let z_metadata = std::fs::metadata(path).with_context(|| format!("私钥文件不存在或无法读取, 请编辑连接重新选择私钥: {path}"))?;
+                    let z_display = display_local_path(&z_key_file);
+                    let z_metadata = std::fs::metadata(path).with_context(|| format!("私钥文件不存在或无法读取, 请编辑连接重新选择私钥: {z_display}"))?;
                     ensure!(
                         z_metadata.is_file() && z_metadata.len() <= 1024 * 1024,
                         "私钥必须是 1 MiB 以内的普通文件"
@@ -1751,7 +2190,7 @@ impl Backend {
                         Err(_) => {
                             let mut l_key = None;
                             for i in 0..3 {
-                                let l_prompt = format!("{}私钥 {path} 的口令", if i > 0 { "口令错误, 请重新输入 " } else { "" });
+                                let l_prompt = format!("{}私钥 {z_display} 的口令", if i > 0 { "口令错误, 请重新输入 " } else { "" });
                                 let l_passphrase = self.ask_secret(&c_session, l_prompt).await?;
                                 if let Ok(l_loaded) = keys::load_secret_key(path, Some(l_passphrase.as_str())) {
                                     self.remember_secret(&c_session, l_passphrase.as_str());
@@ -1824,7 +2263,7 @@ impl Backend {
     // 在已认证的连接上打开终端通道并转发输入输出, 结束时只在 SSH 连接也断开时关闭会话.
     // c_stop: 关闭信号, 由调用方在标记终端已打开的同时装好, 启动确认期间用户关闭终端也能立即结束.
     async fn run_shell(
-        &self,
+        self: &Arc<Self>,
         c_session: &Arc<LiveSession>,
         c_handle: &Arc<client::Handle<SshHandler>>,
         mut c_input: mpsc::Receiver<TerminalInput>,
@@ -1864,12 +2303,24 @@ impl Backend {
                 self.terminal_changed.notify_one();
                 return;
             }
-            // 部分账号只允许 SFTP, 终端打不开时保留连接供文件传输使用; 若其实是连接已断, 由连接检查改为断开状态.
+            // 部分账号只允许 SFTP, 终端打不开时保留连接供文件传输使用; 若底层 SSH 已断, 走断线收尾而非覆写为已连接.
             Some(Err(err)) => {
                 c_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner).take();
-                set_status(c_session, "connected".into());
-                shell_closed(c_session, &format!("终端打开失败: {}. 文件传输仍可使用.", safe_error(&format!("{err:#}"))));
-                self.terminal_changed.notify_one();
+                if !c_handle.is_closed() && !c_session.main_link.has_error() {
+                    for _ in 0..10 {
+                        if c_handle.is_closed() || c_session.main_link.has_error() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+                if c_handle.is_closed() || c_session.main_link.has_error() {
+                    self.handle_session_dropped(c_session, c_handle).await;
+                } else {
+                    set_status(c_session, "connected".into());
+                    shell_closed(c_session, &format!("终端打开失败: {}. 文件传输仍可使用.", safe_error(&format!("{err:#}"))));
+                    self.terminal_changed.notify_one();
+                }
                 return;
             }
         };
@@ -1995,11 +2446,16 @@ impl Backend {
         // 先处理完画面 (释放画面锁) 再投递回复.
         let z_feed = |c_data: &[u8]| {
             // 锁中毒也照常写入: 原先在中毒时丢弃数据, 画面会从此停住.
-            let (l_replies, l_recovered) = {
+            let (l_replies, l_recovered, l_cwd) = {
                 let mut l_term = c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_prev_cwd = l_term.cwd.clone();
                 let l_replies = l_term.process(c_data);
-                (l_replies, std::mem::take(&mut l_term.recovered).then(|| screen_size(l_term.parser.screen())))
+                let l_new_cwd = (l_term.cwd != l_prev_cwd).then(|| l_term.cwd.clone());
+                (l_replies, std::mem::take(&mut l_term.recovered).then(|| screen_size(l_term.parser.screen())), l_new_cwd)
             };
+            if let Some(l_cwd) = l_cwd {
+                *c_session.cwd.lock().unwrap_or_else(PoisonError::into_inner) = l_cwd;
+            }
             if !l_replies.is_empty() {
                 let _ = z_reply_tx.try_send(l_replies);
             }
@@ -2014,7 +2470,6 @@ impl Backend {
             self.terminal_changed.notify_one();
         }
         let mut z_stopped = false;
-        let mut z_channel_dropped = false;
         loop {
             let z_message = tokio::select! {
                 l_message = z_reader.wait() => l_message,
@@ -2025,33 +2480,28 @@ impl Backend {
                     z_feed(&data);
                     self.terminal_changed.notify_one();
                 }
-                Some(ChannelMsg::Eof | ChannelMsg::Close) => break,
-                None => {
-                    z_channel_dropped = true;
-                    break;
-                }
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
                 Some(_) => {}
             }
         }
         drop(z_reader);
         c_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner).take();
-        // 通道因底层连接中断返回 None 时, russh 可能晚几毫秒才把 Handle 标记为已关闭;
-        // 短暂等待后再判定, 避免先误清屏显示"终端已关闭"再跳成断线状态.
-        if !z_stopped && z_channel_dropped && !c_handle.is_closed() {
+        // 服务端在断连瞬间可能先发 ChannelMsg::Eof/Close 再断开底层 TCP, russh 也会晚几毫秒才把 Handle 标记为已关闭;
+        // 只要不是本端主动关终端, 均短等确认底层连接是否已断, 避免误调 shell_closed 清空终端现场.
+        if !z_stopped && !c_handle.is_closed() && !c_session.main_link.has_error() {
             for _ in 0..10 {
                 if c_handle.is_closed() || c_session.main_link.has_error() {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
         if !z_stopped && (c_handle.is_closed() || c_session.main_link.has_error()) {
-            close_session(c_session, &dropped_status(c_session).await, true);
-            c_session.handle.lock().unwrap_or_else(PoisonError::into_inner).take();
+            self.handle_session_dropped(c_session, c_handle).await;
         } else {
             shell_closed(c_session, "");
+            self.terminal_changed.notify_one();
         }
-        self.terminal_changed.notify_one();
     }
 
     // 在保持连接的会话上重新打开终端 (仅文件传输连接或终端退出后).
@@ -2059,6 +2509,12 @@ impl Backend {
         let z_session = self.session_args(&c_args, c_actor)?;
         ensure!(z_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected", "SSH会话尚未连接");
         let z_handle = z_session.ssh_handle()?;
+        let z_req_size = (c_args.get("rows").is_some() || c_args.get("cols").is_some()).then(|| {
+            (
+                bounded_u16(&c_args, "rows", 30, 1, MAX_TERMINAL_LINES),
+                bounded_u16(&c_args, "cols", 100, 1, MAX_TERMINAL_COLS),
+            )
+        });
         let (z_tx, z_rx) = mpsc::channel::<TerminalInput>(32);
         let (z_resize_tx, z_resize_rx) = tokio::sync::watch::channel((0u16, 0u16));
         // 持输入通道锁一次装好终端状态、代次、输入与尺寸通道和关闭信号, 与 close_terminal 互斥.
@@ -2066,18 +2522,366 @@ impl Backend {
         let z_stop = {
             let mut l_tx = z_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
             ensure!(!z_session.shell.swap(true, Ordering::AcqRel), "终端已打开");
+            z_session.had_shell.store(true, Ordering::Release);
             // 同一毫秒内重开也要换代次.
             z_session.terminal_gen.fetch_max(epoch_ms().max(z_session.terminal_gen.load(Ordering::Acquire) + 1), Ordering::AcqRel);
             *l_tx = Some(z_tx);
             *z_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_resize_tx);
             install_shell_stop(&z_session)
         };
-        // 终端未打开前没有读取循环写画面, 清屏放在锁外.
-        z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner).reset_screen();
+        // 终端未打开前没有读取循环写画面, 清屏与尺寸同步放在锁外.
+        {
+            let mut l_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+            l_term.reset_screen();
+            if let Some((l_rows, l_cols)) = z_req_size {
+                l_term.resize(l_rows, l_cols);
+                z_session.history_bytes.fetch_max(l_term.scrollback * usize::from(l_cols) * 32, Ordering::Relaxed);
+            }
+        }
+        *z_session.cwd.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *z_session.input_line.lock().unwrap_or_else(PoisonError::into_inner) = (0, false, String::new());
         let z_backend = self.clone();
         tokio::spawn(async move { z_backend.run_shell(&z_session, &z_handle, z_rx, z_resize_rx, z_stop).await });
         Ok(json!({"opened": true}))
+    }
+
+    // 统一处理已认证主连接意外断开: 收尾旧连接, 满足安全守卫时在后台按有限退避自动重连并保留终端历史.
+    async fn handle_session_dropped(
+        self: &Arc<Self>,
+        c_session: &Arc<LiveSession>,
+        c_handle: &Arc<client::Handle<SshHandler>>,
+    ) {
+        if c_session.drop_handled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let z_drop_status = dropped_status(c_session).await;
+        if c_session.main_link.user_closed.load(Ordering::Acquire) {
+            return;
+        }
+        // 在写入对外状态前先判定是否立即进入自动重连, 避免状态轮询在断线与启动重连之间采到瞬态 "error:" 导致状态栏误闪红字.
+        let z_auth = c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_fp = c_session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_proxy = c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_check = AutoReconnectCheck {
+            authenticated: c_session.main_link.has_authenticated(),
+            user_closed: c_session.main_link.user_closed.load(Ordering::Acquire),
+            auth_failed: z_drop_status == "authentication_failed",
+            host_key_changed: false,
+            has_reusable_auth: z_auth.is_some(),
+            has_confirmed_fingerprint: z_fp.is_some(),
+        };
+        let z_eligible = should_auto_reconnect(z_check)
+            && (c_session.actor != Actor::Mcp || self.mcp_permitted(&c_session.connection))
+            && {
+                let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                l_state.tabs.iter().any(|c| c.id == c_session.id)
+                    && l_state.sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, c_session))
+            };
+        let z_reconnect_plan = if z_eligible && let (Some(l_auth), Some(l_fp)) = (z_auth, z_fp) {
+            match next_auto_reconnect_streak(c_session.auto_reconnect_streak, c_session.main_link.uptime_ms()) {
+                Some(l_streak) => Ok(Some((l_auth, l_fp, l_streak))),
+                None => Err(format!(
+                    "error: 连接已断开: 连续自动重连 {} 次后很快断开, 已停止自动重连",
+                    AUTO_RECONNECT_MAX_ATTEMPTS
+                )),
+            }
+        } else {
+            Ok(None)
+        };
+        let z_cancel_rx = if let Ok(Some((_, _, l_streak))) = &z_reconnect_plan {
+            let (l_cancel_tx, l_cancel_rx) = oneshot::channel();
+            let mut l_cancel = c_session.reconnect_cancel.lock().unwrap_or_else(PoisonError::into_inner);
+            if c_session.main_link.user_closed.load(Ordering::Acquire) {
+                return;
+            }
+            *l_cancel = Some(l_cancel_tx);
+            drop(l_cancel);
+            let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+            l_rs.active = true;
+            l_rs.attempt = l_streak + 1;
+            l_rs.max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
+            l_rs.last_error = Some(
+                z_drop_status
+                    .strip_prefix("error: 连接已断开: ")
+                    .or_else(|| z_drop_status.strip_prefix("error: "))
+                    .unwrap_or("网络中断")
+                    .to_owned(),
+            );
+            Some(l_cancel_rx)
+        } else {
+            None
+        };
+        let z_final_status = match &z_reconnect_plan {
+            Ok(Some(_)) => "reconnecting",
+            Ok(None) => z_drop_status.as_str(),
+            Err(l_breaker) => l_breaker.as_str(),
+        };
+        close_session(c_session, z_final_status, true);
+        {
+            let mut l_slot = c_session.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            if l_slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, c_handle)) {
+                l_slot.take();
+            }
+        }
+        self.terminal_changed.notify_one();
+
+        let (Ok(Some((z_auth, z_fp, z_streak))), Some(z_cancel_rx)) = (z_reconnect_plan, z_cancel_rx) else {
+            return;
+        };
+        let z_want_shell = c_session.had_shell.load(Ordering::Acquire);
+        let z_backend = self.clone();
+        let z_session = c_session.clone();
+        tokio::spawn(async move {
+            z_backend
+                .auto_reconnect_loop(z_session, z_auth, z_fp, z_proxy, z_want_shell, z_drop_status, z_streak, z_cancel_rx)
+                .await;
+        });
+    }
+
+    fn auto_reconnect_loop(
+        self: Arc<Self>,
+        c_session: Arc<LiveSession>,
+        c_auth: TransferAuth,
+        c_fingerprint: String,
+        c_proxy: Option<Arc<ProxyRoute>>,
+        c_want_shell: bool,
+        c_initial_status: String,
+        c_streak: u32,
+        mut c_cancel_rx: oneshot::Receiver<()>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+        let mut z_last_err = c_initial_status
+            .strip_prefix("error: 连接已断开: ")
+            .or_else(|| c_initial_status.strip_prefix("error: "))
+            .unwrap_or("网络中断")
+            .to_owned();
+        let z_clear_state = |c_sess: &LiveSession| {
+            let mut l_rs = c_sess.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+            l_rs.active = false;
+            l_rs.next_retry_at_ms = None;
+        };
+
+        for l_attempt in (c_streak + 1)..=AUTO_RECONNECT_MAX_ATTEMPTS {
+            let l_jitter = getrandom::u32().map(|v| f64::from(v) / f64::from(u32::MAX)).unwrap_or(0.5);
+            let l_delay_ms = auto_reconnect_delay_ms(l_attempt, l_jitter);
+            {
+                let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+                l_rs.active = true;
+                l_rs.attempt = l_attempt;
+                l_rs.max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
+                l_rs.next_retry_at_ms = Some(epoch_ms().saturating_add(l_delay_ms));
+                l_rs.last_error = Some(z_last_err.clone());
+            }
+            set_status(&c_session, "reconnecting".into());
+
+            let l_cancelled = tokio::select! {
+                biased;
+                _ = &mut c_cancel_rx => true,
+                _ = tokio::time::sleep(Duration::from_millis(l_delay_ms)) => false,
+            };
+            if l_cancelled || c_session.main_link.user_closed.load(Ordering::Acquire) {
+                z_clear_state(&c_session);
+                return;
+            }
+            let l_still_current = {
+                let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                l_state.tabs.iter().any(|c| c.id == c_session.id)
+                    && l_state.sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, &c_session))
+            };
+            if !l_still_current {
+                z_clear_state(&c_session);
+                return;
+            }
+            if c_session.actor == Actor::Mcp && !self.mcp_permitted(&c_session.connection) {
+                z_clear_state(&c_session);
+                set_status(&c_session, "error: 此连接已撤销 MCP 授权".into());
+                return;
+            }
+            c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner).next_retry_at_ms = None;
+
+            let l_link = Arc::new(SshLinkState::default());
+            let l_socket = SocketGuard(Mutex::new(None));
+            let l_mismatch = Arc::new(AtomicBool::new(false));
+            let l_handler = SshHandler {
+                session: Arc::downgrade(&c_session),
+                store: self.store.clone(),
+                link: l_link.clone(),
+                target: connection_target(&c_session.connection),
+                transfer: false,
+                confirmed_fingerprint: Some(c_fingerprint.clone()),
+                host_key_mismatch: Some(l_mismatch.clone()),
+            };
+            let l_connected = tokio::select! {
+                biased;
+                _ = &mut c_cancel_rx => {
+                    z_clear_state(&c_session);
+                    return;
+                }
+                l_res = ssh_connect(&c_session.connection, c_proxy.as_deref(), l_handler, &l_socket.0, None) => l_res,
+            };
+            if l_mismatch.load(Ordering::Acquire) {
+                z_clear_state(&c_session);
+                set_status(&c_session, "error: 主机指纹已变化, 已停止自动重连, 请手动核对后重连".into());
+                return;
+            }
+            let mut l_handle = match l_connected {
+                Ok(l_h) => l_h,
+                Err(err) => {
+                    z_last_err = safe_error(&format!("{err:#}"));
+                    continue;
+                }
+            };
+
+            let l_auth_fut = async {
+                match &c_auth {
+                    TransferAuth::Password(l_pw) => {
+                        authenticate_password(&mut l_handle, &c_session.connection.username, l_pw.as_str(), 30).await
+                    }
+                    TransferAuth::Key(l_key) => {
+                        authenticate_key(&mut l_handle, &c_session.connection.username, l_key.clone(), 10, 30).await
+                    }
+                }
+            };
+            let l_authed = tokio::select! {
+                biased;
+                _ = &mut c_cancel_rx => {
+                    z_clear_state(&c_session);
+                    return;
+                }
+                l_res = l_auth_fut => l_res,
+            };
+            match l_authed {
+                Ok(true) => {}
+                Ok(false) => {
+                    z_clear_state(&c_session);
+                    set_status(&c_session, "authentication_failed".into());
+                    return;
+                }
+                Err(err) => {
+                    z_last_err = safe_error(&format!("{err:#}"));
+                    continue;
+                }
+            }
+
+            // 认证成功: 在状态锁内验证标签与旧会话归属后, 将旧终端历史平滑移交给新会话并原子切换.
+            let (z_tx, z_rx) = mpsc::channel::<TerminalInput>(32);
+            let (z_resize_tx, z_resize_rx) = tokio::sync::watch::channel((0u16, 0u16));
+            let z_new_handle = Arc::new(l_handle);
+            let z_installed = {
+                let mut l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_valid = l_state.tabs.iter().any(|c| c.id == c_session.id)
+                    && l_state.sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, &c_session))
+                    && !l_state.reconnecting_tabs.contains(&c_session.id)
+                    && !c_session.main_link.user_closed.load(Ordering::Acquire)
+                    && (c_session.actor != Actor::Mcp || self.mcp_permitted(&c_session.connection));
+                if !l_valid {
+                    l_link.mark_user_closed();
+                    None
+                } else {
+                    let mut l_term = {
+                        let mut l_slot = c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                        std::mem::replace(&mut *l_slot, Terminal::empty())
+                    };
+                    if c_want_shell {
+                        l_term.prepare_for_reconnect("已自动重连");
+                    }
+                    let l_cwd = l_term.cwd.clone();
+                    let l_bytes = c_session.history_bytes.load(Ordering::Relaxed);
+                    l_link.mark_authenticated();
+                    let l_new_session = Arc::new(LiveSession {
+                        id: c_session.id.clone(),
+                        link: self.next_session_link(),
+                        file_slot: Arc::new(tokio::sync::Mutex::new(())),
+                        browse_sftp: Mutex::new(None),
+                        file_details: Mutex::new(None),
+                        history_bytes: std::sync::atomic::AtomicUsize::new(l_bytes),
+                        transfer: tokio::sync::Mutex::new((None, None)),
+                        sftp_download_chunk: Mutex::new(*c_session.sftp_download_chunk.lock().unwrap_or_else(PoisonError::into_inner)),
+                        transfer_auth: Mutex::new(Some(c_auth.clone())),
+                        idle_sftp: Mutex::new(Vec::new()),
+                        proxy: Mutex::new(c_proxy.clone()),
+                        host_fingerprint: Mutex::new(Some(c_fingerprint.clone())),
+                        main_link: l_link,
+                        upload_inflight: Arc::new(Semaphore::new(UPLOAD_SESSION_INFLIGHT)),
+                        upload_main_inflight: Arc::new(Semaphore::new(UPLOAD_MAIN_INFLIGHT)),
+                        connection: c_session.connection.clone(),
+                        actor: c_session.actor,
+                        status: Mutex::new("connecting".into()),
+                        handle: Mutex::new(Some(z_new_handle.clone())),
+                        socket: Mutex::new(l_socket.take()),
+                        latency_ms: AtomicI64::new(-1),
+                        transfer_socket: Mutex::new((None, false)),
+                        transfer_suspect: Mutex::new((0, false)),
+                        terminal_tx: Mutex::new(Some(z_tx)),
+                        terminal_gen: AtomicU64::new(epoch_ms().max(c_session.terminal_gen.load(Ordering::Acquire) + 1)),
+                        resize_tx: Mutex::new(Some(z_resize_tx)),
+                        terminal: Mutex::new(l_term),
+                        trust: Mutex::new(None),
+                        trust_waiting: AtomicBool::new(false),
+                        auth_answers: Mutex::new(None),
+                        shell: AtomicBool::new(false),
+                        shell_ready: AtomicBool::new(false),
+                        shell_stop: Mutex::new(None),
+                        monitor_ctrl: Mutex::new((0, None)),
+                        monitor_unsupported: AtomicBool::new(false),
+                        connect_cancel: Mutex::new(None),
+                        closed_notify: Arc::new(Notify::new()),
+                        drop_handled: AtomicBool::new(false),
+                        had_shell: AtomicBool::new(c_want_shell),
+                        reconnect_state: Mutex::new(AutoReconnectState::default()),
+                        reconnect_cancel: Mutex::new(None),
+                        auto_reconnect_streak: l_attempt,
+                        cwd: Mutex::new(l_cwd),
+                        lease: Mutex::new(None),
+                        last_user_input: Mutex::new(None),
+                        input_line: Mutex::new((0, false, String::new())),
+                        admin_input: Mutex::new(None),
+                        monitor: Mutex::new(None),
+                        identity_cache: Mutex::new(HashMap::new()),
+                        file_time_cache: tokio::sync::Mutex::new(None),
+                    });
+                    l_state.sessions.insert(c_session.id.clone(), l_new_session.clone());
+                    Some(l_new_session)
+                }
+            };
+            z_clear_state(&c_session);
+            let Some(z_new_session) = z_installed else {
+                return;
+            };
+            watch_connection(&self, &z_new_session, &z_new_handle);
+            if c_want_shell {
+                let z_stop = {
+                    let _l_tx = z_new_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+                    z_new_session.shell.store(true, Ordering::Release);
+                    install_shell_stop(&z_new_session)
+                };
+                let z_backend = self.clone();
+                tokio::spawn(async move {
+                    z_backend.run_shell(&z_new_session, &z_new_handle, z_rx, z_resize_rx, z_stop).await;
+                });
+            } else {
+                shell_closed(&z_new_session, "");
+                set_status(&z_new_session, "connected".into());
+            }
+            self.sync_monitors();
+            self.terminal_changed.notify_one();
+            return;
+        }
+
+        // 所有自动重连尝试耗尽: 退出重连态并展示明确的断线错误, 交由用户手动处理.
+        z_clear_state(&c_session);
+        if !c_session.main_link.user_closed.load(Ordering::Acquire) {
+            set_status(
+                &c_session,
+                format!(
+                    "error: 连接已断开: 自动重连 {} 次失败 ({})",
+                    AUTO_RECONNECT_MAX_ATTEMPTS,
+                    safe_error(&z_last_err)
+                ),
+            );
+            self.terminal_changed.notify_one();
+        }
+        })
     }
 
     async fn ask_secret(&self, c_session: &LiveSession, c_prompt: String) -> Result<Zeroizing<String>> {
@@ -2223,9 +3027,28 @@ impl Backend {
         Ok(Self::read_terminal_locked(&z_session, &mut z_term, &c_args, c_actor))
     }
 
-    // 面板缩放等场景下的非阻塞快路径: 在无锁竞争时同步完成 resize + read, 避免界面分两帧异步重排.
-    #[cfg(feature = "desktop")]
-    pub(crate) fn try_resize_and_read_terminal(&self, c_session_id: &str, c_resize: Option<(u16, u16)>, c_args: &Value) -> Option<Result<Value>> {
+    // 强类型终端帧快照读取: 供同进程桌面界面直接调用, 跳过 JSON 序列化与反序列化开销.
+    pub fn read_terminal_view(
+        &self,
+        c_session_id: &str,
+        c_scroll_offset: usize,
+        c_after_seq: Option<u64>,
+        c_events_only: bool,
+    ) -> Result<TerminalView> {
+        let z_session = self.session(c_session_id, Actor::User)?;
+        let mut z_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Self::read_terminal_view_locked(&mut z_term, c_scroll_offset, c_after_seq, c_events_only))
+    }
+
+    // 面板缩放等场景下的强类型非阻塞快路径: 无锁竞争时同步完成 resize + read.
+    pub fn try_resize_and_read_terminal_view(
+        &self,
+        c_session_id: &str,
+        c_resize: Option<(u16, u16)>,
+        c_scroll_offset: usize,
+        c_after_seq: Option<u64>,
+        c_events_only: bool,
+    ) -> Option<Result<TerminalView>> {
         let z_session = {
             let l_state = self.state.try_lock().ok()?;
             l_state.sessions.get(c_session_id).cloned()
@@ -2244,7 +3067,95 @@ impl Backend {
                 l_tx.send_replace((l_rows, l_cols));
             }
         }
-        Some(Ok(Self::read_terminal_locked(&z_session, &mut z_term, c_args, Actor::User)))
+        Some(Ok(Self::read_terminal_view_locked(&mut z_term, c_scroll_offset, c_after_seq, c_events_only)))
+    }
+
+    // 直接读取 vt100::Screen 真实单元格计算拖选或双击选词结果, 根治宽字符、Emoji、折行与行尾空白错位.
+    // c_frame_history_base: 前端当前冻结画面对应的 TerminalView.history_base;
+    // 传入 Some 时按实时 history_base 差值自动补偿后台新输出引起的滚动偏移, 解决拖选或翻看历史期间的“选 A 复制 B”.
+    pub fn select_terminal_cells(
+        &self,
+        c_session_id: &str,
+        c_scroll_offset: usize,
+        c_frame_history_base: Option<u64>,
+        c_start: (i32, i32),
+        c_end: (i32, i32),
+        c_word: bool,
+        c_max_bytes: usize,
+    ) -> Result<TerminalSelection> {
+        let z_session = self.session(c_session_id, Actor::User)?;
+        let mut z_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_effective_offset = z_term.effective_scroll_offset(c_scroll_offset, c_frame_history_base);
+        let z_screen = z_term.parser.screen_mut();
+        let z_previous = z_screen.scrollback();
+        z_screen.set_scrollback(z_effective_offset);
+        let z_selection = select_screen_cells(z_screen, c_start, c_end, c_word, c_max_bytes);
+        z_screen.set_scrollback(z_previous);
+        Ok(z_selection)
+    }
+
+    fn read_terminal_view_locked(
+        c_term: &mut Terminal,
+        c_scroll_offset: usize,
+        c_after_seq: Option<u64>,
+        c_events_only: bool,
+    ) -> TerminalView {
+        let z_offset = c_scroll_offset.min(MAX_SCROLLBACK);
+        if c_term.sync_since.is_some_and(|c| c.elapsed() >= Duration::from_millis(150)) {
+            c_term.sync_since = None;
+            c_term.seq = c_term.seq.wrapping_add(1);
+        }
+        let z_clipboard = c_term.clipboard.take();
+        if c_events_only || (z_offset == 0 && c_after_seq == Some(c_term.seq)) {
+            return c_term.unchanged_view(z_offset, z_clipboard);
+        }
+        let z_seq = c_term.seq;
+        let z_cwd = c_term.cwd.clone();
+        let z_modified_keys = c_term.key_mode();
+        let z_cursor_shape = c_term.cursor_shape;
+        let z_history_lines = c_term.history_lines();
+        let z_history_base = c_term.history_base();
+        let z_screen = c_term.parser.screen_mut();
+        let z_previous_offset = z_screen.scrollback();
+        z_screen.set_scrollback(z_offset.min(z_history_lines));
+        let z_actual_offset = z_screen.scrollback();
+        let (z_rows, z_cols) = screen_size(z_screen);
+        let z_rows_clamped = z_rows.min(MAX_TERMINAL_LINES);
+        let (z_cursor_row, z_cursor_col) = z_screen.cursor_position();
+        let z_alternate = z_screen.alternate_screen();
+        let z_bracketed_paste = z_screen.bracketed_paste();
+        let z_application_cursor = z_screen.application_cursor();
+        let z_hide_cursor = z_screen.hide_cursor();
+        let z_mouse = mouse_mode(z_screen);
+        let z_mouse_tracking = mouse_tracking(z_screen);
+        let z_text = z_screen.rows(0, z_cols).take(usize::from(z_rows_clamped)).collect::<Vec<_>>().join("\n");
+        let z_wrapped = (0..z_rows_clamped).filter(|r| !z_alternate && z_screen.row_wrapped(*r)).collect::<Vec<_>>();
+        let z_runs = collect_viewport_runs(z_screen, z_rows_clamped, z_history_lines, z_actual_offset, z_alternate);
+        z_screen.set_scrollback(z_previous_offset);
+        TerminalView {
+            unchanged: false,
+            seq: z_seq,
+            rows: z_rows,
+            cols: z_cols,
+            cursor_row: z_cursor_row,
+            cursor_col: z_cursor_col,
+            alternate_screen: z_alternate,
+            bracketed_paste: z_bracketed_paste,
+            application_cursor: z_application_cursor,
+            hide_cursor: z_hide_cursor,
+            modified_keys: z_modified_keys,
+            cursor_shape: z_cursor_shape,
+            mouse: z_mouse,
+            mouse_tracking: z_mouse_tracking,
+            history_lines: z_history_lines,
+            history_base: z_history_base,
+            scroll_offset: z_actual_offset,
+            text: z_text,
+            wrapped: z_wrapped,
+            runs: z_runs,
+            clipboard: z_clipboard,
+            cwd: z_cwd,
+        }
     }
 
     fn read_terminal_locked(c_session: &LiveSession, c_term: &mut Terminal, c_args: &Value, c_actor: Actor) -> Value {
@@ -2271,16 +3182,16 @@ impl Backend {
             return c_term.unchanged(z_clipboard);
         }
         let z_seq = c_term.seq;
+        let z_history_lines = c_term.history_lines();
+        let z_history_base = c_term.history_base();
         // 只读取当前一页, 避免每次按键回显都复制整份历史缓存.
         let z_screen = c_term.parser.screen_mut();
         let z_previous_offset = z_screen.scrollback();
-        z_screen.set_scrollback(MAX_SCROLLBACK);
-        let z_history_lines = z_screen.scrollback();
-        z_screen.set_scrollback(z_offset);
+        z_screen.set_scrollback(z_offset.min(z_history_lines));
         let z_actual_offset = z_screen.scrollback();
         let (row, col) = z_screen.cursor_position();
         let z_alternate = z_screen.alternate_screen();
-        let mut z_result = json!({"seq":z_seq,"cols":z_screen.size().1,"rows":z_screen.size().0,"cursor_row":row,"cursor_col":col,"alternate_screen":z_alternate,"bracketed_paste":z_screen.bracketed_paste(),"application_cursor":z_screen.application_cursor(),"hide_cursor":z_screen.hide_cursor(),"scrollback_lines":z_history_lines,"scroll_offset":z_actual_offset});
+        let mut z_result = json!({"seq":z_seq,"cols":z_screen.size().1,"rows":z_screen.size().0,"cursor_row":row,"cursor_col":col,"alternate_screen":z_alternate,"bracketed_paste":z_screen.bracketed_paste(),"application_cursor":z_screen.application_cursor(),"hide_cursor":z_screen.hide_cursor(),"scrollback_lines":z_history_lines,"history_base":z_history_base,"scroll_offset":z_actual_offset});
         if c_actor != Actor::User {
             z_result["text"] = json!(tail_lines(&z_screen.contents(), z_max));
         }
@@ -2298,26 +3209,15 @@ impl Backend {
             let z_rows = z_rows.min(MAX_TERMINAL_LINES);
             z_result["text"] = json!(z_screen.rows(0, z_cols).take(usize::from(z_rows)).collect::<Vec<_>>().join("\n"));
             z_result["wrapped"] = json!((0..z_rows).filter(|r| !z_alternate && z_screen.row_wrapped(*r)).collect::<Vec<_>>());
-            // 片段行号从历史顶端算起: 滚动或新输出时同一行编号不变, 界面只需增删出入视野的行.
-            let z_base = (z_history_lines - z_actual_offset) as i32;
-            let mut z_runs = Vec::new();
-            page_runs(z_screen, z_rows, z_base, &mut z_runs);
-            // 翻看历史时额外给出上下各一页, 滚动时新露出的行已有内容, 不会先空白再跳出文字.
-            if z_actual_offset > 0 && !z_alternate {
-                for z_page in [z_actual_offset + usize::from(z_rows), z_actual_offset.saturating_sub(usize::from(z_rows))] {
-                    z_screen.set_scrollback(z_page);
-                    let l_page = z_screen.scrollback();
-                    if l_page != z_actual_offset {
-                        page_runs(z_screen, z_rows, z_base + z_actual_offset as i32 - l_page as i32, &mut z_runs);
-                    }
-                }
-            }
-            z_result["runs"] = json!(z_runs);
+            // 片段行号从历史顶端算起: 滚动或新输出时同一行编号不变, 翻看历史时上下预加载页按全局行号去重.
+            let z_typed = collect_viewport_runs(z_screen, z_rows, z_history_lines, z_actual_offset, z_alternate);
+            z_result["runs"] = json!(runs_to_json(z_typed));
         }
         z_screen.set_scrollback(z_previous_offset);
         z_result["modified_keys"] = json!(c_term.key_mode());
         z_result["cursor_shape"] = json!(c_term.cursor_shape);
         if let Some(z_text) = z_clipboard { z_result["clipboard"] = json!(z_text); }
+        if let Some(z_cwd) = &c_term.cwd { z_result["cwd"] = json!(z_cwd); }
         z_result
     }
 
@@ -2476,18 +3376,18 @@ impl Backend {
         c_close_tab: bool,
         c_keep_transfers: bool,
         c_only_offline: bool,
-    ) -> Result<bool> {
+    ) -> Result<DisconnectOutcome> {
         let (z_session, z_connection_id) = {
             let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let z_tab = z_state.tabs.iter().find(|c| c.id == c_id).context("标签已关闭")?;
             (z_state.sessions.get(c_id).cloned(), z_tab.connection_id.clone())
         };
-        // c_only_offline: 只处理已断开或失败的会话, 在线时不动它并返回 false. 检查、授权和之后的摘除都针对取到的同一个对象.
+        // c_only_offline: 只处理已断开、失败或自动重连中的会话, 在线时不动它并返回 Skipped. 检查、授权和之后的摘除都针对取到的同一个对象.
         if c_only_offline && z_session.as_ref().is_some_and(|c| {
             let l_status = c.status.lock().unwrap_or_else(PoisonError::into_inner);
-            !matches!(l_status.as_str(), "disconnected" | "authentication_failed") && !l_status.starts_with("error:")
+            !matches!(l_status.as_str(), "disconnected" | "authentication_failed" | "reconnecting") && !l_status.starts_with("error:")
         }) {
-            return Ok(false);
+            return Ok(DisconnectOutcome::Skipped);
         }
         if let Some(z_session) = &z_session {
             if c_actor == Actor::Mcp {
@@ -2501,7 +3401,7 @@ impl Backend {
             }
         }
         // 并发重连可能已在同一标签装入新会话: 只断开时不动它和它的任务; 关闭标签时连同新会话一并关闭.
-        let z_newer = {
+        let (z_newer, z_removed) = {
             let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let z_newer = z_state.sessions.get(c_id).filter(|c| !z_session.as_ref().is_some_and(|l| Arc::ptr_eq(l, c))).cloned();
             // MCP 关闭标签时新会话的授权也要核对, 未授权就整体放弃, 不关闭用户的新连接.
@@ -2509,7 +3409,7 @@ impl Backend {
                 !(c_close_tab && c_actor == Actor::Mcp && z_newer.as_ref().is_some_and(|c| !self.mcp_permitted(&c.connection))),
                 "标签已重新连接, 请重试"
             );
-            if z_newer.is_none() || c_close_tab {
+            let z_removed = if z_newer.is_none() || c_close_tab {
                 for z_task in z_state.tasks.values() {
                     if let Ok(mut z_task) = z_task.lock() {
                         if z_task.session_id == c_id && !(c_keep_transfers && matches!(z_task.kind.as_str(), "upload" | "download")) {
@@ -2517,15 +3417,17 @@ impl Backend {
                         }
                     }
                 }
-                z_state.sessions.remove(c_id);
-            }
+                z_state.sessions.remove(c_id)
+            } else {
+                None
+            };
             if c_close_tab {
                 z_state.tabs.retain(|c| c.id != c_id);
                 if z_state.active_session_id.as_deref() == Some(c_id) {
                     z_state.active_session_id = z_state.tabs.last().map(|c| c.id.clone());
                 }
             }
-            z_newer.filter(|_| c_close_tab)
+            (z_newer.filter(|_| c_close_tab), z_removed)
         };
         if let Some(z_newer) = &z_newer {
             close_session(z_newer, "disconnected", false);
@@ -2553,12 +3455,13 @@ impl Backend {
                 }
             });
         }
-        Ok(true)
+        Ok(DisconnectOutcome::Disconnected(z_removed))
     }
 
     async fn run_command(self: &Arc<Self>, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_session = self.session_args(&c_args, c_actor)?;
-        let z_command = required_string(&c_args, "command")?.to_owned();
+        // 统一规范 Windows \r\n 为 LF, 避免远端 Linux /bin/sh 执行多行脚本报 $'\r' 错误.
+        let z_command = crate::commands::normalize_command_newlines(required_string(&c_args, "command")?);
         ensure!(
             !z_command.trim().is_empty() && z_command.len() <= MAX_INPUT,
             "命令为空或超过 16 KiB"
@@ -2585,7 +3488,7 @@ impl Backend {
             },
             string_arg(&c_args, "_client"),
         )?;
-        // wait_seconds 内完成则直接返回输出, 省去再调 get_task; 本机调用 20 秒超时, 等待上限 15 秒.
+        // wait_seconds 内完成则直接返回输出, 省去再调 get_task; MCP 工具超时 40 秒, 等待上限 15 秒.
         let z_wait = c_args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(if c_actor == Actor::Mcp { 10 } else { 0 }).min(15);
         let Some(z_task_id) = z_created.get("task_id").and_then(Value::as_str).filter(|_| z_wait > 0) else {
             return Ok(z_created);
@@ -2624,7 +3527,10 @@ impl Backend {
             match l_result {
                 Err(err) if sftp_retryable(&err) => {
                     if let Some(l_raw) = l_operation.channel.and_then(|c| c.upgrade()) {
-                        drop_browse_sftp(&z_session, &l_raw);
+                        let l_link_key = drop_browse_sftp(&z_session, &l_raw);
+                        if l_link_key != 0 {
+                            mark_suspect_by_key(&z_session, l_link_key);
+                        }
                     }
                     // 读取和写入前的准备可以重试一次. 已开始修改时, 服务器可能已经执行.
                     if z_retried || l_operation.write_started {
@@ -2802,7 +3708,7 @@ impl Backend {
         let z_sftp = match z_cached {
             Some(l_cached) => l_cached,
             None => {
-                _z_permit = tokio::time::timeout(Duration::from_secs(5), c_session.file_slot.lock())
+                _z_permit = tokio::time::timeout(Duration::from_secs(15), c_session.file_slot.lock())
                     .await
                     .map_err(|_| anyhow::anyhow!("等待目录浏览通道超时"))?;
                 self.browse_sftp(c_session, &c_session.ssh_handle()?).await?
@@ -3029,7 +3935,10 @@ impl Backend {
     }
 
     async fn lock_browse<'a>(&self, c_session: &'a Arc<LiveSession>, c_operation: &mut BrowseOperation) -> Result<(tokio::sync::MutexGuard<'a, ()>, Arc<RawSftpSession>)> {
-        let z_guard = c_session.file_slot.lock().await;
+        // 与 list_files 一致增加 30 秒超时, 避免前序操作卡死导致新建/改名/删改永久挂起.
+        let z_guard = tokio::time::timeout(Duration::from_secs(30), c_session.file_slot.lock())
+            .await
+            .map_err(|_| anyhow::anyhow!("等待其他文件操作完成超时"))?;
         let z_sftp = self.browse_sftp(c_session, &c_session.ssh_handle()?).await?;
         c_operation.channel = Some(Arc::downgrade(&z_sftp));
         Ok((z_guard, z_sftp))
@@ -3099,6 +4008,9 @@ impl Backend {
         let local = PathBuf::from(z_local_raw);
         // 相对路径会按程序工作目录解析, 文件落到用户想不到的位置; Windows 上还要求带盘符.
         ensure!(local.is_absolute() && local.file_name().is_some(), "本机路径必须是有效绝对路径");
+        if !z_upload && cfg!(windows) {
+            validate_windows_local_path(&local)?;
+        }
         if c_actor == Actor::Mcp {
             ensure!(!local.components().any(|c| matches!(c, std::path::Component::ParentDir)), "本机路径不能包含上级目录跳转 (..)");
         }
@@ -3320,7 +4232,7 @@ impl Backend {
     }
 
     async fn run_task(
-        &self,
+        self: &Arc<Self>,
         c_session: &Arc<LiveSession>,
         c_task: &Arc<Mutex<Task>>,
         c_spec: TaskSpec,
@@ -3427,13 +4339,14 @@ impl Backend {
                 if directory {
                     self.run_directory_transfer(&mut z_session, c_task, upload, local, remote, overwrite, c_cancel).await
                 } else {
-                    self.transfer_file(&mut z_session, c_task, upload, local, remote, overwrite, c_cancel).await
+                    self.transfer_file(&mut z_session, c_task, upload, local, remote, overwrite, c_cancel, None).await
                 }
             }
         }
     }
 
     // 传输一个文件, 网络中断时自动重连续传; 标签重连后 c_session 换成新会话, 文件夹任务的后续文件沿用.
+    // c_parallel: 文件夹 3 路并发小文件批传入共享协调器, 由外层按文件完成单调累加进度并协调重试状态.
     async fn transfer_file(
         &self,
         c_session: &mut Arc<LiveSession>,
@@ -3443,7 +4356,9 @@ impl Backend {
         remote: String,
         overwrite: bool,
         c_cancel: &mut oneshot::Receiver<()>,
+        c_parallel: Option<Arc<ParallelBatchSync>>,
     ) -> Result<()> {
+        let z_quiet_progress = c_parallel.is_some();
         let z_part = PartOwner::new();
         let z_committing = AtomicBool::new(false);
         // 断点: (从头连续可靠写入的字节数, 首次打开时源文件的 (长度, 修改时间)); 重试时从断点继续, 并确认源文件未变.
@@ -3451,10 +4366,26 @@ impl Backend {
         // 上传取消时沿用原通道关闭句柄、删除临时文件, 免去重新建立 SFTP 的往返.
         let mut z_remote_part = None;
         let mut z_failures = 0u32;
+        let mut z_fast_switched = false;
         let z_result = loop {
             let l_before = z_resume.0;
             let mut l_link_used = None;
-            let mut l_transfer = Box::pin(self.run_transfer(c_session, c_task, upload, local.clone(), remote.clone(), overwrite, &z_part, &z_committing, &mut z_resume, &mut l_link_used, &mut z_remote_part));
+            let mut l_reused_idle = false;
+            let mut l_transfer = Box::pin(self.run_transfer(
+                c_session,
+                c_task,
+                upload,
+                local.clone(),
+                remote.clone(),
+                overwrite,
+                &z_part,
+                &z_committing,
+                &mut z_resume,
+                &mut l_link_used,
+                &mut l_reused_idle,
+                &mut z_remote_part,
+                z_quiet_progress,
+            ));
             // 进入提交阶段 (改名落盘) 后取消不再中断: 提交会照常完成, 等它结束才能如实报告结果并刷新目录.
             let l_result = tokio::select! {
                 biased;
@@ -3474,6 +4405,13 @@ impl Backend {
             if !channel_open_refused(&err) {
                 mark_suspect(c_session, l_link_used.as_ref());
             }
+            // 从空闲池复用的旧会话在首包 (0 进度前) 遇到网络错误, 多为代理静默掐断的半开句柄:
+            // 跳过首次 2 秒退避立即换新连接重试一次 (每文件至多 1 次, 防止热循环).
+            if l_reused_idle && z_resume.0 == 0 && !z_fast_switched && !channel_open_refused(&err) {
+                z_fast_switched = true;
+                drop(z_remote_part.take());
+                continue;
+            }
             // 本次有新进度就重新计数: 长时间传输中偶发的多次中断都能恢复, 连续失败才放弃.
             if z_resume.0 > l_before {
                 z_failures = 0;
@@ -3484,7 +4422,7 @@ impl Backend {
             }
             // 重试前释放旧通道, 兼容每连接只允许打开一个通道的服务器.
             drop(z_remote_part.take());
-            if let Err(l_stop) = self.retry_wait(c_session, c_task, err, z_failures, c_cancel).await {
+            if let Err(l_stop) = self.retry_wait(c_session, c_task, err, z_failures, c_cancel, c_parallel.as_ref()).await {
                 break Err(l_stop);
             }
         };
@@ -3503,7 +4441,7 @@ impl Backend {
                         return true;
                     }
                     match self.open_transfer_raw(c_session, c_task, None).await {
-                        Ok((l_raw, _, _)) => remove_remote_part(&l_raw, l_path, None).await,
+                        Ok((l_raw, _, _, _, _)) => remove_remote_part(&l_raw, l_path, None).await,
                         Err(_) => false,
                     }
                 } else {
@@ -3545,8 +4483,17 @@ impl Backend {
         c_err: anyhow::Error,
         c_failures: u32,
         c_cancel: &mut oneshot::Receiver<()>,
+        c_parallel: Option<&Arc<ParallelBatchSync>>,
     ) -> Result<()> {
-        mark_task(c_task, "retrying", Some(safe_error(&format!("{c_err:#}"))));
+        let z_err_text = safe_error(&format!("{c_err:#}"));
+        let _z_retry_guard = c_parallel.map(|c| c.enter_retry());
+        if c_parallel.is_none_or(|c| c.all_retrying()) {
+            mark_task(c_task, "retrying", Some(z_err_text));
+        } else if let Ok(mut t) = c_task.lock() {
+            // 并发批中仍有其余健康子任务在传输: 保留 running 状态不打断进度条与速率, 仅累加诊断记录.
+            t.transfer_retries += 1;
+            t.last_transfer_error = Some(z_err_text);
+        }
         // 等待逐次加长 (2、4、8、16 秒, 之后每 30 秒), 合计约 4 分钟; 等待期间可取消.
         let z_wait = Duration::from_secs((1u64 << c_failures.min(5)).min(30));
         tokio::select! {
@@ -3559,7 +4506,7 @@ impl Backend {
         let z_current = self.state.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(&c_session.id).cloned();
         // 新会话的主机指纹在握手完成后才有: 尚未确认时本轮仍沿用旧会话, 下次失败后再判断.
         let z_print = |c: &LiveSession| c.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if let Some(z_current) = z_current.filter(|c| !Arc::ptr_eq(c, c_session) && z_print(c).is_some()) {
+        if let Some(z_current) = z_current.filter(|c| c.link > c_session.link && z_print(c).is_some()) {
             // 同一地址和账号也可能换了一台机器 (指纹不同): 续传数据来自不同服务器会拼出错误的文件, 不能续传.
             if z_print(&z_current) != z_print(c_session) {
                 return Err(c_err.context("标签已重新连接, 服务器主机指纹与原连接不同, 无法续传"));
@@ -3577,14 +4524,18 @@ impl Backend {
             }
             *c_session = z_current;
         }
-        mark_task(c_task, "preparing", None);
+        // 并发批下若其余子任务已在 running 中, 不退回 preparing 覆盖共享状态.
+        if c_parallel.is_none() || c_task.lock().is_ok_and(|c| c.status != "running") {
+            mark_task(c_task, "preparing", None);
+        }
         Ok(())
     }
 
     // 文件夹占一个任务: 先扫描并建好目录结构, 再逐个文件走单文件传输 (临时文件、续传、自动重连都相同), 不受任务队列上限影响.
-    // 单个文件失败不影响其余文件, 结束时汇总; 取消或连接恢复不了时才停止, 已完成的文件保留.
+    // 独立连接可用时, 对连续小文件 (<= 1 MiB) 启用 3 路同连接并发流水线, 消除高 RTT 代理下逐个文件往返放大;
+    // 大文件 (> 1 MiB) 或退回主连接时自动保持单路顺序跑满滑窗. 单个文件失败不影响其余文件, 结束时汇总.
     async fn run_directory_transfer(
-        &self,
+        self: &Arc<Self>,
         c_session: &mut Arc<LiveSession>,
         c_task: &Arc<Mutex<Task>>,
         c_upload: bool,
@@ -3618,7 +4569,7 @@ impl Backend {
             if !channel_open_refused(&err) {
                 mark_suspect(c_session, l_link_used.as_ref());
             }
-            self.retry_wait(c_session, c_task, err, z_failures, c_cancel).await?;
+            self.retry_wait(c_session, c_task, err, z_failures, c_cancel, None).await?;
         };
         {
             let mut l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3629,7 +4580,151 @@ impl Backend {
         mark_task(c_task, "running", None);
         let mut z_failed = 0;
         let mut z_first_error = String::new();
-        for (z_local, z_remote, z_size) in z_files {
+        let mut z_queue: VecDeque<(PathBuf, String, u64)> = z_files.into();
+        while !z_queue.is_empty() {
+            let l_allow_parallel = c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+                && !c_task.lock().is_ok_and(|c| c.via_main_link);
+            let l_parallel_small = l_allow_parallel
+                && z_queue.len() >= 2
+                && z_queue[0].2 <= DIR_SMALL_FILE_LIMIT
+                && z_queue[1].2 <= DIR_SMALL_FILE_LIMIT;
+            if l_parallel_small {
+                let mut l_batch: VecDeque<(PathBuf, String, u64)> = VecDeque::new();
+                while l_batch.len() < 24
+                    && z_queue.front().is_some_and(|c| c.2 <= DIR_SMALL_FILE_LIMIT)
+                {
+                    if let Some(l_item) = z_queue.pop_front() {
+                        l_batch.push_back(l_item);
+                    }
+                }
+                let mut l_running = tokio::task::JoinSet::new();
+                let mut l_cancels: HashMap<usize, oneshot::Sender<()>> = HashMap::new();
+                let l_batch_sync = Arc::new(ParallelBatchSync::default());
+                let mut l_job_id = 0usize;
+                let mut l_fatal: Option<anyhow::Error> = None;
+                let mut l_cancelled = false;
+                let l_batch_start = Instant::now();
+                while !l_batch.is_empty() || !l_running.is_empty() {
+                    let l_can_spawn = !l_cancelled
+                        && l_fatal.is_none()
+                        && !c_task.lock().is_ok_and(|c| c.via_main_link);
+                    while l_can_spawn && l_running.len() < DIR_SMALL_FILE_CONCURRENCY {
+                        if c_task.lock().unwrap_or_else(PoisonError::into_inner).cancel.is_none() {
+                            l_cancelled = true;
+                            cancel_all(&mut l_cancels);
+                            break;
+                        }
+                        let Some((l_local, l_remote, l_size)) = l_batch.pop_front() else {
+                            break;
+                        };
+                        let l_name = l_remote[c_remote.len() + 1..].to_owned();
+                        {
+                            let mut l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
+                            l_task.current = l_name.clone();
+                            l_task.file_bytes = 0;
+                            l_task.file_total = l_size;
+                        }
+                        let (l_tx, mut l_rx) = oneshot::channel();
+                        let l_id = l_job_id;
+                        l_job_id += 1;
+                        l_cancels.insert(l_id, l_tx);
+                        let l_self = self.clone();
+                        let mut l_sess = c_session.clone();
+                        let l_task = c_task.clone();
+                        let l_sync = l_batch_sync.clone();
+                        let l_worker_guard = l_sync.enter_worker();
+                        l_running.spawn(async move {
+                            let _l_guard = l_worker_guard;
+                            let l_res = l_self
+                                .transfer_file(&mut l_sess, &l_task, c_upload, l_local, l_remote, c_overwrite, &mut l_rx, Some(l_sync))
+                                .await;
+                            (l_id, l_name, l_size, l_sess, l_res)
+                        });
+                    }
+                    // 期间退回主连接时, 把未派发的小文件放回队列头部改走单路串行.
+                    if !l_can_spawn && !l_batch.is_empty() && !l_cancelled && l_fatal.is_none() {
+                        while let Some(l_item) = l_batch.pop_back() {
+                            z_queue.push_front(l_item);
+                        }
+                    }
+                    if l_running.is_empty() {
+                        break;
+                    }
+                    let l_done = if l_cancelled {
+                        l_running.join_next().await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = &mut *c_cancel => {
+                                l_cancelled = true;
+                                cancel_all(&mut l_cancels);
+                                continue;
+                            }
+                            l_next = l_running.join_next() => l_next,
+                        }
+                    };
+                    let Some(l_joined) = l_done else { break; };
+                    let (l_id, l_name, l_size, l_sess, l_res) = l_joined.context("文件夹并发传输任务异常")?;
+                    l_cancels.remove(&l_id);
+                    // 并发子任务可能乱序返回, 仅按会话代次单调升级, 避免旧会话倒退覆盖新会话.
+                    if l_sess.link > c_session.link {
+                        *c_session = l_sess;
+                    }
+                    if let Err(err) = &l_res
+                        && (err.root_cause().to_string() == "任务已取消" || sftp_retryable(err))
+                    {
+                        if l_fatal.is_none() {
+                            cancel_all(&mut l_cancels);
+                            l_fatal = l_res.err();
+                        }
+                        continue;
+                    }
+                    let mut l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
+                    match l_res {
+                        Ok(()) => {
+                            let l_prev = l_task.base_bytes;
+                            l_task.base_bytes += l_size;
+                            l_task.files_done += 1;
+                            let l_bytes = l_task.base_bytes;
+                            l_task.bytes = l_bytes;
+                            ensure_task_running_locked(&mut l_task);
+                            if l_size > 0 {
+                                if l_task.speed_samples.is_empty()
+                                    || l_task.speed_samples.back().is_some_and(|&(_, l_b)| l_bytes < l_b)
+                                {
+                                    l_task.speed_samples.clear();
+                                    l_task.speed_bytes_per_sec = 0;
+                                    l_task.speed_samples.push_back((l_batch_start, l_prev));
+                                }
+                                sample_transfer_speed(&mut l_task, l_bytes, Instant::now());
+                            }
+                        }
+                        Err(err) => {
+                            let l_error = safe_error(&format!("{err:#}"));
+                            directory_note(&mut l_task.stderr, format!("失败 {l_name}: {l_error}"));
+                            if z_failed == 0 {
+                                z_first_error = l_error;
+                            }
+                            z_failed += 1;
+                            l_task.files_failed += 1;
+                            l_task.total = l_task.total.map(|c| c.saturating_sub(l_size));
+                            l_task.bytes = l_task.base_bytes;
+                        }
+                    }
+                }
+                if l_cancelled {
+                    bail!("任务已取消");
+                }
+                if let Some(err) = l_fatal {
+                    return Err(err);
+                }
+                mark_task(c_task, "running", None);
+                continue;
+            }
+
+            let Some((z_local, z_remote, z_size)) = z_queue.pop_front() else {
+                break;
+            };
             let z_name = z_remote[c_remote.len() + 1..].to_owned();
             {
                 let mut l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3639,7 +4734,7 @@ impl Backend {
                 l_task.file_bytes = 0;
                 l_task.file_total = z_size;
             }
-            let l_result = self.transfer_file(c_session, c_task, c_upload, z_local, z_remote, c_overwrite, c_cancel).await;
+            let l_result = self.transfer_file(c_session, c_task, c_upload, z_local, z_remote, c_overwrite, c_cancel, None).await;
             if let Err(err) = &l_result {
                 // 重连次数已用尽的网络错误, 后面的文件同样传不了.
                 if err.root_cause().to_string() == "任务已取消" || sftp_retryable(err) {
@@ -3662,6 +4757,9 @@ impl Backend {
                         z_failed += 1;
                         l_task.files_failed += 1;
                         l_task.total = l_task.total.map(|c| c.saturating_sub(z_size));
+                        // 进度回退至 base_bytes 时同步清空测速样本, 避免下一批小文件采样与旧高点相减下溢.
+                        l_task.speed_samples.clear();
+                        l_task.speed_bytes_per_sec = 0;
                     }
                 }
                 l_task.bytes = l_task.base_bytes;
@@ -3697,7 +4795,7 @@ impl Backend {
                 .context("扫描本地文件夹异常")??;
             // 建完目录后若是独立连接上的会话则放回 idle_upload, 首个文件直接复用省去再开通道和初始化往返;
             // 主连接或仅允许单通道的服务器仍会按需释放或让出通道.
-            let (z_raw, z_version, z_link) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
+            let (z_raw, z_version, z_link, _, _) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
             let mut z_dirs_iter = z_dirs.into_iter();
             if let Some(z_root) = z_dirs_iter.next() {
                 // 根目录的创建结果 (见 run_directory_transfer): 超时或断线时结果未知, 记下以便重试时如实提示.
@@ -3800,7 +4898,7 @@ impl Backend {
             return Ok((z_files, z_notes, z_failed));
         }
         const MAX_DIRECTORY_DEPTH: usize = 64;
-        let (z_raw, z_version, z_link) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
+        let (z_raw, z_version, z_link, _, _) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
         let mut z_files = Vec::new();
         let mut z_notes = String::new();
         let mut z_dirs = Vec::new();
@@ -3961,7 +5059,16 @@ impl Backend {
     async fn transfer_handle(&self, c_session: &Arc<LiveSession>, c_task: Option<&Arc<Mutex<Task>>>) -> Result<SshLink> {
         let z_main = c_session.handle.lock().unwrap_or_else(PoisonError::into_inner)
             .as_ref().filter(|c| !c.is_closed()).cloned();
-        let mut z_slot = c_session.transfer.lock().await;
+        let z_closed_fut = c_session.closed_notify.notified();
+        tokio::pin!(z_closed_fut);
+        if c_session.transfer_socket.lock().unwrap_or_else(PoisonError::into_inner).1 {
+            return Err(anyhow::Error::new(russh::Error::Disconnect).context("SSH 尚未连接"));
+        }
+        let mut z_slot = tokio::select! {
+            biased;
+            _ = &mut z_closed_fut => return Err(anyhow::Error::new(russh::Error::Disconnect).context("SSH 尚未连接")),
+            l_slot = c_session.transfer.lock() => l_slot,
+        };
         if let Some(l_link) = z_slot.0.as_ref().filter(|c| !c.handle.is_closed()) {
             // 这条连接上的传输出过可重试错误, 或长时间未收到数据: 先快速探活 (5 秒超时).
             // ping 与普通消息同走出站队列, 出站卡住或静默断线时只有这样才能及时发现, 避免在开通道阶段白等 30-50 秒.
@@ -3970,7 +5077,12 @@ impl Backend {
             if !l_suspect && !l_link.transfer_idle() {
                 return Ok(l_link.clone());
             }
-            if l_link.probe_transfer().await {
+            let l_probed = tokio::select! {
+                biased;
+                _ = &mut z_closed_fut => return Err(anyhow::Error::new(russh::Error::Disconnect).context("SSH 尚未连接")),
+                l_ok = l_link.probe_transfer() => l_ok,
+            };
+            if l_probed {
                 c_session.transfer_suspect.lock().unwrap_or_else(PoisonError::into_inner).1 = false;
                 return Ok(l_link.clone());
             }
@@ -3980,17 +5092,25 @@ impl Backend {
         }
         // 先确认有可复用的凭据, 没有 (键盘交互认证等) 时不必先建连再失败.
         let z_auth = c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_prev_fails = z_slot.1.as_ref().map_or(0, |c| c.2);
         let z_recent_failure = z_slot.1.as_ref().filter(|c| Instant::now() < c.0 && z_main.is_some());
         let z_reason = match (z_auth, z_recent_failure) {
             (None, _) => "当前认证方式不能自动建立独立连接".into(),
-            (Some(_), Some((_, l_reason))) => l_reason.clone(),
+            (Some(_), Some((_, l_reason, _))) => l_reason.clone(),
             (Some(l_auth), None) => {
                 // 握手失败或被取消时, 守卫关闭套接字以结束 russh 后台任务.
                 let l_socket = SocketGuard(Mutex::new(None));
-                let l_wait = Duration::from_secs(if z_main.is_some() { 15 } else { 30 });
+                let l_via_proxy = c_session.main_link.via_proxy()
+                    || c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+                // 代理链路下建连含代理握手 + SSH 握手 + 认证, 放宽到 30 秒, 避免代理偶发抖动频繁退回主连接限速.
+                let l_wait = Duration::from_secs(if l_via_proxy || z_main.is_none() { 30 } else { 20 });
                 let l_state = Arc::new(SshLinkState::default());
-                let l_connected = tokio::time::timeout(l_wait, self.connect_transfer(c_session, &l_socket.0, l_state.clone(), l_auth)).await;
-                let (l_cooldown, l_reason) = match l_connected {
+                let l_connected = tokio::select! {
+                    biased;
+                    _ = &mut z_closed_fut => return Err(anyhow::Error::new(russh::Error::Disconnect).context("SSH 尚未连接")),
+                    l_res = tokio::time::timeout(l_wait, self.connect_transfer(c_session, &l_socket.0, l_state.clone(), l_auth)) => l_res,
+                };
+                let (l_cooldown, l_reason, l_fails) = match l_connected {
                     Ok(Ok(Some(l_handle))) => {
                         let l_registered = self.state.lock().unwrap_or_else(PoisonError::into_inner)
                             .sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, c_session));
@@ -4010,11 +5130,19 @@ impl Backend {
                         z_slot.1 = None;
                         return Ok(l_link);
                     }
-                    Ok(Ok(None)) => (60, "传输连接认证失败".into()),
-                    Ok(Err(err)) => (8, safe_error(&format!("{err:#}"))),
-                    Err(_) => (8, "建立独立连接超时".into()),
+                    Ok(Ok(None)) => (60, "传输连接认证失败".into(), z_prev_fails.saturating_add(1)),
+                    Ok(Err(err)) => {
+                        let l_next = z_prev_fails.saturating_add(1);
+                        let l_cool = match l_next { 1 => 15, 2 => 30, _ => 60 };
+                        (l_cool, safe_error(&format!("{err:#}")), l_next)
+                    }
+                    Err(_) => {
+                        let l_next = z_prev_fails.saturating_add(1);
+                        let l_cool = match l_next { 1 => 15, 2 => 30, _ => 60 };
+                        (l_cool, "建立独立连接超时".into(), l_next)
+                    }
                 };
-                z_slot.1 = Some((Instant::now() + Duration::from_secs(l_cooldown), l_reason.clone()));
+                z_slot.1 = Some((Instant::now() + Duration::from_secs(l_cooldown), l_reason.clone(), l_fails));
                 l_reason
             }
         };
@@ -4036,7 +5164,11 @@ impl Backend {
             let l_suspect = *c_session.transfer_suspect.lock().unwrap_or_else(PoisonError::into_inner);
             let mut l_slot = c_session.browse_sftp.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((l_sftp, l_link, l_alive)) = l_slot.as_ref() {
-                let l_link_ok = *l_link == 0 || l_suspect == (*l_link, false);
+                let l_link_ok = if *l_link == 0 {
+                    !c_handle.is_closed()
+                } else {
+                    l_suspect == (*l_link, false)
+                };
                 if l_alive.load(Ordering::Acquire) && l_link_ok {
                     return Ok(l_sftp.clone());
                 }
@@ -4058,8 +5190,8 @@ impl Backend {
         };
         let z_alive = z_stream.alive();
         let z_sftp = russh_sftp::client::RawSftpSession::new(z_stream);
-        z_sftp.set_timeout(10);
-        tokio::time::timeout(Duration::from_secs(10), z_sftp.init())
+        z_sftp.set_timeout(20);
+        tokio::time::timeout(Duration::from_secs(20), z_sftp.init())
             .await
             .context("初始化SFTP超时")??;
         let z_sftp = Arc::new(z_sftp);
@@ -4075,12 +5207,21 @@ impl Backend {
 
     // c_socket: 握手开始前存入套接字副本 (见 ssh_connect), 调用方超时放弃时据此关闭.
     async fn connect_transfer(&self, c_session: &Arc<LiveSession>, c_socket: &Mutex<Option<SshSocket>>, c_link: Arc<SshLinkState>, c_auth: TransferAuth) -> Result<Option<client::Handle<SshHandler>>> {
-        let z_handler = SshHandler { session: Arc::downgrade(c_session), store: self.store.clone(), link: c_link, transfer: true };
+        let z_confirmed = c_session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_handler = SshHandler {
+            session: Arc::downgrade(c_session),
+            store: self.store.clone(),
+            link: c_link,
+            target: connection_target(&c_session.connection),
+            transfer: true,
+            confirmed_fingerprint: z_confirmed,
+            host_key_mismatch: None,
+        };
         let z_user = &c_session.connection.username;
         let z_proxy = c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).clone();
         // 关闭会话时代理配置已清空: 不能当成直连, 否则会暴露本机地址.
         ensure!(z_proxy.is_some() || c_session.connection.proxy_id.is_none(), "会话已关闭, 不建立传输连接");
-        let mut z_handle = ssh_connect(&c_session.connection, z_proxy.as_deref(), z_handler, c_socket).await?;
+        let mut z_handle = ssh_connect(&c_session.connection, z_proxy.as_deref(), z_handler, c_socket, None).await?;
         let z_success = match c_auth {
             TransferAuth::Key(l_key) => authenticate_key(&mut z_handle, z_user, l_key, 10, 20).await?,
             TransferAuth::Password(l_password) => authenticate_password(&mut z_handle, z_user, l_password.as_str(), 20).await?,
@@ -4088,10 +5229,20 @@ impl Backend {
         Ok(z_success.then_some(z_handle))
     }
 
-    async fn open_transfer_raw(&self, c_session: &Arc<LiveSession>, c_task: &Arc<Mutex<Task>>, c_link_used: Option<&mut Option<SshLink>>) -> Result<(Arc<russh_sftp::client::RawSftpSession>, russh_sftp::protocol::Version, Option<(SshLink, Arc<AtomicBool>)>)> {
+    async fn open_transfer_raw(
+        &self,
+        c_session: &Arc<LiveSession>,
+        c_task: &Arc<Mutex<Task>>,
+        c_link_used: Option<&mut Option<SshLink>>,
+    ) -> Result<(Arc<russh_sftp::client::RawSftpSession>, russh_sftp::protocol::Version, Option<(SshLink, Arc<AtomicBool>)>, bool, usize)> {
         if let Some((l_link, l_alive, (l_raw, l_version))) = take_idle_sftp(c_session).await {
             record_transfer_link(c_task, c_link_used, &l_link);
-            return Ok((l_raw, l_version, Some((l_link, l_alive))));
+            let l_chunk = c_session
+                .sftp_download_chunk
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or(DOWNLOAD_CHUNK);
+            return Ok((l_raw, l_version, Some((l_link, l_alive)), true, l_chunk));
         }
         let (z_stream, z_link) = self.open_transfer_stream(c_session, c_task, c_link_used).await?;
         let z_alive = z_stream.alive();
@@ -4100,10 +5251,35 @@ impl Backend {
             z_stream,
             russh_sftp::client::Config { request_timeout_secs: 180, ..russh_sftp::client::Config::default() },
         );
-        let z_version = tokio::time::timeout(Duration::from_secs(12), z_raw.init())
+        let z_version = tokio::time::timeout(Duration::from_secs(20), z_raw.init())
             .await
             .context("建立SFTP会话超时")??;
-        Ok((Arc::new(z_raw), z_version, z_link.map(|c| (c, z_alive))))
+        let z_raw = Arc::new(z_raw);
+        let z_cached_chunk = *c_session.sftp_download_chunk.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_chunk = match z_cached_chunk {
+            Some(l_cached) => l_cached,
+            None => {
+                // 仅在服务端未声明扩展、返回有效响应或明确返回状态错误时落缓存; 超时/链路抖动仅本次退回默认, 下次可重探.
+                if z_version.extensions.contains_key("limits@openssh.com") {
+                    match tokio::time::timeout(Duration::from_secs(5), z_raw.limits()).await {
+                        Ok(Ok(l_limits)) => {
+                            let l_chunk = negotiate_download_chunk(Some((l_limits.max_packet_len, l_limits.max_read_len)));
+                            *c_session.sftp_download_chunk.lock().unwrap_or_else(PoisonError::into_inner) = Some(l_chunk);
+                            l_chunk
+                        }
+                        Ok(Err(russh_sftp::client::error::Error::Status(_))) => {
+                            *c_session.sftp_download_chunk.lock().unwrap_or_else(PoisonError::into_inner) = Some(DOWNLOAD_CHUNK);
+                            DOWNLOAD_CHUNK
+                        }
+                        Ok(Err(_)) | Err(_) => DOWNLOAD_CHUNK,
+                    }
+                } else {
+                    *c_session.sftp_download_chunk.lock().unwrap_or_else(PoisonError::into_inner) = Some(DOWNLOAD_CHUNK);
+                    DOWNLOAD_CHUNK
+                }
+            }
+        };
+        Ok((z_raw, z_version, z_link.map(|c| (c, z_alive)), false, z_chunk))
     }
 
     // 传输先写同目录、带任务标识的临时文件 (排他创建), 完成后改为目标名: 中途失败或取消时目标保持原样.
@@ -4121,13 +5297,15 @@ impl Backend {
         c_committing: &AtomicBool,
         c_resume: &mut (u64, Option<(u64, u64)>),
         c_link_used: &mut Option<SshLink>,
+        c_reused_idle: &mut bool,
         c_remote_part: &mut Option<(Arc<RawSftpSession>, Option<String>)>,
+        c_quiet_progress: bool,
     ) -> Result<()> {
         c_part.settle();
         let z_tag = c_part.tag(c_task);
         if c_upload {
             use russh_sftp::protocol::{FileAttributes, OpenFlags};
-            let ((mut source, z_source), (z_raw, z_version, z_link)) = tokio::try_join!(
+            let ((mut source, z_source), (z_raw, z_version, z_link, z_reused, _)) = tokio::try_join!(
                 async {
                     ensure!(tokio::fs::metadata(&c_local).await?.is_file(), "上传源必须是普通文件");
                     let l_file = tokio::fs::File::open(&c_local).await?;
@@ -4137,6 +5315,7 @@ impl Backend {
                 },
                 self.open_transfer_raw(c_session, c_task, Some(c_link_used)),
             )?;
+            *c_reused_idle = z_reused;
             let z_remote_part = c_remote_part.insert((z_raw.clone(), None));
             let total = z_source.len();
             let z_mtime = z_source.modified().ok().and_then(|c| c.duration_since(UNIX_EPOCH).ok()).map(|c| c.as_nanos() as u64);
@@ -4161,7 +5340,7 @@ impl Backend {
                             let mut l_local = vec![0u8; l_tail as usize];
                             source.seek(SeekFrom::Start(z_start - l_tail)).await.context("定位本地文件续传位置失败")?;
                             source.read_exact(&mut l_local).await.context("读取本地文件失败")?;
-                            let l_remote = read_remote_exact(&z_raw, &l_opened.handle, z_start - l_tail, l_tail as usize, Duration::from_secs(60)).await?;
+                            let l_remote = read_remote_exact(&z_raw, &l_opened.handle, z_start - l_tail, l_tail as usize, DOWNLOAD_CHUNK, Duration::from_secs(60)).await?;
                             l_remote == l_local
                         };
                         if !l_same {
@@ -4246,13 +5425,17 @@ impl Backend {
             if z_check_resume {
                 source.seek(SeekFrom::Start(z_start)).await.context("定位本地文件续传位置失败")?;
             }
-            mark_task(c_task, "running", None);
-            update_progress(c_task, z_start, total, false);
+            if !c_quiet_progress {
+                mark_task(c_task, "running", None);
+                update_progress(c_task, z_start, total, false);
+            } else {
+                ensure_task_running(c_task);
+            }
             let z_written = async {
-                let (z_sem, z_max_window) = if z_link.is_some() {
-                    (&c_session.upload_inflight, UPLOAD_WINDOW)
+                let (z_sem, z_max_window, z_min_window) = if z_link.is_some() {
+                    (&c_session.upload_inflight, UPLOAD_WINDOW, 8usize)
                 } else {
-                    (&c_session.upload_main_inflight, UPLOAD_MAIN_WINDOW)
+                    (&c_session.upload_main_inflight, UPLOAD_MAIN_WINDOW, 4usize)
                 };
                 // 起始窗口快速爬升, 慢速线路按实测吞吐限制在途量 (约 6 秒排队), 高速线路 1-2 个 RTT 即可拉满上限.
                 let mut z_window = TRANSFER_INITIAL_WINDOW.min(z_max_window);
@@ -4300,7 +5483,7 @@ impl Backend {
                         if !z_reading && z_writes.is_empty() {
                             break None;
                         }
-                        let l_target = transfer_target_window(z_window, z_max_window, z_acked - z_start, z_data_start.elapsed(), z_recent_rate, UPLOAD_CHUNK, 6.0);
+                        let l_target = transfer_target_window(z_window, z_max_window, z_min_window, z_acked - z_start, z_data_start.elapsed(), z_recent_rate, UPLOAD_CHUNK, 6.0);
                         let l_can_queue = z_reading && z_writes.len() < l_target;
                         tokio::select! {
                             biased;
@@ -4321,11 +5504,18 @@ impl Backend {
                                 })();
                                 let l_contiguous = z_unconfirmed.first().copied().unwrap_or(z_offset);
                                 c_resume.0 = l_contiguous;
-                                update_progress(c_task, z_acked, total, true);
+                                if !c_quiet_progress {
+                                    update_progress(c_task, z_acked, total, true);
+                                }
                                 if z_acked > l_previous {
                                     let l_rate_dt = z_rate_at.elapsed();
-                                    if l_rate_dt >= Duration::from_secs(2) {
-                                        z_recent_rate = Some((z_acked - z_rate_bytes) as f64 / l_rate_dt.as_secs_f64());
+                                    if l_rate_dt >= Duration::from_millis(1500) {
+                                        let l_sample = (z_acked - z_rate_bytes) as f64 / l_rate_dt.as_secs_f64();
+                                        // EWMA 平滑速率: 防止代理 2-3 秒瞬时卡顿把在途窗一刀砍到底谷.
+                                        z_recent_rate = Some(match z_recent_rate {
+                                            Some(l_prev) => l_prev * 0.7 + l_sample * 0.3,
+                                            None => l_sample,
+                                        });
                                         z_rate_at = Instant::now();
                                         z_rate_bytes = z_acked;
                                     }
@@ -4476,7 +5666,8 @@ impl Backend {
             }
             // 下载改用 RawSftpSession 精确滑窗: 按文件总长派发读请求, 不越过 EOF 多发预读,
             // 遇短读仅补缺口而不清空后续并发请求, 完成后显式 close 句柄再放回统一空闲池.
-            let (z_raw, z_version, z_link) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
+            let (z_raw, z_version, z_link, z_reused, z_download_chunk) = self.open_transfer_raw(c_session, c_task, Some(c_link_used)).await?;
+            *c_reused_idle = z_reused;
             // 先打开再按句柄取信息: 按路径分别查询时, 路径恰好被替换会让长度检查与实际读取对应两个文件.
             let z_handle = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -4506,7 +5697,7 @@ impl Backend {
                             let mut l_local = vec![0u8; l_tail as usize];
                             l_dest.seek(SeekFrom::Start(z_start - l_tail)).await.context("定位本地临时文件失败")?;
                             l_dest.read_exact(&mut l_local).await.context("读取本地临时文件失败")?;
-                            let l_remote = read_remote_exact(&z_raw, &z_handle, z_start - l_tail, l_tail as usize, Duration::from_secs(60)).await?;
+                            let l_remote = read_remote_exact(&z_raw, &z_handle, z_start - l_tail, l_tail as usize, DOWNLOAD_CHUNK, Duration::from_secs(60)).await?;
                             l_local == l_remote
                         };
                         if !l_same {
@@ -4549,10 +5740,14 @@ impl Backend {
                     tokio::fs::File::from_std(l_file)
                 }
             };
-            // 合并网络分块, 减少提交给本地文件的后台写入次数.
-            let mut dest = tokio::io::BufWriter::with_capacity(256 * 1024, dest);
-            mark_task(c_task, "running", None);
-            update_progress(c_task, z_start, total, false);
+            // 合并网络分块 (1 MiB 写缓冲, 与上传一致), 减少提交给本地文件的后台刷盘停顿.
+            let mut dest = tokio::io::BufWriter::with_capacity(1024 * 1024, dest);
+            if !c_quiet_progress {
+                mark_task(c_task, "running", None);
+                update_progress(c_task, z_start, total, false);
+            } else {
+                ensure_task_running(c_task);
+            }
             let mut count = z_start;
             let z_data_start = Instant::now();
             let mut z_rate_at = z_data_start;
@@ -4561,14 +5756,25 @@ impl Backend {
             let mut z_last_data_at = z_data_start;
             let mut z_read_elapsed = Duration::ZERO;
             let mut z_write_elapsed = Duration::ZERO;
-            let z_max_window = if z_link.is_some() { DOWNLOAD_WINDOW } else { DOWNLOAD_MAIN_WINDOW };
-            let mut z_window = TRANSFER_INITIAL_WINDOW.min(z_max_window);
-            let mut z_chunk_size = DOWNLOAD_CHUNK;
+            let mut z_chunk_size = z_download_chunk;
+            // 独立连接按 3 MiB、主连接按 1 MiB 字节预算换算窗口, 避免大块协商后顶穿通道窗口或把代理缓冲灌满引起周期性慢快震荡.
+            let z_max_window = if z_link.is_some() {
+                (DOWNLOAD_DEDICATED_INFLIGHT_BYTES / z_chunk_size.max(1)).clamp(24, 96)
+            } else {
+                (DOWNLOAD_MAIN_INFLIGHT_BYTES / z_chunk_size.max(1)).clamp(8, 24)
+            };
+            let z_min_window = if z_link.is_some() {
+                (256 * 1024 / z_chunk_size.max(1)).clamp(6, z_max_window)
+            } else {
+                4.min(z_max_window)
+            };
+            let mut z_window = TRANSFER_INITIAL_WINDOW.max(z_min_window).min(z_max_window);
             let mut z_next_offset = z_start;
             // 按偏移顺序保存已派发的读请求: 队头按序落盘, 后台 SFTP 读任务独立消费后续回包, 无需乱序大缓存.
             let mut z_pending: VecDeque<(u64, u32, std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<russh_sftp::protocol::Data, russh_sftp::client::error::Error>> + Send>>)> = VecDeque::with_capacity(z_max_window);
             let z_read_result: Result<()> = loop {
-                let l_target = transfer_target_window(z_window, z_max_window, count - z_start, z_data_start.elapsed(), z_recent_rate, z_chunk_size, 8.0);
+                // 目标排队时长控制在 1.5 秒 BDP (原 8 秒容易把中速代理链路缓冲灌满触发 TCP 拥塞回退 -> 爆发的锯齿震荡).
+                let l_target = transfer_target_window(z_window, z_max_window, z_min_window, count - z_start, z_data_start.elapsed(), z_recent_rate, z_chunk_size, 1.5);
                 while z_pending.len() < l_target && z_next_offset < total {
                     let l_offset = z_next_offset;
                     let l_len = (total - l_offset).min(z_chunk_size as u64) as u32;
@@ -4610,7 +5816,7 @@ impl Backend {
                 let mut l_got = l_data.len();
                 // 服务端单次返回少于请求长度 (短读): 仅就地补读本块缺口并下调后续块长, 不丢弃已在途的并发请求.
                 if l_got < l_expected as usize {
-                    z_chunk_size = l_got.clamp(4096, DOWNLOAD_CHUNK);
+                    z_chunk_size = l_got.clamp(4096, DOWNLOAD_MAX_NEGOTIATED_CHUNK);
                     let l_gap = l_expected as usize - l_got;
                     let l_gap_at = Instant::now();
                     let l_rest = match read_remote_exact(
@@ -4618,6 +5824,7 @@ impl Backend {
                         &z_handle,
                         l_offset + l_got as u64,
                         l_gap,
+                        z_chunk_size,
                         TRANSFER_STALL.saturating_sub(z_last_data_at.elapsed()).max(Duration::from_secs(10)),
                     ).await {
                         Ok(l_bytes) => l_bytes,
@@ -4637,15 +5844,22 @@ impl Backend {
                 }
                 count += l_got as u64;
                 let l_rate_dt = z_rate_at.elapsed();
-                if l_rate_dt >= Duration::from_secs(2) {
-                    z_recent_rate = Some((count - z_rate_bytes) as f64 / l_rate_dt.as_secs_f64());
+                if l_rate_dt >= Duration::from_millis(800) {
+                    let l_sample = (count - z_rate_bytes) as f64 / l_rate_dt.as_secs_f64();
+                    z_recent_rate = Some(match z_recent_rate {
+                        Some(l_prev) => l_prev * 0.75 + l_sample * 0.25,
+                        None => l_sample,
+                    });
                     z_rate_at = Instant::now();
                     z_rate_bytes = count;
                 }
                 // 本地落盘另有超时, 不把写盘耗时算作远端无数据等待.
                 z_last_data_at = Instant::now();
-                z_window = z_window.saturating_add(2).min(z_max_window);
-                update_progress(c_task, count, total, true);
+                // 每完成 1 块平稳加 1 (而非加 2), 防止启动阶段过快灌满代理缓冲导致随后骤降.
+                z_window = z_window.saturating_add(1).min(z_max_window);
+                if !c_quiet_progress {
+                    update_progress(c_task, count, total, true);
+                }
             };
             let z_pending_empty = z_pending.is_empty();
             drop(z_pending);
@@ -4901,7 +6115,9 @@ impl Backend {
                 .map(|c| c.group.as_str())
                 .unwrap_or(session.connection.group.as_str());
             let z_disconnect_detail = (c_actor == Actor::User).then(|| session.main_link.detail()).flatten();
-            sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail}));
+            let z_reconnect = session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let z_cwd = session.cwd.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail,"reconnecting":z_reconnect.active,"reconnect_attempt":z_reconnect.attempt,"reconnect_max":z_reconnect.max_attempts,"reconnect_next_ms":z_reconnect.next_retry_at_ms,"cwd":z_cwd}));
         }
         let mut tasks: Vec<(Instant, Value)> = z_state
             .tasks
@@ -5155,15 +6371,10 @@ impl client::Handler for SshHandler {
                 (l_summary, l_raw, Err(err))
             }
         };
-        let z_target = self
-            .session
-            .upgrade()
-            .map(|c| format!("{} ({}:{})", c.connection.name, c.connection.host, c.connection.port))
-            .unwrap_or_else(|| "-".into());
         record_link_disconnect(
             &self.link,
             self.store.directory(),
-            &z_target,
+            &self.target,
             self.transfer,
             &z_summary,
             &z_raw,
@@ -5174,14 +6385,6 @@ impl client::Handler for SshHandler {
         &mut self,
         c_key: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
-        let Some(session) = self.session.upgrade() else {
-            return Ok(false);
-        };
-        if session.actor == Actor::Mcp
-            && !self.store.get(&session.connection.id).is_ok_and(|c| mcp_permits(&c, &session.connection))
-        {
-            return Ok(false);
-        }
         let z_fingerprint = match c_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => {
                 key.fingerprint(HashAlg::Sha256).to_string()
@@ -5192,10 +6395,30 @@ impl client::Handler for SshHandler {
                     .to_string()
             }
         };
+        // 自动重连与独立传输连接直接核对已确认指纹, 无需依赖旧会话存活或弹窗.
+        if let Some(l_confirmed) = self.confirmed_fingerprint.as_deref() {
+            let l_match = l_confirmed == z_fingerprint.as_str();
+            if !l_match && let Some(l_flag) = &self.host_key_mismatch {
+                l_flag.store(true, Ordering::Release);
+            }
+            return Ok(l_match);
+        }
+        let Some(session) = self.session.upgrade() else {
+            return Ok(false);
+        };
+        if session.actor == Actor::Mcp
+            && !self.store.get(&session.connection.id).is_ok_and(|c| mcp_permits(&c, &session.connection))
+        {
+            return Ok(false);
+        }
         // 本会话已确认过主机指纹 (含主连接密钥重协商与独立传输连接): 直接在内存核对,
         // 避免"本次信任"在重协商时改写在线状态并弹窗卡死, 重协商期间指纹变化则立即拒绝.
         if let Some(l_confirmed) = session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
-            return Ok(l_confirmed == z_fingerprint.as_str());
+            let l_match = l_confirmed == z_fingerprint.as_str();
+            if !l_match && let Some(l_flag) = &self.host_key_mismatch {
+                l_flag.store(true, Ordering::Release);
+            }
+            return Ok(l_match);
         }
         if self.transfer {
             return Ok(false);
@@ -5218,6 +6441,14 @@ impl client::Handler for SshHandler {
                 answer: tx,
             });
         }
+        struct TrustWaitGuard<'a>(&'a AtomicBool);
+        impl Drop for TrustWaitGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        session.trust_waiting.store(true, Ordering::Release);
+        let _z_wait_guard = TrustWaitGuard(&session.trust_waiting);
         set_status(&session, "host_key_confirmation".into());
         match tokio::time::timeout(Duration::from_secs(120), rx).await {
             Ok(Ok(accepted)) => {
@@ -5484,83 +6715,225 @@ async fn ssh_ping(c_handle: &client::Handle<SshHandler>, c_seconds: u64) -> bool
         && !c_handle.is_closed()
 }
 
-// 仅文件连接或终端已关闭时没有读取循环发现断线, 定时检查 SSH 连接, 断开后更新状态以便重连.
-// 有终端时由终端读取结束处理; 会话被释放或换了新连接时退出. 顺带回收过期的空闲传输会话.
+struct PendingPing {
+    fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(), russh::Error>> + Send>>,
+    sent_at: Instant,
+    sent_mono: u64,
+    sent_kex: u64,
+    sent_tx_bytes: u64,
+    quick_wake: bool,
+    last_eval_at: Instant,
+}
+
+fn tcp_write_stalled_ms(c_session: &LiveSession) -> u64 {
+    c_session
+        .socket
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|c| c.writes.lock().ok()?.pending_since)
+        .map_or(0, |c| c.elapsed().as_millis().min(u64::MAX as u128) as u64)
+}
+
+// 计算保活循环本轮等待时长:
+// 首次探活 1s; 无在途 ping 的唤醒宽限期精准睡到探活点; 在途 quick_wake ping 精准睡到 5 秒快判截止点; 其余常规场景固定 3s 节拍.
+fn watch_sleep_duration(
+    c_first: bool,
+    c_wake_probe_at: Option<Instant>,
+    c_quick_wake_deadline: Option<Instant>,
+    c_now: Instant,
+    c_tick: Duration,
+) -> Duration {
+    if c_first {
+        return Duration::from_secs(1);
+    }
+    if let Some(l_target) = c_wake_probe_at.or(c_quick_wake_deadline) {
+        return l_target
+            .saturating_duration_since(c_now)
+            .min(c_tick)
+            .max(Duration::from_millis(200));
+    }
+    c_tick
+}
+
+// 仅文件连接或终端已关闭时没有读取循环发现断线, 定时检查 SSH 连接, 断开后更新状态并触发有限自动重连.
+// 全程保持至多 1 个在途 send_ping, 防止丢弃未完成的 ping 并重复堆发导致 russh open_global_requests FIFO 错位;
+// 结合 awake_ms() 精准识别 macOS/Windows 休眠并在唤醒 2 秒后快速 5 秒探活; 走代理连接在后台自动保持 15 秒探活间隔.
 fn watch_connection(c_backend: &Arc<Backend>, c_session: &Arc<LiveSession>, c_handle: &Arc<client::Handle<SshHandler>>) {
     let z_backend = Arc::downgrade(c_backend);
     let z_session = Arc::downgrade(c_session);
     let z_handle = c_handle.clone();
     let z_log_dir = c_backend.store.directory().to_path_buf();
-    let z_target = format!("{} ({}:{})", c_session.connection.name, c_session.connection.host, c_session.connection.port);
+    let z_target = connection_target(&c_session.connection);
     tokio::spawn(async move {
-        // 活跃标签每 15 秒探活一次 (避免每 3 秒高频发送 keepalive@openssh.com 触发严格服务端或设备限制),
-        // 非活跃标签或探活未回应时用 20 秒间隔; 本地状态检查与空闲会话回收仍保持 3 秒粒度.
         let z_active_interval = Duration::from_secs(15);
         let z_idle_interval = Duration::from_secs(20);
         let z_tick = Duration::from_secs(3);
         let mut z_probed = Instant::now();
         let mut z_checked_opens = z_probed;
         let mut z_first = true;
-        let mut z_last_tick = Instant::now();
+        let mut z_last_mono = mono_ms();
+        let mut z_last_awake = awake_ms();
         let mut z_last_wall = epoch_ms();
         let mut z_missed = 0u32;
         let mut z_stale_hits = 0u32;
+        let mut z_pending: Option<PendingPing> = None;
+        let mut z_wake_probe_at: Option<Instant> = None;
         loop {
-            let l_sleep_for = if z_first { Duration::from_secs(1) } else { z_tick };
-            tokio::time::sleep(l_sleep_for).await;
-            let l_mono_elapsed = z_last_tick.elapsed();
-            let l_wall_now = epoch_ms();
-            let l_tick_sleep = sleep_gap_secs(l_mono_elapsed, l_wall_now.saturating_sub(z_last_wall), l_sleep_for);
-            z_last_tick = Instant::now();
-            z_last_wall = l_wall_now;
+            let l_quick_deadline = z_pending
+                .as_ref()
+                .filter(|c| c.quick_wake)
+                .map(|c| c.sent_at + Duration::from_secs(5));
+            let l_sleep_for = watch_sleep_duration(z_first, z_wake_probe_at, l_quick_deadline, Instant::now(), z_tick);
+            let l_ping_done: Option<std::result::Result<(), russh::Error>> = tokio::select! {
+                _ = tokio::time::sleep(l_sleep_for) => None,
+                l_res = async { z_pending.as_mut().unwrap().fut.as_mut().await }, if z_pending.is_some() => Some(l_res),
+            };
+            let l_now_mono = mono_ms();
+            let l_now_awake = awake_ms();
+            let l_now_wall = epoch_ms();
+            let l_tick_sleep = sleep_gap_secs(
+                l_now_mono.saturating_sub(z_last_mono),
+                l_now_awake.saturating_sub(z_last_awake),
+                l_now_wall.saturating_sub(z_last_wall),
+                l_sleep_for.as_millis() as u64,
+            );
+            z_last_mono = l_now_mono;
+            z_last_awake = l_now_awake;
+            z_last_wall = l_now_wall;
 
             let Some(l_session) = z_session.upgrade() else { break; };
             if !l_session.handle.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|c| Arc::ptr_eq(c, &z_handle)) {
                 break;
             }
             if let Some(l_secs) = l_tick_sleep {
-                // 休眠或进程长时间挂起后清零丢包计数并延后探测, 给唤醒后的网络恢复留出窗口.
+                // 检测到休眠或长时间挂起: 记录休眠跨度、清零计数, 留出 2 秒网卡/代理恢复宽限后发起 5 秒短超时探活.
                 l_session.main_link.record_sleep(l_secs);
                 z_missed = 0;
                 z_stale_hits = 0;
-                z_probed = z_last_tick;
+                let l_wake_at = Instant::now() + Duration::from_secs(2);
+                if let Some(l_p) = z_pending.as_mut() {
+                    // 已有在途 ping 时直接复用为唤醒快速探活, 不悬挂 z_wake_probe_at 避免退化为 200ms 忙等.
+                    z_wake_probe_at = None;
+                    l_p.quick_wake = true;
+                    l_p.sent_at = l_wake_at;
+                    l_p.sent_mono = l_now_mono;
+                    l_p.last_eval_at = l_wake_at;
+                } else {
+                    z_wake_probe_at = Some(l_wake_at);
+                }
             }
             purge_idle_sftp(&l_session);
 
+            // 1) 处理刚完成的在途探活.
+            if let Some(l_res) = l_ping_done {
+                let l_sent = z_pending.take().map(|c| c.sent_at).unwrap_or_else(Instant::now);
+                z_probed = Instant::now();
+                z_wake_probe_at = None;
+                if l_res.is_ok() && !z_handle.is_closed() {
+                    z_missed = 0;
+                    l_session.main_link.mark_pong();
+                    let l_rtt = z_probed.saturating_duration_since(l_sent).as_millis().min(i64::MAX as u128) as i64;
+                    l_session.latency_ms.store(l_rtt, Ordering::Relaxed);
+                    check_stale_opens(&l_session, &z_handle, &z_log_dir, &z_target, &mut z_checked_opens, &mut z_stale_hits);
+                }
+            }
+
+            // 2) 评估仍在途的唯一 ping: 区分客户端侧重协商/活跃写压与真实死链, 既不堆积 ping 也不误杀活连接.
+            if z_handle.is_closed() {
+                z_pending = None;
+            }
+            if let Some(l_pending) = z_pending.as_mut() {
+                let l_now = Instant::now();
+                if l_now > l_pending.sent_at {
+                    let l_elapsed = l_now.duration_since(l_pending.sent_at);
+                    let l_threshold = if l_pending.quick_wake { Duration::from_secs(5) } else { Duration::from_secs(15) };
+                    if l_elapsed >= l_threshold {
+                        let l_last_rx = l_session.main_link.last_rx_mono();
+                        let l_recent_rx = l_last_rx > 0 && l_now_mono.saturating_sub(l_last_rx) < 15_000;
+                        let l_kex_moved = l_session.main_link.kex_count.load(Ordering::Relaxed) != l_pending.sent_kex;
+                        let l_tx_moved = l_session.main_link.tx_bytes.load(Ordering::Relaxed) > l_pending.sent_tx_bytes;
+                        let l_write_stalled = tcp_write_stalled_ms(&l_session);
+                        if l_pending.quick_wake {
+                            let l_rx_after_wake = l_last_rx > l_pending.sent_mono;
+                            if l_rx_after_wake && l_write_stalled < 15_000 {
+                                // 唤醒后有真实收包说明链路已通, 转回常规探活等待.
+                                l_pending.quick_wake = false;
+                                l_pending.last_eval_at = l_now;
+                            } else {
+                                // 唤醒 2 秒宽限 + 5 秒短探活无回应且无新收包: 快速判死进入自动重连, 消除 15-20 秒假在线.
+                                record_link_disconnect(
+                                    &l_session.main_link,
+                                    &z_log_dir,
+                                    &z_target,
+                                    false,
+                                    "系统唤醒后探活无回应 (网络或代理链路已断开)",
+                                    "Watchdog(wake_probe_timeout)",
+                                );
+                                kill_socket(&l_session);
+                                z_pending = None;
+                            }
+                        } else if l_now.duration_since(l_pending.last_eval_at) >= Duration::from_secs(15) {
+                            l_pending.last_eval_at = l_now;
+                            // 客户端侧重协商或正常收发流动且 TCP 未卡死时豁免一次误判 (总上限 180 秒兜底防死锁).
+                            let l_client_busy = (l_kex_moved || (l_recent_rx && l_tx_moved))
+                                && l_write_stalled < 30_000
+                                && l_elapsed < Duration::from_secs(180);
+                            if !l_client_busy {
+                                z_stale_hits = 0;
+                                handle_watch_miss(&l_session, &z_log_dir, &z_target, &mut z_missed);
+                                if z_handle.is_closed() || l_session.main_link.has_error() {
+                                    z_pending = None;
+                                }
+                            } else {
+                                l_pending.sent_kex = l_session.main_link.kex_count.load(Ordering::Relaxed);
+                                l_pending.sent_tx_bytes = l_session.main_link.tx_bytes.load(Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) 尚无在途 ping 时按自适应间隔发起下一次探活 (活跃标签与代理连接自动保持 15 秒, 直连非活跃 20 秒).
             let l_connected = l_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected";
+            let l_via_proxy = l_session.main_link.via_proxy();
             let l_active = z_missed == 0 && z_backend.upgrade().is_some_and(|c| {
                 c.state.try_lock().is_ok_and(|l| l.active_session_id.as_deref() == Some(l_session.id.as_str()))
             });
-            let l_interval = if l_active { z_active_interval } else { z_idle_interval };
-            if l_connected && !z_handle.is_closed() && (z_first || z_probed.elapsed() >= l_interval) {
-                z_first = false;
-                let l_ping_at = Instant::now();
-                let l_ping_wall = epoch_ms();
-                let l_pong = ssh_ping(&z_handle, 15).await;
-                z_probed = Instant::now();
-                // 探活最长可耗时 15 秒, 同步刷新 tick 基准避免下一轮误计入定时器漂移.
-                z_last_tick = z_probed;
-                z_last_wall = epoch_ms();
-                let l_ping_elapsed = l_ping_at.elapsed();
-                if l_pong {
-                    z_missed = 0;
-                    l_session.main_link.mark_pong();
-                    l_session.latency_ms.store(l_ping_elapsed.as_millis().min(i64::MAX as u128) as i64, Ordering::Relaxed);
-                    check_stale_opens(&l_session, &z_handle, &z_log_dir, &z_target, &mut z_checked_opens, &mut z_stale_hits);
-                } else if let Some(l_secs) = sleep_gap_secs(l_ping_elapsed, z_last_wall.saturating_sub(l_ping_wall), Duration::from_secs(15)) {
-                    // 休眠发生在探活期间且唤醒后连接可能已断, 在 is_closed 判断之前记录休眠跨度.
-                    l_session.main_link.record_sleep(l_secs);
-                    z_missed = 0;
-                    z_stale_hits = 0;
-                } else if !z_handle.is_closed() {
-                    z_stale_hits = 0;
-                    handle_watch_miss(&l_session, &z_log_dir, &z_target, &mut z_missed);
-                }
+            let l_interval = if l_active || l_via_proxy { z_active_interval } else { z_idle_interval };
+            let l_wake_due = z_wake_probe_at.is_some_and(|c| Instant::now() >= c);
+            if l_wake_due {
+                // 唤醒宽限点到期即清空, 避免非 connected 态或已有在途 ping 时残留过期时间戳触发 200ms 忙等.
+                z_wake_probe_at = None;
             }
-            // 终端仍开着时由终端读取循环收尾; 它若先看到连接未断而只按终端关闭处理, 下一轮由这里接手, 不能就此退出.
+            if z_pending.is_none()
+                && l_connected
+                && !z_handle.is_closed()
+                && (z_first || l_wake_due || z_probed.elapsed() >= l_interval)
+            {
+                z_first = false;
+                let l_quick = l_wake_due;
+                let l_now = Instant::now();
+                let l_h = z_handle.clone();
+                z_pending = Some(PendingPing {
+                    fut: Box::pin(async move { l_h.send_ping().await }),
+                    sent_at: l_now,
+                    sent_mono: l_now_mono,
+                    sent_kex: l_session.main_link.kex_count.load(Ordering::Relaxed),
+                    sent_tx_bytes: l_session.main_link.tx_bytes.load(Ordering::Relaxed),
+                    quick_wake: l_quick,
+                    last_eval_at: l_now,
+                });
+            }
+
+            // 终端仍开着时优先由终端读取循环收尾; 若无终端或终端已退, 由这里统一走断线收尾与自动重连.
             if z_handle.is_closed() && !l_session.shell.load(Ordering::Acquire) {
-                close_session(&l_session, &dropped_status(&l_session).await, true);
-                l_session.handle.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(l_backend) = z_backend.upgrade() {
+                    l_backend.handle_session_dropped(&l_session, &z_handle).await;
+                } else {
+                    close_session(&l_session, &dropped_status(&l_session).await, true);
+                    l_session.handle.lock().unwrap_or_else(PoisonError::into_inner).take();
+                }
                 break;
             }
         }
@@ -5618,14 +6991,14 @@ fn handle_watch_miss(
     }
     let z_last = c_session.main_link.last_rx_mono();
     let z_receiving = z_last > 0 && mono_ms().saturating_sub(z_last) < 60_000;
-    // 每轮失败约 15 秒超时 + 20 秒间隔 ≈ 35 秒: 无收包 4 轮约 2 分钟, 有收包 6 轮约 3 分钟.
+    // 无收包连续 4 次评估 (~60-75 秒) 判定死链, 仍有收包但持续无 pong 连续 6 次 (~90-105 秒) 判定发送受阻.
     if *c_missed < if z_receiving { 6 } else { 4 } {
         return;
     }
     let z_summary = if z_receiving {
-        "探活超时, 约 3 分钟发出的数据没有得到服务器回应 (连接发送受阻)"
+        "探活超时, 持续发出的数据没有得到服务器回应 (连接发送受阻)"
     } else {
-        "探活超时, 约 2 分钟没有收到服务器回应 (网络或代理链路中断)"
+        "探活超时, 长时间没有收到服务器回应 (网络或代理链路中断)"
     };
     record_link_disconnect(
         &c_session.main_link,
@@ -5638,14 +7011,60 @@ fn handle_watch_miss(
     kill_socket(c_session);
 }
 
-// 检测休眠或进程长时间挂起: 墙钟比单调时钟多跨 15 秒 (macOS Instant 停表), 或实际耗时超出预期 25 秒 (Windows QPC 不断表).
-fn sleep_gap_secs(c_mono: Duration, c_wall_ms: u64, c_expected: Duration) -> Option<u64> {
-    let z_wall_drift = c_wall_ms.saturating_sub(c_mono.as_millis() as u64);
+// 精准检测系统休眠或进程长时间挂起:
+// 1) Windows 上 Instant (QPC) 不断表而 awake_ms (QueryUnbiasedInterruptTime) 停表: 两者差超 5 秒即确认休眠 (消除 15-39 秒短休眠漏判);
+// 2) macOS/Linux 上 awake_ms 与 Instant 同步停表: 墙钟多跨 15 秒即确认休眠;
+// 3) 进程冻结兜底: 单调耗时超出预期 25 秒判定挂起.
+fn sleep_gap_secs(c_mono_ms: u64, c_awake_ms: u64, c_wall_ms: u64, c_expected_ms: u64) -> Option<u64> {
+    let z_unbiased_gap = c_mono_ms.saturating_sub(c_awake_ms);
+    if z_unbiased_gap > 5_000 {
+        return Some(z_unbiased_gap / 1000);
+    }
+    let z_wall_drift = c_wall_ms.saturating_sub(c_awake_ms);
     if z_wall_drift > 15_000 {
         return Some(z_wall_drift / 1000);
     }
-    let z_over = c_mono.saturating_sub(c_expected);
-    (z_over > Duration::from_secs(25)).then_some(z_over.as_secs())
+    let z_over = c_mono_ms.saturating_sub(c_expected_ms);
+    (z_over > 25_000).then_some(z_over / 1000)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AutoReconnectCheck {
+    authenticated: bool,
+    user_closed: bool,
+    auth_failed: bool,
+    host_key_changed: bool,
+    has_reusable_auth: bool,
+    has_confirmed_fingerprint: bool,
+}
+
+fn should_auto_reconnect(c_check: AutoReconnectCheck) -> bool {
+    c_check.authenticated
+        && !c_check.user_closed
+        && !c_check.auth_failed
+        && !c_check.host_key_changed
+        && c_check.has_reusable_auth
+        && c_check.has_confirmed_fingerprint
+}
+
+// 计算下一次自动重连前的已累计短命重连次数; 若本次会话稳定在线满 30 秒则清零,
+// 累计达到上限则返回 None 熔断停止自动重连.
+fn next_auto_reconnect_streak(c_prev_streak: u32, c_uptime_ms: u64) -> Option<u32> {
+    let z_effective = if c_uptime_ms >= AUTO_RECONNECT_STABLE_SECS * 1000 {
+        0
+    } else {
+        c_prev_streak
+    };
+    (z_effective < AUTO_RECONNECT_MAX_ATTEMPTS).then_some(z_effective)
+}
+
+// 有限自动重连退避计算: c_attempt 为 1..=5, c_jitter_unit 为 [0.0, 1.0] 映射到 ±25% 随机抖动.
+fn auto_reconnect_delay_ms(c_attempt: u32, c_jitter_unit: f64) -> u64 {
+    let z_idx = (c_attempt.saturating_sub(1) as usize).min(AUTO_RECONNECT_BASE_DELAYS_MS.len() - 1);
+    let z_base = AUTO_RECONNECT_BASE_DELAYS_MS[z_idx] as f64;
+    let z_unit = c_jitter_unit.clamp(0.0, 1.0);
+    let z_factor = 0.75 + 0.5 * z_unit;
+    (z_base * z_factor).round() as u64
 }
 
 fn describe_ssh_error(c_err: &russh::Error) -> (String, String) {
@@ -5950,7 +7369,7 @@ fn line_pending(c_line: &mut (usize, bool, String), c_data: &str, c_user: bool) 
 
 // c_dropped: 连接意外断开 (非用户断开). 此时保留传输凭据、代理和独立传输连接, 进行中的传输可自行重连续传;
 // 用户断开、重连或关闭标签时再经 disconnect_session 以 false 调用清理.
-fn close_session(c_session: &LiveSession, c_status: &str, c_dropped: bool) {
+fn close_session(c_session: &Arc<LiveSession>, c_status: &str, c_dropped: bool) {
     set_status(c_session, c_status.into());
     c_session.latency_ms.store(-1, Ordering::Relaxed);
     if let Ok(mut cancel) = c_session.connect_cancel.lock() {
@@ -5961,6 +7380,7 @@ fn close_session(c_session: &LiveSession, c_status: &str, c_dropped: bool) {
     if let Ok(mut trust) = c_session.trust.lock() {
         trust.take();
     }
+    c_session.trust_waiting.store(false, Ordering::Release);
     if let Ok(mut answers) = c_session.auth_answers.lock() {
         answers.take();
     }
@@ -5983,9 +7403,19 @@ fn close_session(c_session: &LiveSession, c_status: &str, c_dropped: bool) {
         kill_socket(c_session);
         return;
     }
-    // 用户主动断开、重连或关闭标签: 标记为主动关闭, 避免后续套接字收尾写入意外断连日志.
+    // 用户主动断开、重连或关闭标签: 立即中止任何进行中的自动重连并标记为主动关闭, 避免写入意外断连日志.
+    if let Ok(mut cancel) = c_session.reconnect_cancel.lock() {
+        if let Some(tx) = cancel.take() {
+            let _ = tx.send(());
+        }
+    }
+    {
+        let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+        l_rs.active = false;
+        l_rs.next_retry_at_ms = None;
+    }
     c_session.main_link.mark_user_closed();
-    // 传输连接随会话关闭; 正在建立的会由 transfer_handle 发现会话已移除后自行关闭.
+    // 传输连接随会话关闭; 广播关闭事件立即中止正在探活或建连中的传输任务.
     c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).take();
     c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).take();
     // 礼貌断开后关闭套接字副本: 出站被卡住时断开消息发不出去, 连接和挂在上面的任务也能结束.
@@ -5995,20 +7425,23 @@ fn close_session(c_session: &LiveSession, c_status: &str, c_dropped: bool) {
         l_socket.1 = true;
         l_socket.0.take()
     };
+    c_session.closed_notify.notify_waiters();
     if let Some(l_socket) = &z_socket {
         l_socket.link.mark_user_closed();
     }
-    let z_handle = c_session.transfer.try_lock().ok().and_then(|mut c| c.0.take());
-    if z_handle.is_some() || z_socket.is_some() {
-        tokio::spawn(async move {
-            if let Some(l_handle) = z_handle {
-                l_handle.state.mark_user_closed();
-                let _ = tokio::time::timeout(Duration::from_secs(2), l_handle.handle.disconnect(Disconnect::ByApplication, "关闭连接", "zh-CN")).await;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            if let Some(l_socket) = z_socket { let _ = l_socket.stream.shutdown(std::net::Shutdown::Both); }
-        });
-    }
+    // 取消 try_lock 跳过清理: 放到独立异步任务等待 transfer 锁释放后彻底回收旧传输连接, 杜绝句柄泄漏.
+    let z_session = c_session.clone();
+    tokio::spawn(async move {
+        let z_handle = z_session.transfer.lock().await.0.take();
+        if let Some(l_handle) = z_handle {
+            l_handle.state.mark_user_closed();
+            let _ = tokio::time::timeout(Duration::from_secs(2), l_handle.handle.disconnect(Disconnect::ByApplication, "关闭连接", "zh-CN")).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Some(l_socket) = z_socket {
+            let _ = l_socket.stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
 }
 // 退役探活失败的独立连接: 调用方随后从槽位移除, 这里移除空闲池里它上面的会话, 之后不再分配新任务, 也不会放回 (见 put_idle_sftp).
 // 正在用它的任务继续: 探活失败也可能只是上行一时拥塞, 不切断恢复后的传输; 真正卡住的任务每个请求都有超时, 会出错并换新连接重试.
@@ -6054,13 +7487,19 @@ fn retire_transfer(c_session: &Arc<LiveSession>, c_link: SshLink) {
 // 持可疑标记锁移除空闲会话, 与 put_idle_sftp 互斥: 标记之后不会再有会话放回这条连接.
 fn mark_suspect(c_session: &LiveSession, c_link_used: Option<&SshLink>) {
     if let Some(l_link) = c_link_used.filter(|c| c.dedicated) {
-        let l_key = l_link.key();
-        let mut l_suspect = c_session.transfer_suspect.lock().unwrap_or_else(PoisonError::into_inner);
-        if l_suspect.0 == l_key {
-            l_suspect.1 = true;
-        }
-        drop_idle_on(c_session, l_key);
+        mark_suspect_by_key(c_session, l_link.key());
     }
+}
+
+fn mark_suspect_by_key(c_session: &LiveSession, c_key: usize) {
+    if c_key == 0 {
+        return;
+    }
+    let mut l_suspect = c_session.transfer_suspect.lock().unwrap_or_else(PoisonError::into_inner);
+    if l_suspect.0 == c_key {
+        l_suspect.1 = true;
+    }
+    drop_idle_on(c_session, c_key);
 }
 // 记下实际使用的连接. 尝试结束时只取这条连接的断开原因.
 fn record_transfer_link(c_task: &Arc<Mutex<Task>>, c_link_used: Option<&mut Option<SshLink>>, c_link: &SshLink) {
@@ -6289,37 +7728,38 @@ fn output_text(c_bytes: &[u8]) -> String {
     }
     String::from_utf8_lossy(z_bytes).into_owned()
 }
-fn color_hex(c_color: vt100::Color, c_default: &str) -> String {
+fn color_hex(c_color: TerminalColor, c_default: &str) -> String {
     match c_color {
-        vt100::Color::Default => c_default.to_owned(),
-        vt100::Color::Idx(i) => {
+        TerminalColor::Default => c_default.to_owned(),
+        TerminalColor::Ansi(i) => {
             let (r, g, b) = ansi_rgb(i);
             format!("#{r:02x}{g:02x}{b:02x}")
         }
-        vt100::Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        TerminalColor::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
     }
 }
-fn ansi_rgb(c_index: u8) -> (u8, u8, u8) {
-    const C: [(u8, u8, u8); 16] = [
-        (0, 0, 0),
-        (205, 0, 0),
-        (0, 205, 0),
-        (205, 205, 0),
-        (0, 0, 238),
-        (205, 0, 205),
-        (0, 205, 205),
-        (229, 229, 229),
-        (127, 127, 127),
-        (255, 0, 0),
-        (0, 255, 0),
-        (255, 255, 0),
-        (92, 92, 255),
-        (255, 0, 255),
-        (0, 255, 255),
-        (255, 255, 255),
+// 将 ANSI 256 索引映射为 RGB: 0..16 使用 Flexoki Dark 官方 16 色, 16..255 保持标准 6x6x6 立方体与 24 级灰度.
+pub fn ansi_rgb(c_index: u8) -> (u8, u8, u8) {
+    const FLEXOKI_DARK_ANSI: [(u8, u8, u8); 16] = [
+        (0x10, 0x0F, 0x0F), // 0  Black
+        (0xD1, 0x4D, 0x41), // 1  Red
+        (0x87, 0x9A, 0x39), // 2  Green
+        (0xD0, 0xA2, 0x15), // 3  Yellow
+        (0x43, 0x85, 0xBE), // 4  Blue
+        (0xCE, 0x5D, 0x97), // 5  Magenta
+        (0x3A, 0xA9, 0x9F), // 6  Cyan
+        (0x87, 0x85, 0x80), // 7  White
+        (0x57, 0x56, 0x53), // 8  Bright Black
+        (0xE8, 0x70, 0x5F), // 9  Bright Red
+        (0xA0, 0xAF, 0x54), // 10 Bright Green
+        (0xDF, 0xB4, 0x31), // 11 Bright Yellow
+        (0x66, 0xA0, 0xC8), // 12 Bright Blue
+        (0xE4, 0x7D, 0xA8), // 13 Bright Magenta
+        (0x5A, 0xBD, 0xAC), // 14 Bright Cyan
+        (0xFF, 0xFC, 0xF0), // 15 Bright White
     ];
     if c_index < 16 {
-        C[c_index as usize]
+        FLEXOKI_DARK_ANSI[c_index as usize]
     } else if c_index < 232 {
         let n = c_index - 16;
         let f = |x: u8| if x == 0 { 0 } else { 55 + 40 * x };
@@ -6329,10 +7769,28 @@ fn ansi_rgb(c_index: u8) -> (u8, u8, u8) {
         (v, v, v)
     }
 }
-// 按实测速率限制在途请求数: 高速线路很快放开到上限, 极慢或骤降线路优先按近 2 秒速率控制在 c_queue_seconds 秒排队量内, 避免后排请求假超时.
+// 根据服务端 limits@openssh.com 返回的 (max_packet_len, max_read_len) 协商安全下载块长:
+// 支持大包的服务端 (如 OpenSSH 9.0+) 提升至最高 64 KiB, 兼顾高 RTT 代理吞吐与分块平滑度; 不支持或异常时回退 32 KiB.
+fn negotiate_download_chunk(c_limits: Option<(u64, u64)>) -> usize {
+    let Some((z_packet_len, z_read_len)) = c_limits else {
+        return DOWNLOAD_CHUNK;
+    };
+    let mut z_cap = DOWNLOAD_MAX_NEGOTIATED_CHUNK as u64;
+    if z_read_len > 0 {
+        z_cap = z_cap.min(z_read_len);
+    }
+    if z_packet_len > 128 {
+        z_cap = z_cap.min(z_packet_len - 128);
+    }
+    (z_cap as usize).clamp(DOWNLOAD_CHUNK, DOWNLOAD_MAX_NEGOTIATED_CHUNK)
+}
+
+// 按 EWMA 平滑速率限制在途请求数:
+// 叠加最小保底窗 c_min_window 与 +4 块试探余量, 防止高 RTT 代理瞬时 2-3 秒抖动把窗口压死在低谷形成慢速死循环.
 fn transfer_target_window(
     c_window: usize,
     c_max_window: usize,
+    c_min_window: usize,
     c_done_bytes: u64,
     c_elapsed: Duration,
     c_recent_rate: Option<f64>,
@@ -6343,8 +7801,9 @@ fn transfer_target_window(
         return c_window.min(c_max_window);
     }
     let z_rate = c_recent_rate.unwrap_or_else(|| c_done_bytes as f64 / c_elapsed.as_secs_f64());
-    let z_cap = (z_rate * c_queue_seconds / c_chunk_size.max(1) as f64) as usize;
-    c_window.min(z_cap.clamp(4, c_max_window))
+    let z_cap = ((z_rate * c_queue_seconds / c_chunk_size.max(1) as f64) as usize).saturating_add(4);
+    let z_floor = c_min_window.min(c_max_window).max(4.min(c_max_window));
+    c_window.min(z_cap.clamp(z_floor, c_max_window))
 }
 
 // 从远端句柄按偏移读满指定字节数 (或遇 EOF 提前结束), 容忍服务端短读; 整体受 c_timeout 限制.
@@ -6353,17 +7812,19 @@ async fn read_remote_exact(
     c_handle: &str,
     c_offset: u64,
     c_len: usize,
+    c_chunk_size: usize,
     c_timeout: Duration,
 ) -> Result<Vec<u8>> {
     use russh_sftp::{client::error::Error as SftpError, protocol::StatusCode};
     let z_deadline = tokio::time::Instant::now() + c_timeout;
     let mut z_out = Vec::with_capacity(c_len);
+    let z_step = c_chunk_size.max(4096);
     while z_out.len() < c_len {
         let l_remaining = z_deadline.saturating_duration_since(tokio::time::Instant::now());
         if l_remaining.is_zero() {
             return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "读取远端文件超时").into());
         }
-        let l_want = (c_len - z_out.len()).min(DOWNLOAD_CHUNK) as u32;
+        let l_want = (c_len - z_out.len()).min(z_step) as u32;
         let l_reply = tokio::time::timeout(l_remaining, c_raw.read(c_handle, c_offset + z_out.len() as u64, l_want))
             .await
             .map_err(|err| anyhow::Error::new(err).context("读取远端文件超时"))?;
@@ -6548,7 +8009,14 @@ fn sftp_retryable(c_err: &anyhow::Error) -> bool {
             // SFTP 文件读取把库错误包在 io::Error 里.
             || c.downcast_ref::<std::io::Error>().is_some_and(|l| {
                 l.get_ref().and_then(|l| l.downcast_ref::<SftpError>()).is_some_and(z_network)
-                    || matches!(l.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected)
+                    || matches!(
+                        l.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::UnexpectedEof
+                    )
             })
     })
 }
@@ -6663,6 +8131,72 @@ fn directory_note(c_notes: &mut String, c_text: String) {
         c_notes.push_str("... 其余条目已省略\n");
     }
 }
+// 终端发送的命令统一规范 Windows \r\n 与 \n 为回车 \r, 去掉末尾多余回车.
+fn normalize_terminal_command(c_command: &str) -> String {
+    c_command
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .trim_end_matches('\r')
+        .to_owned()
+}
+// Windows 设备保留名 (CON、NUL、COM1 等, 带扩展名、点前尾随空格或上标 ¹²³ 也算).
+fn is_windows_reserved_name(c_name: &str) -> bool {
+    let z_stem = c_name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(z_stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            z_stem.strip_prefix("COM").or_else(|| z_stem.strip_prefix("LPT")),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+}
+// 校验 Windows 路径中的单个普通分量 (不检查盘符前缀): 拒绝非法字符/ADS 冒号、控制字符、尾随点空格及保留设备名.
+fn validate_windows_path_segment(c_segment: &str) -> Result<()> {
+    ensure!(
+        !c_segment.is_empty()
+            && !c_segment.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/')),
+        "本机路径无效: 包含 Windows 非法字符或备用数据流"
+    );
+    ensure!(
+        !c_segment.ends_with(['.', ' ']),
+        "本机路径无效: Windows 文件名不能以点或空格结尾"
+    );
+    ensure!(
+        !is_windows_reserved_name(c_segment),
+        "本机路径无效: 包含 Windows 保留设备名"
+    );
+    Ok(())
+}
+fn validate_windows_local_path(c_path: &Path) -> Result<()> {
+    for l_comp in c_path.components() {
+        if let std::path::Component::Normal(l_seg) = l_comp {
+            let l_text = l_seg.to_str().context("本机路径包含无效编码")?;
+            validate_windows_path_segment(l_text)?;
+        }
+    }
+    Ok(())
+}
+fn strip_verbatim_str(c_text: &str) -> String {
+    if let Some(l_unc) = c_text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{l_unc}")
+    } else if let Some(l_rest) = c_text.strip_prefix(r"\\?\") {
+        l_rest.to_owned()
+    } else {
+        c_text.to_owned()
+    }
+}
+// 展示给用户或 MCP 客户端的本机路径: Windows 下剥离 canonicalize() 产生的 \\?\ / \\?\UNC\ 前缀.
+fn display_local_path(c_path: &Path) -> String {
+    let z_text = c_path.to_string_lossy();
+    if cfg!(windows) {
+        strip_verbatim_str(&z_text)
+    } else {
+        z_text.into_owned()
+    }
+}
 // 远端文件名在 Windows 上可能含非法字符 (Linux 允许 : ? * 等), 下载时替换为下划线.
 pub(crate) fn local_file_name(c_name: &str) -> String {
     if !cfg!(windows) {
@@ -6670,33 +8204,25 @@ pub(crate) fn local_file_name(c_name: &str) -> String {
     }
     let z_name = c_name
         .chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') { '_' } else { c })
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') { '_' } else { c })
         .collect::<String>();
     // Windows 不允许文件名以点或空格结尾.
     let z_trimmed = z_name.trim_end_matches(['.', ' ']);
     if z_trimmed.is_empty() {
         return "_".into();
     }
-    // 设备保留名 (CON、NUL、COM1 等, 带扩展名或点前尾随空格如 "CON .txt" 也算) 会写到设备而不是文件, 加前缀避开.
-    let z_stem = z_trimmed.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
-    // 上标 ¹²³ 也算 (COM¹、LPT² 等).
-    let z_reserved = matches!(z_stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(z_stem.strip_prefix("COM").or_else(|| z_stem.strip_prefix("LPT")), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
-    if z_reserved { format!("_{z_trimmed}") } else { z_trimmed.to_owned() }
+    // 设备保留名会写到设备而不是文件, 加前缀避开.
+    if is_windows_reserved_name(z_trimmed) { format!("_{z_trimmed}") } else { z_trimmed.to_owned() }
 }
 // 判断本机路径是否位于 c_dir 之内 (用于隔离 MCP 访问 HiPShell 配置目录).
 // 先尝试整路径 canonicalize; 若目标尚未创建则逐分量推进, 已存在前缀先 canonicalize 再处理后续 .. (避免先词法折叠绕过符号链接),
 // 并兼容 Windows \\?\UNC\ 与 \\?\ 前缀以及 macOS/Windows 大小写不敏感比较.
 fn path_in_dir(c_path: &Path, c_dir: &Path) -> bool {
     let z_strip_verbatim = |c_p: PathBuf| -> PathBuf {
-        #[cfg(windows)]
-        if let Some(l_s) = c_p.to_str() {
-            if let Some(l_unc) = l_s.strip_prefix(r"\\?\UNC\") {
-                return PathBuf::from(format!(r"\\{l_unc}"));
-            }
-            if let Some(l_rest) = l_s.strip_prefix(r"\\?\") {
-                return PathBuf::from(l_rest);
-            }
+        if cfg!(windows)
+            && let Some(l_s) = c_p.to_str()
+        {
+            return PathBuf::from(strip_verbatim_str(l_s));
         }
         c_p
     };
@@ -6952,10 +8478,10 @@ fn channel_open_refused(c_err: &anyhow::Error) -> bool {
 }
 // 打开 SFTP 子系统通道. 守卫一直持有到子系统启动成功: 等待期间超时或被取消时通道随之关闭, 不占用服务器会话名额.
 async fn open_sftp_stream(c_handle: &Arc<client::Handle<SshHandler>>) -> Result<SftpStream> {
-    // 多任务并发建通道或经代理线路繁忙时控制耗时在 12 秒内, 失败原因一并报出.
-    let mut z_channel = ClosingChannel(Some(open_channel(c_handle, 12).await.context("打开 SFTP 通道失败")?));
+    // 经代理高延迟或并发建通道时给足 20 秒窗口, 与终端通道保持一致, 失败原因一并报出.
+    let mut z_channel = ClosingChannel(Some(open_channel(c_handle, 20).await.context("打开 SFTP 通道失败")?));
     // request_subsystem 只代表请求已入队; 等到服务器明确答复, 拒绝时在这里报错, 调用方的回退逻辑才能生效.
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         z_channel.request_subsystem(true, "sftp").await?;
         loop {
             match z_channel.wait().await {
@@ -7178,7 +8704,7 @@ fn purge_idle_sftp(c_session: &LiveSession) {
 }
 
 async fn resolve_remote_path(c_raw: &russh_sftp::client::RawSftpSession, c_path: String) -> Result<String> {
-    let z_resolved = tokio::time::timeout(Duration::from_secs(10), c_raw.realpath(c_path))
+    let z_resolved = tokio::time::timeout(Duration::from_secs(20), c_raw.realpath(c_path))
         .await
         .context("解析远端目录超时")??;
     let z_path = z_resolved
@@ -7193,7 +8719,7 @@ async fn resolve_remote_path(c_raw: &russh_sftp::client::RawSftpSession, c_path:
 
 async fn remote_entry_exists(c_raw: &RawSftpSession, c_path: String) -> Result<bool> {
     use russh_sftp::{client::error::Error, protocol::StatusCode};
-    match tokio::time::timeout(Duration::from_secs(5), c_raw.lstat(c_path)).await.context("检查远端名称超时")? {
+    match tokio::time::timeout(Duration::from_secs(15), c_raw.lstat(c_path)).await.context("检查远端名称超时")? {
         Ok(_) => Ok(true),
         Err(Error::Status(l_status)) if l_status.status_code == StatusCode::NoSuchFile => Ok(false),
         Err(err) => Err(err.into()),
@@ -7201,23 +8727,27 @@ async fn remote_entry_exists(c_raw: &RawSftpSession, c_path: String) -> Result<b
 }
 
 async fn open_remote_directory(c_raw: &russh_sftp::client::RawSftpSession, c_session: &LiveSession, c_path: String) -> Result<String> {
-    let z_opened = tokio::time::timeout(Duration::from_secs(10), c_raw.opendir(c_path))
+    let z_opened = tokio::time::timeout(Duration::from_secs(20), c_raw.opendir(c_path))
         .await
         .context("打开远端目录超时")
         .and_then(|c| Ok(c?.handle));
     // 外层计时或 SFTP 库自身超时: 迟到的句柄无从关闭, 丢弃复用会话, 句柄随会话关闭释放.
     if z_opened.as_ref().is_err_and(sftp_retryable) {
-        drop_browse_sftp(c_session, c_raw);
+        let l_link_key = drop_browse_sftp(c_session, c_raw);
+        if l_link_key != 0 {
+            mark_suspect_by_key(c_session, l_link_key);
+        }
     }
     z_opened
 }
 
-// 只丢弃出错的那个复用会话: 期间其他请求已重建的新会话不受影响.
-fn drop_browse_sftp(c_session: &LiveSession, c_raw: &russh_sftp::client::RawSftpSession) {
+// 只丢弃出错的那个复用会话并返回其所在独立连接地址 (主连接为 0): 期间其他请求已重建的新会话不受影响.
+fn drop_browse_sftp(c_session: &LiveSession, c_raw: &russh_sftp::client::RawSftpSession) -> usize {
     let mut z_slot = c_session.browse_sftp.lock().unwrap_or_else(PoisonError::into_inner);
     if z_slot.as_ref().is_some_and(|c| std::ptr::eq(c.0.as_ref(), c_raw)) {
-        z_slot.take();
+        return z_slot.take().map_or(0, |c| c.1);
     }
+    0
 }
 
 // 同一目录连续发 4 个 READDIR, 按请求顺序消费回包. EOF 或达到上限时, 库会丢弃剩余请求的回包.
@@ -7246,7 +8776,7 @@ async fn read_remote_entries(c_raw: &RawSftpSession, c_handle: &str, c_dirs_only
     let mut entries = Vec::with_capacity(128);
     let mut name_bytes = 0usize;
     let mut owner_ids = if c_dirs_only { Vec::new() } else { Vec::with_capacity(128) };
-    let z_truncated = read_directory_pages(c_raw, c_handle, Duration::from_secs(10), |c_files| {
+    let z_truncated = read_directory_pages(c_raw, c_handle, Duration::from_secs(20), |c_files| {
         for file in c_files {
             if file.filename == "." || file.filename == ".." {
                 continue;
@@ -7290,9 +8820,12 @@ async fn read_remote_entries(c_raw: &RawSftpSession, c_handle: &str, c_dirs_only
 
 // 无论读取成功、出错还是超时都关闭目录句柄; 关闭失败时丢弃复用会话, 不留下未关闭的句柄.
 async fn close_remote_directory(c_raw: Arc<russh_sftp::client::RawSftpSession>, c_session: Arc<LiveSession>, c_handle: String) {
-    let z_closed = tokio::time::timeout(Duration::from_secs(3), c_raw.close(c_handle)).await;
+    let z_closed = tokio::time::timeout(Duration::from_secs(8), c_raw.close(c_handle)).await;
     if !matches!(z_closed, Ok(Ok(_))) {
-        drop_browse_sftp(&c_session, &c_raw);
+        let l_link_key = drop_browse_sftp(&c_session, &c_raw);
+        if l_link_key != 0 {
+            mark_suspect_by_key(&c_session, l_link_key);
+        }
     }
 }
 
@@ -7331,10 +8864,16 @@ async fn read_tree_directory(c_raw: Arc<russh_sftp::client::RawSftpSession>, c_s
 }
 
 // 建立到服务器的 TCP 连接 (连接选了代理时经代理), 再完成 SSH 握手; 主连接与传输连接共用.
-// TCP 建连与代理握手各自限时, 卡住时报出具体阶段; 外层总期限还包含主机指纹确认等人工等待.
+// TCP 建连、代理握手与纯 SSH 握手各自独立限时, 卡住时报出具体阶段; 仅在弹出主机指纹确认时暂停纯网络握手计时.
 // c_socket: 握手开始前存入底层套接字的副本. russh 有通道积压时暂停处理出站队列, 断开消息可能一直发不出去;
 // 握手卡住 (如停在密钥交换) 时外层放弃等待, russh 的后台任务仍在. 关闭副本 (shutdown) 可直接终止这些连接.
-async fn ssh_connect(c_conn: &Connection, c_proxy: Option<&ProxyRoute>, c_handler: SshHandler, c_socket: &Mutex<Option<SshSocket>>) -> Result<client::Handle<SshHandler>> {
+async fn ssh_connect(
+    c_conn: &Connection,
+    c_proxy: Option<&ProxyRoute>,
+    c_handler: SshHandler,
+    c_socket: &Mutex<Option<SshSocket>>,
+    c_trust_waiting: Option<&AtomicBool>,
+) -> Result<client::Handle<SshHandler>> {
     let z_stream = match c_proxy {
         None => tokio::time::timeout(Duration::from_secs(30), tokio::net::TcpStream::connect((bare_host(&c_conn.host), c_conn.port)))
             .await
@@ -7361,11 +8900,55 @@ async fn ssh_connect(c_conn: &Connection, c_proxy: Option<&ProxyRoute>, c_handle
     let z_stream = tokio::net::TcpStream::from_std(z_std).context("读取连接套接字失败")?;
     z_link.mark_route(c_proxy.is_some(), z_local, z_peer);
     let z_config = ssh_config(c_handler.transfer);
-    // 收紧用户态写缓冲 (独立连接 512 KiB, 主连接 256 KiB): 既解耦 russh 收发避免阻塞读取确认,
-    // 又保留真实 TCP 背压, 防止多 MiB 密文积压拖慢控制包、保活回复和同连接下载.
-    let z_write_buffer = if c_handler.transfer { 512 * 1024 } else { 256 * 1024 };
+    // 独立传输连接写缓冲 1 MiB (主连接保持 256 KiB 保障终端回显低延迟): 在高 RTT 代理下充分解耦加密与 TCP 发送.
+    let z_write_buffer = if c_handler.transfer { 1024 * 1024 } else { 256 * 1024 };
     let (z_read, z_write) = z_stream.into_split();
-    Ok(client::connect_stream(z_config, buffer_ssh_writes(z_read, z_write, z_write_buffer, z_writes, z_link), c_handler).await?)
+    let z_stream = buffer_ssh_writes(z_read, z_write, z_write_buffer, z_writes, z_link);
+    wait_ssh_handshake(
+        client::connect_stream(z_config, z_stream, c_handler),
+        c_trust_waiting,
+        SSH_HANDSHAKE_NETWORK_TIMEOUT,
+        SSH_HANDSHAKE_TOTAL_CAP,
+    )
+    .await
+}
+
+// 拆分纯网络 SSH 握手超时与人工指纹确认等待:
+// 仅在非弹窗确认期间累加网络耗时, 代理黑洞下 30 秒即可果断超时, 同时不影响用户 120 秒核对主机指纹.
+async fn wait_ssh_handshake<F, T, E>(
+    c_fut: F,
+    c_trust_waiting: Option<&AtomicBool>,
+    c_network_timeout: Duration,
+    c_total_cap: Duration,
+) -> Result<T>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: Into<anyhow::Error>,
+{
+    tokio::pin!(c_fut);
+    let mut z_tick = tokio::time::interval(Duration::from_millis(500));
+    z_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut z_last = Instant::now();
+    let z_started = z_last;
+    let mut z_network_elapsed = Duration::ZERO;
+    loop {
+        tokio::select! {
+            biased;
+            l_res = &mut c_fut => return l_res.map_err(Into::into),
+            _ = z_tick.tick() => {
+                let l_now = Instant::now();
+                let l_dt = l_now.saturating_duration_since(z_last);
+                z_last = l_now;
+                let l_waiting_user = c_trust_waiting.is_some_and(|c| c.load(Ordering::Acquire));
+                if !l_waiting_user {
+                    z_network_elapsed += l_dt;
+                }
+                if z_network_elapsed >= c_network_timeout || z_started.elapsed() >= c_total_cap {
+                    bail!("SSH 握手超时");
+                }
+            }
+        }
+    }
 }
 
 // 同一连接所有出站字节, 含 SSH 协议开销和其他通道. write 成功只表示 TCP 接收了数据.
@@ -7395,8 +8978,8 @@ fn buffer_ssh_writes(
 
     let (z_writer, z_reader) = tokio::io::duplex(c_buffer_bytes);
     let (z_wake_tx, z_wake_rx) = oneshot::channel();
-    // 读写两端共享真实写错误: 缓冲满时 russh 阻塞在写端, 避免 DuplexStream 关闭后只看到泛型 BrokenPipe.
-    let z_write_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    // 读写两端共享真实写错误 (保留错误副本而非消费销毁): 避免读写竞态把真实网络错误吞成 UnexpectedEof 或 BrokenPipe.
+    let z_write_error: Arc<Mutex<Option<(io::ErrorKind, String)>>> = Arc::new(Mutex::new(None));
     let z_task_error = z_write_error.clone();
     let z_write_link = c_link.clone();
     tokio::spawn(async move {
@@ -7431,7 +9014,7 @@ fn buffer_ssh_writes(
             }
         }.await;
         if let Err(err) = z_result {
-            *z_task_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(err);
+            *z_task_error.lock().unwrap_or_else(PoisonError::into_inner) = Some((err.kind(), err.to_string()));
             let _ = z_wake_tx.send(());
             let _ = c_write.shutdown().await;
         }
@@ -7442,14 +9025,18 @@ fn buffer_ssh_writes(
     )
 }
 
-fn take_write_error(c_slot: &Mutex<Option<std::io::Error>>) -> Option<std::io::Error> {
-    c_slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+fn clone_write_error(c_slot: &Mutex<Option<(std::io::ErrorKind, String)>>) -> Option<std::io::Error> {
+    c_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|(l_kind, l_msg)| std::io::Error::new(*l_kind, l_msg.clone()))
 }
 
 struct SshSocketReader {
     inner: tokio::net::tcp::OwnedReadHalf,
     write_wake: oneshot::Receiver<()>,
-    write_error: Arc<Mutex<Option<std::io::Error>>>,
+    write_error: Arc<Mutex<Option<(std::io::ErrorKind, String)>>>,
     link: Arc<SshLinkState>,
 }
 
@@ -7461,7 +9048,7 @@ impl tokio::io::AsyncRead for SshSocketReader {
     ) -> std::task::Poll<std::io::Result<()>> {
         if !self.write_wake.is_terminated()
             && let std::task::Poll::Ready(Ok(())) = std::pin::Pin::new(&mut self.write_wake).poll(c_cx)
-            && let Some(err) = take_write_error(&self.write_error)
+            && let Some(err) = clone_write_error(&self.write_error)
         {
             return std::task::Poll::Ready(Err(err));
         }
@@ -7474,7 +9061,7 @@ impl tokio::io::AsyncRead for SshSocketReader {
                 self.link.mark_tcp_rx(l_got);
             } else if z_want > 0 {
                 // 0 字节 EOF: 先核对写任务错误和内核 SO_ERROR, 避免真实网络错误被掩盖为 UnexpectedEof.
-                if let Some(err) = take_write_error(&self.write_error) {
+                if let Some(err) = clone_write_error(&self.write_error) {
                     return std::task::Poll::Ready(Err(err));
                 }
                 if let Ok(Some(err)) = self.inner.as_ref().take_error() {
@@ -7488,13 +9075,13 @@ impl tokio::io::AsyncRead for SshSocketReader {
 
 struct SshSocketWriter {
     inner: tokio::io::DuplexStream,
-    write_error: Arc<Mutex<Option<std::io::Error>>>,
+    write_error: Arc<Mutex<Option<(std::io::ErrorKind, String)>>>,
 }
 
 impl SshSocketWriter {
     fn map_err(&self, c_err: std::io::Error) -> std::io::Error {
         if c_err.kind() == std::io::ErrorKind::BrokenPipe
-            && let Some(l_err) = take_write_error(&self.write_error)
+            && let Some(l_err) = clone_write_error(&self.write_error)
         {
             return l_err;
         }
@@ -7608,7 +9195,36 @@ fn configure_tcp_keepalive(c_stream: &std::net::TcpStream) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+fn configure_tcp_keepalive(c_stream: &std::net::TcpStream) {
+    use std::ffi::c_void;
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn setsockopt(c_fd: i32, c_level: i32, c_name: i32, c_val: *const c_void, c_len: u32) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_KEEPALIVE: i32 = 9;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_KEEPIDLE: i32 = 4;
+    const TCP_KEEPINTVL: i32 = 5;
+    const TCP_KEEPCNT: i32 = 6;
+
+    let z_fd = c_stream.as_raw_fd();
+    let z_on: i32 = 1;
+    let z_idle: i32 = 45;
+    let z_interval: i32 = 15;
+    let z_count: i32 = 6;
+    let z_size = std::mem::size_of::<i32>() as u32;
+    unsafe {
+        setsockopt(z_fd, SOL_SOCKET, SO_KEEPALIVE, (&raw const z_on).cast(), z_size);
+        setsockopt(z_fd, IPPROTO_TCP, TCP_KEEPIDLE, (&raw const z_idle).cast(), z_size);
+        setsockopt(z_fd, IPPROTO_TCP, TCP_KEEPINTVL, (&raw const z_interval).cast(), z_size);
+        setsockopt(z_fd, IPPROTO_TCP, TCP_KEEPCNT, (&raw const z_count).cast(), z_size);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn configure_tcp_keepalive(_: &std::net::TcpStream) {}
 
 // 地址可能写成带方括号的 IPv6 (如 [::1]): 去掉括号, 直连解析和代理握手都按裸地址处理.
@@ -7617,15 +9233,47 @@ fn bare_host(c_host: &str) -> &str {
 }
 
 // 经代理打开到目标的隧道: SOCKS5 (可带用户名密码) 或 HTTP CONNECT. 握手完成后返回的连接直接承载 SSH.
+// 本地代理切换节点或重载端口时可能瞬时拒绝或断流, 对瞬时网络错误做 1 次 400ms 短重试.
 async fn proxy_stream(c_proxy: &crate::config::Proxy, c_password: Option<&str>, c_host: &str, c_port: u16) -> Result<tokio::net::TcpStream> {
-    let mut z_stream = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((bare_host(&c_proxy.host), c_proxy.port)))
-        .await
-        .map_err(|_| anyhow::anyhow!("连接代理 {}:{} 超时", c_proxy.host, c_proxy.port))?
-        .with_context(|| format!("无法连接代理 {}:{}", c_proxy.host, c_proxy.port))?;
-    tokio::time::timeout(Duration::from_secs(20), proxy_handshake(&mut z_stream, c_proxy, c_password, c_host, c_port))
-        .await
-        .map_err(|_| anyhow::anyhow!("代理无响应 (握手超过 20 秒)"))??;
-    Ok(z_stream)
+    let mut z_last_err = None;
+    for l_try in 0..2 {
+        let l_attempt = async {
+            let mut l_stream = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((bare_host(&c_proxy.host), c_proxy.port)))
+                .await
+                .map_err(|_| anyhow::anyhow!("连接代理 {}:{} 超时", c_proxy.host, c_proxy.port))?
+                .with_context(|| format!("无法连接代理 {}:{}", c_proxy.host, c_proxy.port))?;
+            // 握手前即禁用 Nagle 算法, 消除 SOCKS5/HTTP CONNECT 多轮小包往返的延迟 ACK 卡顿.
+            let _ = l_stream.set_nodelay(true);
+            tokio::time::timeout(Duration::from_secs(20), proxy_handshake(&mut l_stream, c_proxy, c_password, c_host, c_port))
+                .await
+                .map_err(|_| anyhow::anyhow!("代理无响应 (握手超过 20 秒)"))??;
+            anyhow::Ok(l_stream)
+        }
+        .await;
+        match l_attempt {
+            Ok(l_stream) => return Ok(l_stream),
+            Err(err) => {
+                let l_transient = err.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::UnexpectedEof
+                        )
+                    })
+                });
+                if l_try == 0 && l_transient {
+                    z_last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(z_last_err.unwrap_or_else(|| anyhow::anyhow!("代理连接失败")))
 }
 
 async fn proxy_handshake(c_stream: &mut tokio::net::TcpStream, c_proxy: &crate::config::Proxy, c_password: Option<&str>, c_host: &str, c_port: u16) -> Result<()> {
@@ -7642,9 +9290,9 @@ async fn proxy_handshake(c_stream: &mut tokio::net::TcpStream, c_proxy: &crate::
         }
         z_request.push_str("\r\n");
         c_stream.write_all(z_request.as_bytes()).await.context("发送代理请求失败")?;
-        // 逐字节读到响应头结束, 不多读隧道中随后到达的 SSH 数据.
+        // 逐字节读到响应头结束 (兼容 CRLF 与 LF 结尾), 不多读隧道中随后到达的 SSH 数据.
         let mut z_head = Vec::with_capacity(256);
-        while !z_head.ends_with(b"\r\n\r\n") {
+        while !z_head.ends_with(b"\r\n\r\n") && !z_head.ends_with(b"\n\n") {
             ensure!(z_head.len() < 8192, "代理响应头过长");
             z_head.push(c_stream.read_u8().await.context("代理关闭了连接")?);
         }
@@ -7724,18 +9372,17 @@ fn ssh_config(c_transfer: bool) -> Arc<client::Config> {
     // 传输专用连接上没有交互流量, 取 16 MiB, 高延迟线路上下载也能跑满带宽 (每个下载最多占用这么多缓冲).
     z_config.window_size = if c_transfer { 16 * 1024 * 1024 } else { 2 * 1024 * 1024 };
     z_config.maximum_packet_size = 32 * 1024;
-    z_config.channel_buffer_size = if c_transfer { 128 } else { 64 };
+    z_config.channel_buffer_size = if c_transfer { 512 } else { 64 };
     z_config.nodelay = true;
     // 默认 1 小时定时重协商在高延迟代理或频繁收发下容易与服务器严格密钥交换冲突并触发断流, 拉长到 24 小时 (仍保留 1 GiB 流量上限防 nonce 耗尽).
     z_config.limits.rekey_time_limit = Duration::from_secs(86_400);
-    // 传输连接: 15 秒未收到任何数据发一次保活, 连续 6 次仍无数据 (约 90 秒) 判定失联; 写入 TCP 卡住时由 180 秒无活动超时兜底.
-    // 主连接改由 watch_connection 探活: russh 的保活在认证前到期后不重置计时器 (等用户输入密码时空转占满 CPU),
-    // 也发现不了"出站队列被已关闭通道的积压卡住"; 探活的 ping 与普通消息同走出站队列, 超时即关闭套接字.
-    // 主连接不设全局 inactivity_timeout (认证网络调用已各自限时): 若系统短时睡眠后时钟跨越该阈值, russh 唤醒后会直接误杀健康连接.
+    // 传输连接: 20 秒未收到任何数据发一次保活, 连续 6 次仍无数据 (约 120 秒) 判定失联;
+    // 取消内置 inactivity_timeout: 系统休眠唤醒后 Windows QPC 不断表会误杀健康传输连接, 写卡死已有 180 秒写超时与 60 秒 SFTP 停滞兜底.
+    // 主连接改由 watch_connection 探活, 同样不设内置保活与无活动超时.
     if c_transfer {
-        z_config.keepalive_interval = Some(Duration::from_secs(15));
+        z_config.keepalive_interval = Some(Duration::from_secs(20));
         z_config.keepalive_max = 6;
-        z_config.inactivity_timeout = Some(SSH_IO_TIMEOUT);
+        z_config.inactivity_timeout = None;
     } else {
         z_config.keepalive_interval = None;
         z_config.inactivity_timeout = None;
@@ -7787,6 +9434,31 @@ fn current_speed(c_task: &Task) -> u64 {
         c_task.speed_bytes_per_sec
     }
 }
+// 向并发池内所有尚未结束的子任务广播取消信号.
+fn cancel_all(c_cancels: &mut HashMap<usize, oneshot::Sender<()>>) {
+    for (_, l_tx) in c_cancels.drain() {
+        let _ = l_tx.send(());
+    }
+}
+
+// 3 路并发小文件子任务进入数据传输或完成推进进度时, 将暂停在 preparing/retrying 的共享任务恢复为 running.
+fn ensure_task_running_locked(c_task: &mut Task) {
+    if matches!(c_task.status.as_str(), "preparing" | "retrying") {
+        c_task.status = "running".into();
+        c_task.error = None;
+        c_task.started_at_ms.get_or_insert_with(epoch_ms);
+        if c_task.speed_samples.is_empty() {
+            c_task.last_progress_at = Instant::now();
+        }
+    }
+}
+
+fn ensure_task_running(c_task: &Arc<Mutex<Task>>) {
+    if let Ok(mut t) = c_task.lock() {
+        ensure_task_running_locked(&mut t);
+    }
+}
+
 fn mark_task(c_task: &Arc<Mutex<Task>>, c_status: &str, c_error: Option<String>) {
     if let Ok(mut t) = c_task.lock() {
         let z_was_running = t.status == "running";
@@ -7847,6 +9519,13 @@ fn update_progress(c_task: &Arc<Mutex<Task>>, c_bytes: u64, c_total: u64, c_data
 fn sample_transfer_speed(c_task: &mut Task, c_bytes: u64, c_now: Instant) {
     c_task.last_progress_at = c_now;
     let z_samples = &mut c_task.speed_samples;
+    // 进度发生回退 (如大文件失败回退 bytes) 时重置采样窗口, 防止无符号减法下溢污染速率.
+    if z_samples.back().is_some_and(|&(_, l_prev)| c_bytes < l_prev) {
+        z_samples.clear();
+        c_task.speed_bytes_per_sec = 0;
+        z_samples.push_back((c_now, c_bytes));
+        return;
+    }
     if z_samples.back().is_some_and(|&(l_at, _)| c_now.duration_since(l_at) < TRANSFER_SPEED_SAMPLE) {
         return;
     }
@@ -7857,7 +9536,7 @@ fn sample_transfer_speed(c_task: &mut Task, c_bytes: u64, c_now: Instant) {
     }
     let (z_start, z_bytes) = z_samples[0];
     if c_now > z_start {
-        c_task.speed_bytes_per_sec = ((c_bytes - z_bytes) as f64 / c_now.duration_since(z_start).as_secs_f64()) as u64;
+        c_task.speed_bytes_per_sec = (c_bytes.saturating_sub(z_bytes) as f64 / c_now.duration_since(z_start).as_secs_f64()) as u64;
     }
 }
 fn cell_text(c_cell: &vt100::Cell) -> &str {
@@ -7867,12 +9546,60 @@ fn cell_text(c_cell: &vt100::Cell) -> &str {
         " "
     }
 }
-// 生成一页终端网格的文字片段; c_shift 为该页首行从历史顶端算起的行号.
-fn page_runs(c_screen: &vt100::Screen, c_rows: u16, c_shift: i32, c_runs: &mut Vec<Value>) {
-    for r in 0..c_rows {
+// 生成当前视口 (及翻看历史时的上下各一页) 的非重叠强类型文字片段;
+// 按全局行号区间裁剪上下缓冲页, 避免翻看历史距顶/距底不足一页时同一行重复生成双份 Run.
+fn collect_viewport_runs(
+    c_screen: &mut vt100::Screen,
+    c_rows: u16,
+    c_history_lines: usize,
+    c_actual_offset: usize,
+    c_alternate: bool,
+) -> Vec<TerminalRunData> {
+    let z_base = (c_history_lines - c_actual_offset) as i32;
+    let z_rows_i32 = i32::from(c_rows);
+    let z_covered_start = z_base;
+    let z_covered_end = z_base + z_rows_i32;
+    let mut z_runs = Vec::new();
+    page_runs_typed(c_screen, 0..c_rows, z_base, &mut z_runs);
+    if c_actual_offset > 0 && !c_alternate {
+        // 向上预加载一页: 仅生成全局行号严格小于 z_covered_start 的行.
+        c_screen.set_scrollback(c_actual_offset + usize::from(c_rows));
+        let z_up_page = c_screen.scrollback();
+        if z_up_page > c_actual_offset {
+            let l_shift = (c_history_lines - z_up_page) as i32;
+            let l_end = (z_covered_start - l_shift).clamp(0, z_rows_i32) as u16;
+            if l_end > 0 {
+                page_runs_typed(c_screen, 0..l_end, l_shift, &mut z_runs);
+            }
+        }
+        // 向下预加载一页: 仅生成全局行号大于等于 z_covered_end 的行.
+        c_screen.set_scrollback(c_actual_offset.saturating_sub(usize::from(c_rows)));
+        let z_down_page = c_screen.scrollback();
+        if z_down_page < c_actual_offset {
+            let l_shift = (c_history_lines - z_down_page) as i32;
+            let l_start = (z_covered_end - l_shift).clamp(0, z_rows_i32) as u16;
+            if l_start < c_rows {
+                page_runs_typed(c_screen, l_start..c_rows, l_shift, &mut z_runs);
+            }
+        }
+    }
+    z_runs
+}
+
+// 生成一页内指定行区间的强类型文字片段; c_shift 为该页第 0 行从历史顶端算起的全局行号.
+// 宽字符与非 ASCII 字符保持逐格拆 Run: Slint 以等宽 cell_width 按列定位, CJK 回退字形宽度往往不精确等于 2 * cell_width,
+// 合并多个宽字符会导致累积列偏移, 引发光标、反显选区与表格竖线错位.
+fn page_runs_typed(
+    c_screen: &vt100::Screen,
+    c_row_range: std::ops::Range<u16>,
+    c_shift: i32,
+    c_runs: &mut Vec<TerminalRunData>,
+) {
+    let z_cols = screen_size(c_screen).1.min(MAX_TERMINAL_COLS);
+    for r in c_row_range {
         let mut c = 0;
         let mut run: Option<(u16, String, CellStyle, u16)> = None;
-        while c < screen_size(c_screen).1.min(MAX_TERMINAL_COLS) {
+        while c < z_cols {
             let Some(cell) = c_screen.cell(r, c) else {
                 c += 1;
                 continue;
@@ -7881,11 +9608,7 @@ fn page_runs(c_screen: &vt100::Screen, c_rows: u16, c_shift: i32, c_runs: &mut V
                 c += 1;
                 continue;
             }
-            let text = if cell.has_contents() {
-                cell.contents()
-            } else {
-                " "
-            };
+            let text = cell_text(cell);
             let width = if cell.is_wide() { 2 } else { 1 };
             let style = (
                 cell.fgcolor(),
@@ -7903,57 +9626,350 @@ fn page_runs(c_screen: &vt100::Screen, c_rows: u16, c_shift: i32, c_runs: &mut V
                 || style.4;
             if !visible {
                 if let Some(active) = run.take() {
-                    c_runs.push(run_json(i32::from(r) + c_shift, active));
+                    c_runs.push(run_data(i32::from(r) + c_shift, active));
                 }
                 c += width;
                 continue;
             }
             let can_extend = run.as_ref().is_some_and(
-                |(start, text, run_style, run_width)| {
+                |(start, run_text, run_style, run_width)| {
                     *run_style == style
                         && *start + *run_width == c
                         && width == 1
+                        && run_text.is_ascii()
                         && text.is_ascii()
-                        && cell_text(cell).is_ascii()
                 },
             );
             if can_extend {
-                if let Some((_, text, _, run_width)) = run.as_mut() {
-                    text.push_str(cell_text(cell));
+                if let Some((_, run_text, _, run_width)) = run.as_mut() {
+                    run_text.push_str(text);
                     *run_width += width;
                 }
             } else {
                 if let Some(active) = run.take() {
-                    c_runs.push(run_json(i32::from(r) + c_shift, active));
+                    c_runs.push(run_data(i32::from(r) + c_shift, active));
                 }
                 run = Some((c, text.to_owned(), style, width));
             }
             c += width;
         }
         if let Some(active) = run {
-            c_runs.push(run_json(i32::from(r) + c_shift, active));
+            c_runs.push(run_data(i32::from(r) + c_shift, active));
         }
     }
+}
+
+// JSON 兼容转换: 供 Backend::call("read_terminal") 使用.
+fn runs_to_json(c_runs: Vec<TerminalRunData>) -> Vec<Value> {
+    c_runs
+        .into_iter()
+        .map(|c| {
+            // 默认前背景按 Flexoki Dark 输出; 反显时 fg/bg 已交换, 默认回退色也同步对调.
+            let (z_fg_fallback, z_bg_fallback) = if c.inverse {
+                ("#100f0f", "#cecdc3")
+            } else {
+                ("#cecdc3", "#100f0f")
+            };
+            json!({
+                "row": c.row,
+                "col": c.col,
+                "text": c.text,
+                "fg": color_hex(c.fg, z_fg_fallback),
+                "bg": color_hex(c.bg, z_bg_fallback),
+                "fg_default": c.fg_default,
+                "bg_default": c.bg_default,
+                "bold": c.bold,
+                "underline": c.underline,
+                "inverse": c.inverse,
+                "dim": c.dim,
+                "italic": c.italic,
+                "width": c.cells,
+            })
+        })
+        .collect()
 }
 
 // 前景, 背景, 粗体, 下划线, 反显, 暗淡, 斜体.
 type CellStyle = (vt100::Color, vt100::Color, bool, bool, bool, bool, bool);
 
-fn run_json(c_row: i32, c_run: (u16, String, CellStyle, u16)) -> Value {
-    let (col, text, (fg, bg, bold, underline, inverse, dim, italic), width) = c_run;
-    let z_fg = color_hex(fg, "#d0d0d0");
-    let z_bg = color_hex(bg, "#000000");
-    let z_fg_default = if inverse {
-        bg == vt100::Color::Default
-    } else {
-        fg == vt100::Color::Default
+fn run_data(c_row: i32, c_run: (u16, String, CellStyle, u16)) -> TerminalRunData {
+    let (col, text, (fg, bg, bold, underline, inverse, dim, italic), cells) = c_run;
+    let z_fg = TerminalColor::from(fg);
+    let z_bg = TerminalColor::from(bg);
+    let (z_out_fg, z_out_bg) = if inverse { (z_bg, z_fg) } else { (z_fg, z_bg) };
+    TerminalRunData {
+        row: c_row,
+        col,
+        cells,
+        text,
+        fg: z_out_fg,
+        bg: z_out_bg,
+        fg_default: z_out_fg == TerminalColor::Default,
+        bg_default: z_out_bg == TerminalColor::Default,
+        bold,
+        underline,
+        inverse,
+        dim,
+        italic,
+    }
+}
+
+// 解析 OSC 7 负载 (file://host/path): 执行 UTF-8 百分号解码并校验路径合法性, 不允许控制字符或相对跳转分量.
+fn parse_osc7_cwd(c_payload: &[u8]) -> Option<String> {
+    let z_raw = std::str::from_utf8(c_payload).ok()?.trim();
+    if z_raw.len() < 7 || !z_raw[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let z_after_scheme = &z_raw[7..];
+    let z_slash = z_after_scheme.find('/')?;
+    let z_encoded = &z_after_scheme[z_slash..];
+    let z_bytes = z_encoded.as_bytes();
+    let mut z_decoded = Vec::with_capacity(z_bytes.len());
+    let mut i = 0;
+    while i < z_bytes.len() {
+        if z_bytes[i] == b'%' {
+            if i + 2 >= z_bytes.len() {
+                return None;
+            }
+            let l_hi = hex_nibble(z_bytes[i + 1])?;
+            let l_lo = hex_nibble(z_bytes[i + 2])?;
+            z_decoded.push((l_hi << 4) | l_lo);
+            i += 3;
+        } else {
+            z_decoded.push(z_bytes[i]);
+            i += 1;
+        }
+    }
+    let mut z_path = String::from_utf8(z_decoded).ok()?;
+    while z_path.len() > 1 && z_path.ends_with('/') {
+        z_path.pop();
+    }
+    if z_path.is_empty()
+        || z_path.len() > 4096
+        || !z_path.starts_with('/')
+        || z_path.chars().any(char::is_control)
+        || z_path.split('/').any(|c| matches!(c, "." | ".."))
+    {
+        return None;
+    }
+    Some(z_path)
+}
+
+fn hex_nibble(c_byte: u8) -> Option<u8> {
+    match c_byte {
+        b'0'..=b'9' => Some(c_byte - b'0'),
+        b'a'..=b'f' => Some(c_byte - b'a' + 10),
+        b'A'..=b'F' => Some(c_byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellWordKind {
+    Space,
+    Ident,
+    Cjk,
+    Punct,
+}
+
+fn cell_word_kind(c_cell: &vt100::Cell) -> CellWordKind {
+    if !c_cell.has_contents() {
+        return CellWordKind::Space;
+    }
+    let z_text = c_cell.contents();
+    let Some(z_first) = z_text.chars().next() else {
+        return CellWordKind::Space;
     };
-    let z_bg_default = if inverse {
-        fg == vt100::Color::Default
+    if z_text.chars().all(char::is_whitespace) {
+        return CellWordKind::Space;
+    }
+    if z_first.is_ascii_alphanumeric()
+        || matches!(z_first, '_' | '-' | '.' | '/' | '~' | ':' | '@' | '+' | '%')
+    {
+        return CellWordKind::Ident;
+    }
+    if is_cjk_char(z_first) {
+        return CellWordKind::Cjk;
+    }
+    if z_first.is_alphanumeric() {
+        return CellWordKind::Ident;
+    }
+    CellWordKind::Punct
+}
+
+fn is_cjk_char(c_ch: char) -> bool {
+    matches!(
+        c_ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+            | 0x3040..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
+fn align_cell_start(c_screen: &vt100::Screen, c_row: u16, c_col: u16) -> u16 {
+    if c_col > 0 && c_screen.cell(c_row, c_col).is_some_and(vt100::Cell::is_wide_continuation) {
+        c_col - 1
     } else {
-        bg == vt100::Color::Default
+        c_col
+    }
+}
+
+fn cell_span_end(c_screen: &vt100::Screen, c_row: u16, c_col: u16, c_cols: u16) -> u16 {
+    if c_screen.cell(c_row, c_col).is_some_and(vt100::Cell::is_wide) && c_col + 1 < c_cols {
+        c_col + 1
+    } else {
+        c_col
+    }
+}
+
+fn push_limited_str(c_out: &mut String, c_part: &str, c_max_bytes: usize, c_truncated: &mut bool) {
+    if *c_truncated || c_part.is_empty() {
+        return;
+    }
+    let z_room = c_max_bytes.saturating_sub(c_out.len());
+    if z_room == 0 {
+        *c_truncated = true;
+        return;
+    }
+    if c_part.len() <= z_room {
+        c_out.push_str(c_part);
+    } else {
+        let l_cut = c_part.floor_char_boundary(z_room);
+        c_out.push_str(&c_part[..l_cut]);
+        *c_truncated = true;
+    }
+}
+
+// 直接读取 vt100::Screen 单元格构造选区与高亮范围:
+// - 宽字符/Emoji 按真实主格与续格边界对齐, 不切半个字符;
+// - 双击行尾空白区不反向吞词, 返回空选区;
+// - 自动折行 (row_wrapped) 跨行复制时不插入换行符, 非折行自动裁剪行尾未写入的空单元格.
+fn select_screen_cells(
+    c_screen: &vt100::Screen,
+    c_start: (i32, i32),
+    c_end: (i32, i32),
+    c_word: bool,
+    c_max_bytes: usize,
+) -> TerminalSelection {
+    let (z_rows, z_cols) = screen_size(c_screen);
+    let z_rows = z_rows.min(MAX_TERMINAL_LINES);
+    let z_cols = z_cols.min(MAX_TERMINAL_COLS);
+    if z_rows == 0 || z_cols == 0 {
+        return TerminalSelection { spans: Vec::new(), text: String::new(), truncated: false };
+    }
+    let z_clamp = |(c_r, c_c): (i32, i32)| -> (u16, u16) {
+        (
+            c_r.clamp(0, i32::from(z_rows - 1)) as u16,
+            c_c.clamp(0, i32::from(z_cols - 1)) as u16,
+        )
     };
-    json!({"row":c_row,"col":col,"text":text,"fg":if inverse{&z_bg}else{&z_fg},"bg":if inverse{&z_fg}else{&z_bg},"fg_default":z_fg_default,"bg_default":z_bg_default,"bold":bold,"underline":underline,"inverse":inverse,"dim":dim,"italic":italic,"width":width})
+    let (mut z_r0, mut z_c0) = z_clamp(c_start);
+    let (mut z_r1, mut z_c1) = z_clamp(c_end);
+
+    if c_word {
+        let z_row = z_r0;
+        let z_col = align_cell_start(c_screen, z_row, z_c0);
+        let Some(z_anchor) = c_screen.cell(z_row, z_col) else {
+            return TerminalSelection { spans: Vec::new(), text: String::new(), truncated: false };
+        };
+        let z_kind = cell_word_kind(z_anchor);
+        if z_kind == CellWordKind::Space {
+            // 双击行尾空白区域 (从当前列到行尾全为空白) 不反向选词, 直接返回空选区.
+            let l_trailing = (z_col..z_cols).all(|l_c| {
+                c_screen.cell(z_row, l_c).is_none_or(|c| {
+                    !c.is_wide_continuation() && cell_word_kind(c) == CellWordKind::Space
+                })
+            });
+            if l_trailing {
+                return TerminalSelection { spans: Vec::new(), text: String::new(), truncated: false };
+            }
+        }
+        let mut z_left = z_col;
+        while z_left > 0 {
+            let l_prev = align_cell_start(c_screen, z_row, z_left - 1);
+            if c_screen.cell(z_row, l_prev).is_some_and(|c| cell_word_kind(c) == z_kind) {
+                z_left = l_prev;
+            } else {
+                break;
+            }
+        }
+        let mut z_right = cell_span_end(c_screen, z_row, z_col, z_cols);
+        while z_right + 1 < z_cols {
+            let l_next = z_right + 1;
+            if c_screen.cell(z_row, l_next).is_some_and(|c| cell_word_kind(c) == z_kind) {
+                z_right = cell_span_end(c_screen, z_row, l_next, z_cols);
+            } else {
+                break;
+            }
+        }
+        z_r0 = z_row;
+        z_r1 = z_row;
+        z_c0 = z_left;
+        z_c1 = z_right;
+    } else if (z_r0, z_c0) > (z_r1, z_c1) {
+        std::mem::swap(&mut z_r0, &mut z_r1);
+        std::mem::swap(&mut z_c0, &mut z_c1);
+    }
+
+    let z_alternate = c_screen.alternate_screen();
+    let mut z_spans = Vec::with_capacity(usize::from(z_r1 - z_r0 + 1));
+    let mut z_text = String::new();
+    let mut z_truncated = false;
+
+    for l_row in z_r0..=z_r1 {
+        let l_raw_start = if l_row == z_r0 { z_c0 } else { 0 };
+        let l_raw_end = if l_row == z_r1 { z_c1 } else { z_cols - 1 };
+        let l_start = align_cell_start(c_screen, l_row, l_raw_start);
+        let l_end = cell_span_end(c_screen, l_row, align_cell_start(c_screen, l_row, l_raw_end), z_cols);
+        z_spans.push(TerminalSelectionSpan {
+            row: i32::from(l_row),
+            col: i32::from(l_start),
+            cells: i32::from(l_end - l_start + 1),
+        });
+
+        let l_wrapped = !z_alternate && c_screen.row_wrapped(l_row);
+        // 统一截断到该行最后一个已写入内容的列: 显式空格 has_contents() 为 true 会保留,
+        // 宽字符贴边自动折行留在行尾的未写入空单元格 has_contents() 为 false 会被裁剪, 不吐出多余空格.
+        let mut l_last_content: Option<u16> = None;
+        for l_c in (0..z_cols).rev() {
+            if let Some(l_cell) = c_screen.cell(l_row, l_c)
+                && !l_cell.is_wide_continuation()
+                && l_cell.has_contents()
+            {
+                l_last_content = Some(cell_span_end(c_screen, l_row, l_c, z_cols));
+                break;
+            }
+        }
+        let l_copy_end = l_last_content.map(|c| l_end.min(c)).filter(|&c| c >= l_start);
+        if let Some(l_limit) = l_copy_end {
+            let mut l_c = l_start;
+            while l_c <= l_limit {
+                if let Some(l_cell) = c_screen.cell(l_row, l_c) {
+                    if !l_cell.is_wide_continuation() {
+                        push_limited_str(&mut z_text, cell_text(l_cell), c_max_bytes, &mut z_truncated);
+                        l_c += if l_cell.is_wide() { 2 } else { 1 };
+                        continue;
+                    }
+                }
+                l_c += 1;
+            }
+        }
+        if l_row < z_r1 && !l_wrapped {
+            push_limited_str(&mut z_text, "\n", c_max_bytes, &mut z_truncated);
+        }
+    }
+
+    TerminalSelection {
+        spans: z_spans,
+        text: z_text,
+        truncated: z_truncated,
+    }
 }
 
 async fn resolve_file_times(
@@ -7968,32 +9984,63 @@ async fn resolve_file_times(
     z_timestamps.sort_unstable();
     z_timestamps.dedup();
     // 同一会话的查询串行, 不为同时刷新的目录重复启动转换进程.
+    const MAX_FILE_TIME_CACHE: usize = 8192;
     let mut z_cache = c_session.file_time_cache.lock().await;
-    if let Some(z_times) = z_cache.as_ref() {
-        if z_times.expires_at > Instant::now()
-            && (z_times.timezone.is_none()
-                || z_timestamps
-                    .iter()
-                    .all(|c| z_times.formatted.contains_key(c)))
-        {
+    let z_now = Instant::now();
+    let z_query_ts: Vec<u64> = if let Some(z_times) = z_cache.as_ref().filter(|c| c.expires_at > z_now) {
+        if z_times.timezone.is_none() {
             return apply_file_times(z_times, c_entries);
         }
-    }
-    let z_times = match query_file_times(c_handle, &z_timestamps).await {
-        Ok(l_times) => l_times,
-        Err(err) => ServerFileTimes {
-            timezone: None,
-            formatted: HashMap::new(),
-            hint: Some(format!(
-                "服务器时区查询失败, 修改时间按 UTC 显示: {}",
-                safe_error(&err.to_string())
-            )),
-            expires_at: Instant::now() + Duration::from_secs(60),
-        },
+        let l_missing: Vec<u64> = z_timestamps
+            .iter()
+            .copied()
+            .filter(|c| !z_times.formatted.contains_key(c))
+            .collect();
+        if l_missing.is_empty() {
+            return apply_file_times(z_times, c_entries);
+        }
+        l_missing
+    } else {
+        z_timestamps
     };
-    let z_result = apply_file_times(&z_times, c_entries);
-    *z_cache = Some(z_times);
-    z_result
+    match query_file_times(c_handle, &z_query_ts).await {
+        Ok(l_new) => {
+            // 增量合并新时间戳到未过期缓存, 避免切换目录或上传刷新时清空旧目录缓存反复开 exec 通道.
+            if let Some(l_existing) = z_cache.as_mut().filter(|c| c.expires_at > z_now && c.timezone.is_some()) {
+                if l_existing.formatted.len() + l_new.formatted.len() > MAX_FILE_TIME_CACHE {
+                    l_existing.formatted = l_new.formatted;
+                } else {
+                    l_existing.formatted.extend(l_new.formatted);
+                }
+                l_existing.timezone = l_new.timezone;
+                l_existing.hint = l_new.hint;
+                l_existing.expires_at = l_new.expires_at;
+                apply_file_times(l_existing, c_entries)
+            } else {
+                let l_result = apply_file_times(&l_new, c_entries);
+                *z_cache = Some(l_new);
+                l_result
+            }
+        }
+        Err(err) => {
+            // 仅缺失部分时间戳且已有有效缓存时保留已命中的缓存时间, 不因偶发抖动清掉整个会话的时区缓存.
+            if let Some(l_existing) = z_cache.as_ref().filter(|c| c.expires_at > z_now && c.timezone.is_some()) {
+                return apply_file_times(l_existing, c_entries);
+            }
+            let l_failed = ServerFileTimes {
+                timezone: None,
+                formatted: HashMap::new(),
+                hint: Some(format!(
+                    "服务器时区查询失败, 修改时间按 UTC 显示: {}",
+                    safe_error(&err.to_string())
+                )),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            };
+            let l_result = apply_file_times(&l_failed, c_entries);
+            *z_cache = Some(l_failed);
+            l_result
+        }
+    }
 }
 
 async fn query_file_times(
@@ -8904,4 +10951,526 @@ fn push_interface_history(c_history: &mut InterfaceHistory, c_rx: u64, c_tx: u64
     }
     c_history.rx_bytes_per_sec.push_back(c_rx);
     c_history.tx_bytes_per_sec.push_back(c_tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AUTO_RECONNECT_MAX_ATTEMPTS, AUTO_RECONNECT_STABLE_SECS, AutoReconnectCheck,
+        DOWNLOAD_CHUNK, DOWNLOAD_MAX_NEGOTIATED_CHUNK, ParallelBatchSync, Task, Terminal,
+        TerminalColor, ansi_rgb, auto_reconnect_delay_ms, cancel_all, collect_viewport_runs,
+        color_hex, ensure_task_running_locked, is_windows_reserved_name, negotiate_download_chunk,
+        next_auto_reconnect_streak, normalize_terminal_command, parse_osc7_cwd, run_data,
+        runs_to_json, sample_transfer_speed, select_screen_cells, should_auto_reconnect,
+        sleep_gap_secs, strip_verbatim_str, transfer_target_window,
+        validate_windows_path_segment, watch_sleep_duration,
+    };
+
+    #[test]
+    fn normalize_terminal_command_unifies_crlf() {
+        assert_eq!(normalize_terminal_command("echo 1\r\necho 2\r\n"), "echo 1\recho 2");
+        assert_eq!(normalize_terminal_command("ls -la\n\n"), "ls -la");
+        assert_eq!(normalize_terminal_command("pwd"), "pwd");
+    }
+
+    #[test]
+    fn windows_reserved_and_segment_validation() {
+        assert!(is_windows_reserved_name("con"));
+        assert!(is_windows_reserved_name("CON .txt"));
+        assert!(is_windows_reserved_name("NUL.log"));
+        assert!(is_windows_reserved_name("com1"));
+        assert!(is_windows_reserved_name("LPT²"));
+        assert!(!is_windows_reserved_name("console.log"));
+
+        assert!(validate_windows_path_segment("report_2026.csv").is_ok());
+        assert!(validate_windows_path_segment("a.txt:ads").is_err());
+        assert!(validate_windows_path_segment("bad?name").is_err());
+        assert!(validate_windows_path_segment("trailing.").is_err());
+        assert!(validate_windows_path_segment("trailing ").is_err());
+        assert!(validate_windows_path_segment("CON").is_err());
+        assert!(validate_windows_path_segment("COM9.txt").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_path_allows_drive_prefix_and_rejects_ads() {
+        use super::validate_windows_local_path;
+        use std::path::Path;
+
+        assert!(validate_windows_local_path(Path::new(r"C:\Users\demo\report.txt")).is_ok());
+        assert!(validate_windows_local_path(Path::new(r"C:\Users\demo\file.txt:hidden")).is_err());
+        assert!(validate_windows_local_path(Path::new(r"C:\Users\demo\NUL")).is_err());
+    }
+
+    #[test]
+    fn strip_verbatim_handles_drive_and_unc() {
+        assert_eq!(strip_verbatim_str(r"\\?\C:\Users\demo"), r"C:\Users\demo");
+        assert_eq!(strip_verbatim_str(r"\\?\UNC\server\share\a"), r"\\server\share\a");
+        assert_eq!(strip_verbatim_str(r"D:\plain\path"), r"D:\plain\path");
+    }
+
+    #[test]
+    fn osc7_cwd_parsing_and_validation() {
+        assert_eq!(parse_osc7_cwd(b"file://prod-01/var/log/nginx/"), Some("/var/log/nginx".into()));
+        assert_eq!(parse_osc7_cwd(b"file:///"), Some("/".into()));
+        assert_eq!(
+            parse_osc7_cwd(b"FILE://host/home/my%20dir/%E4%B8%AD%E6%96%87"),
+            Some("/home/my dir/中文".into())
+        );
+        assert_eq!(parse_osc7_cwd(b"http://host/var/log"), None);
+        assert_eq!(parse_osc7_cwd(b"file://host/var/../etc"), None);
+        assert_eq!(parse_osc7_cwd(b"file://host/var/./log"), None);
+        assert_eq!(parse_osc7_cwd(b"file://host/var/%00bad"), None);
+        assert_eq!(parse_osc7_cwd(b"file://host/var/%0abad"), None);
+        assert_eq!(parse_osc7_cwd(b"file://host/var/%2"), None);
+
+        // 验证 Terminal 解析器同时支持 BEL (\x07) 与 ST (\x1b\\) 结束的 OSC 7 序列.
+        let mut z_term = Terminal::new(24, 80, 100);
+        z_term.process(b"\x1b]7;file://srv/opt/app\x07");
+        assert_eq!(z_term.cwd.as_deref(), Some("/opt/app"));
+        z_term.process(b"\x1b]7;file://srv/srv/%E6%97%A5%E5%BF%97\x1b\\");
+        assert_eq!(z_term.cwd.as_deref(), Some("/srv/日志"));
+    }
+
+    #[test]
+    fn auto_reconnect_guard_and_backoff_jitter() {
+        let z_ok = AutoReconnectCheck {
+            authenticated: true,
+            user_closed: false,
+            auth_failed: false,
+            host_key_changed: false,
+            has_reusable_auth: true,
+            has_confirmed_fingerprint: true,
+        };
+        assert!(should_auto_reconnect(z_ok));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { authenticated: false, ..z_ok }));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { user_closed: true, ..z_ok }));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { auth_failed: true, ..z_ok }));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { host_key_changed: true, ..z_ok }));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { has_reusable_auth: false, ..z_ok }));
+        assert!(!should_auto_reconnect(AutoReconnectCheck { has_confirmed_fingerprint: false, ..z_ok }));
+
+        assert_eq!(auto_reconnect_delay_ms(1, 0.0), 1_125);
+        assert_eq!(auto_reconnect_delay_ms(1, 0.5), 1_500);
+        assert_eq!(auto_reconnect_delay_ms(1, 1.0), 1_875);
+        assert_eq!(auto_reconnect_delay_ms(2, 0.5), 3_000);
+        assert_eq!(auto_reconnect_delay_ms(3, 0.5), 6_000);
+        assert_eq!(auto_reconnect_delay_ms(4, 0.5), 12_000);
+        assert_eq!(auto_reconnect_delay_ms(5, 0.0), 18_000);
+        assert_eq!(auto_reconnect_delay_ms(5, 1.0), 30_000);
+    }
+
+    #[test]
+    fn sleep_gap_detection_across_platforms() {
+        // 正常 3 秒 tick 不误判休眠.
+        assert_eq!(sleep_gap_secs(3_050, 3_050, 3_050, 3_000), None);
+        // Windows 10 秒短休眠: QPC (mono) 不断表, QueryUnbiasedInterruptTime (awake) 停表.
+        assert_eq!(sleep_gap_secs(13_000, 3_000, 13_000, 3_000), Some(10));
+        // macOS 休眠: mono 与 awake 均停表, 墙钟多跨超过 15 秒.
+        assert_eq!(sleep_gap_secs(3_000, 3_000, 25_000, 3_000), Some(22));
+        // 进程被冻结超过 25 秒.
+        assert_eq!(sleep_gap_secs(30_000, 30_000, 30_000, 3_000), Some(27));
+    }
+
+    #[test]
+    fn terminal_prepare_for_reconnect_preserves_history_and_resets_modes() {
+        let mut z_term = Terminal::new(6, 40, 200);
+        for l_i in 1..=12 {
+            z_term.process(format!("history line {l_i}\r\n").as_bytes());
+        }
+        z_term.process(b"\x1b]7;file://host/var/www\x07");
+        // 进入备用屏并开启各类交互模式.
+        z_term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h\x1b[>4;2m\x1b[>1u\x1b[4 qvim-screen");
+        assert!(z_term.parser.screen().alternate_screen());
+        assert_ne!(z_term.key_mode(), 0);
+
+        z_term.prepare_for_reconnect("已自动重连");
+
+        let z_history = z_term.history_lines();
+        assert!(z_history > 0, "重连后应保留历史行数");
+        let z_screen = z_term.parser.screen();
+        assert!(!z_screen.alternate_screen(), "重连后应退出备用屏");
+        assert!(!z_screen.bracketed_paste());
+        assert!(!z_screen.application_cursor());
+        assert_eq!(super::mouse_mode(z_screen), 0);
+        assert_eq!(z_term.key_mode(), 0);
+        assert_eq!(z_term.cursor_shape, 0);
+        assert_eq!(z_term.cwd.as_deref(), Some("/var/www"));
+        assert!(z_screen.contents().contains("--- 已自动重连 ---"));
+    }
+
+    #[test]
+    fn select_screen_cells_handles_wide_chars_wrapping_and_trailing_space() {
+        let mut z_term = Terminal::new(6, 12, 50);
+        // 第 0 行: "A中文B" (列: A=0, 中=1..=2, 文=3..=4, B=5)
+        z_term.process("A中文B\r\n".as_bytes());
+        // 第 1-2 行: 写入 15 个 'x' 触发自动折行 (第 1 行 12 列 wrapped, 第 2 行 3 列)
+        z_term.process(b"xxxxxxxxxxxxxxx\r\n");
+        // 第 3 行: 路径与空格
+        z_term.process(b"/var/log ok");
+
+        let z_screen = z_term.parser.screen();
+
+        // 1) 起点落在宽字符 "中" 续格 (col=2), 终点落在 "文" 主格 (col=3): 应自动对齐为 col=1..=4 ("中文", 4 列).
+        let z_wide = select_screen_cells(z_screen, (0, 2), (0, 3), false, 1024);
+        assert_eq!(z_wide.text, "中文");
+        assert_eq!(z_wide.spans.len(), 1);
+        assert_eq!((z_wide.spans[0].row, z_wide.spans[0].col, z_wide.spans[0].cells), (0, 1, 4));
+
+        // 2) 自动折行跨行拖选不插入换行符.
+        let z_wrap = select_screen_cells(z_screen, (1, 0), (2, 2), false, 1024);
+        assert_eq!(z_wrap.text, "xxxxxxxxxxxxxxx");
+
+        // 3) 双击第 0 行行尾空白 (col=9): 返回空选区, 不反向吞词.
+        let z_trail = select_screen_cells(z_screen, (0, 9), (0, 9), true, 1024);
+        assert!(z_trail.spans.is_empty());
+        assert!(z_trail.text.is_empty());
+
+        // 4) 双击路径 "/var/log" 任意字符应选中完整路径.
+        let z_path = select_screen_cells(z_screen, (3, 4), (3, 4), true, 1024);
+        assert_eq!(z_path.text, "/var/log");
+        assert_eq!((z_path.spans[0].col, z_path.spans[0].cells), (0, 8));
+
+        // 5) 字节上限截断保持 UTF-8 边界合法.
+        let z_cut = select_screen_cells(z_screen, (0, 0), (0, 5), false, 4);
+        assert_eq!(z_cut.text, "A中");
+        assert!(z_cut.truncated);
+    }
+
+    #[test]
+    fn negotiate_download_chunk_respects_server_limits() {
+        assert_eq!(negotiate_download_chunk(None), DOWNLOAD_CHUNK);
+        // OpenSSH 9+ 典型上限 (256 KiB): 封顶在 64 KiB - 128.
+        assert_eq!(
+            negotiate_download_chunk(Some((262_144, 261_120))),
+            DOWNLOAD_MAX_NEGOTIATED_CHUNK
+        );
+        // 受限服务端返回 48 KiB read_len: 严格不超出服务端上限.
+        assert_eq!(negotiate_download_chunk(Some((262_144, 49_152))), 49_152);
+        // 服务端返回更小的 packet_len 时扣除协议头余量并至少保持默认 32 KiB 下限.
+        assert_eq!(negotiate_download_chunk(Some((32_768, 32_768))), DOWNLOAD_CHUNK);
+    }
+
+    #[test]
+    fn transfer_target_window_prevents_collapse_on_proxy_jitter() {
+        use std::time::Duration;
+        // 代理抖动导致瞬时测速骤降至 10 KB/s 时, 独立连接仍保留 min_window 保底, 不跌回 4 块锁死吞吐.
+        let z_floor = transfer_target_window(
+            64,
+            96,
+            8,
+            1024 * 1024,
+            Duration::from_secs(5),
+            Some(10_000.0),
+            DOWNLOAD_CHUNK,
+            8.0,
+        );
+        assert_eq!(z_floor, 8);
+        // 速率恢复至 1 MB/s 时, 附带 +4 块试探余量推动窗口快速回升.
+        let z_probe = transfer_target_window(
+            64,
+            96,
+            8,
+            2 * 1024 * 1024,
+            Duration::from_secs(5),
+            Some(1_000_000.0),
+            DOWNLOAD_CHUNK,
+            8.0,
+        );
+        assert!(z_probe >= 64);
+    }
+
+    #[test]
+    fn cancel_all_notifies_every_inflight_worker() {
+        use std::collections::HashMap;
+        use tokio::sync::oneshot;
+
+        let mut z_cancels = HashMap::new();
+        let mut z_rxs = Vec::new();
+        for l_id in 0..3 {
+            let (l_tx, l_rx) = oneshot::channel();
+            z_cancels.insert(l_id, l_tx);
+            z_rxs.push(l_rx);
+        }
+        cancel_all(&mut z_cancels);
+        assert!(z_cancels.is_empty());
+        for mut l_rx in z_rxs {
+            assert!(l_rx.try_recv().is_ok(), "所有在途并发子任务均应收到取消信号");
+        }
+    }
+
+    #[test]
+    fn sample_transfer_speed_resets_without_underflow_on_rollback() {
+        use crate::model::{AdminPassword, AuthMethod, Connection};
+        use std::{collections::VecDeque, time::{Duration, Instant}};
+
+        let z_t0 = Instant::now();
+        let mut z_task = Task {
+            task_id: "t1".into(),
+            session_id: "s1".into(),
+            connection: Connection {
+                id: "c1".into(),
+                name: "demo".into(),
+                group: "默认".into(),
+                host: "127.0.0.1".into(),
+                port: 22,
+                username: "root".into(),
+                auth: AuthMethod::Password,
+                private_key_path: None,
+                proxy_id: None,
+                admin_password: AdminPassword::None,
+                mcp_allowed: false,
+            },
+            created_at_ms: 0,
+            created_at: z_t0,
+            source: "user".into(),
+            client: String::new(),
+            kind: "upload".into(),
+            label: "dir".into(),
+            local: String::new(),
+            started_at_ms: None,
+            finished_at_ms: None,
+            status: "running".into(),
+            bytes: 0,
+            total: Some(1_000_000),
+            speed_bytes_per_sec: 500_000,
+            last_progress_at: z_t0,
+            speed_samples: VecDeque::from([(z_t0, 500_000)]),
+            directory: true,
+            files_done: 0,
+            files_failed: 0,
+            files_total: 4,
+            current: String::new(),
+            file_bytes: 0,
+            file_total: 0,
+            base_bytes: 0,
+            transfer_diagnostics: None,
+            transfer_retries: 0,
+            last_transfer_error: None,
+            via_main_link: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            exit_code: None,
+            error: None,
+            cancel: None,
+        };
+        // 模拟大文件部分上传后失败回退到 10_000 字节: 不应触发 u64 下溢, 而是重置采样窗口.
+        let z_t1 = z_t0 + Duration::from_millis(500);
+        sample_transfer_speed(&mut z_task, 10_000, z_t1);
+        assert_eq!(z_task.speed_bytes_per_sec, 0);
+        assert_eq!(z_task.speed_samples.len(), 1);
+        assert_eq!(z_task.speed_samples[0].1, 10_000);
+
+        // 后续正常增长恢复测速.
+        let z_t2 = z_t1 + Duration::from_secs(1);
+        sample_transfer_speed(&mut z_task, 110_000, z_t2);
+        assert_eq!(z_task.speed_bytes_per_sec, 100_000);
+
+        // 并发批状态恢复与协同判断验证 (N5).
+        let z_sync = std::sync::Arc::new(ParallelBatchSync::default());
+        let _z_w1 = z_sync.enter_worker();
+        let _z_w2 = z_sync.enter_worker();
+        let z_r1 = z_sync.enter_retry();
+        assert!(!z_sync.all_retrying(), "尚有健康并发子任务时不应覆盖 running");
+        let _z_r2 = z_sync.enter_retry();
+        assert!(z_sync.all_retrying(), "全部并发子任务都在重试时应进入 retrying");
+        drop(z_r1);
+        assert!(!z_sync.all_retrying());
+
+        z_task.status = "preparing".into();
+        ensure_task_running_locked(&mut z_task);
+        assert_eq!(z_task.status, "running");
+    }
+
+    #[test]
+    fn auto_reconnect_streak_circuit_breaker_and_reset() {
+        // 首次断线 (streak=0) 允许重连.
+        assert_eq!(next_auto_reconnect_streak(0, 500), Some(0));
+        // 短命断线保留累计计数, 达到 5 次后熔断返回 None.
+        assert_eq!(next_auto_reconnect_streak(1, 1_000), Some(1));
+        assert_eq!(next_auto_reconnect_streak(4, 29_999), Some(4));
+        assert_eq!(next_auto_reconnect_streak(AUTO_RECONNECT_MAX_ATTEMPTS, 2_000), None);
+        // 稳定存活满 30 秒后清零, 重新享有完整 5 次额度.
+        assert_eq!(
+            next_auto_reconnect_streak(AUTO_RECONNECT_MAX_ATTEMPTS, AUTO_RECONNECT_STABLE_SECS * 1000),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn watch_sleep_duration_avoids_busy_spin() {
+        use std::time::{Duration, Instant};
+
+        let z_now = Instant::now();
+        let z_tick = Duration::from_secs(3);
+        // 常规无唤醒、无 quick_wake: 保持 3s 节拍.
+        assert_eq!(watch_sleep_duration(false, None, None, z_now, z_tick), z_tick);
+        // 无在途 ping 休眠唤醒: 精准睡到 2s 宽限点.
+        assert_eq!(
+            watch_sleep_duration(false, Some(z_now + Duration::from_secs(2)), None, z_now, z_tick),
+            Duration::from_secs(2)
+        );
+        // 在途 quick_wake ping 截止点未到时夹在 tick 以内, 降级清掉后立即恢复 3s 节拍.
+        assert_eq!(
+            watch_sleep_duration(false, None, Some(z_now + Duration::from_millis(1200)), z_now, z_tick),
+            Duration::from_millis(1200)
+        );
+    }
+
+    #[test]
+    fn terminal_history_base_aligns_selection_across_eviction() {
+        // 小历史缓冲 (10 行, 视口 4 行) 验证未满与满缓冲淘汰旧行时的选区坐标补偿 (U1).
+        let mut z_term = Terminal::new(4, 20, 10);
+        for l_i in 0..8 {
+            z_term.process(format!("line-{l_i:02}\r\n").as_bytes());
+        }
+        // 未满缓冲: 冻结当前底屏 (offset=0), 记下冻结帧基址.
+        let z_base_unfilled = z_term.history_base();
+        let z_frozen_row0 = select_screen_cells(z_term.parser.screen(), (0, 0), (0, 6), false, 256).text;
+        // 拖选期间后台再输出 3 行 (仍在缓冲容量 10 行内).
+        for l_i in 8..11 {
+            z_term.process(format!("line-{l_i:02}\r\n").as_bytes());
+        }
+        let z_eff1 = z_term.effective_scroll_offset(0, Some(z_base_unfilled));
+        assert_eq!(z_eff1, 3);
+        z_term.parser.screen_mut().set_scrollback(z_eff1);
+        assert_eq!(
+            select_screen_cells(z_term.parser.screen(), (0, 0), (0, 6), false, 256).text,
+            z_frozen_row0
+        );
+        z_term.parser.screen_mut().set_scrollback(0);
+
+        // 刷满历史缓冲并继续输出淘汰旧行: history_lines 封顶在 10, 但 history_base 仍严格递增.
+        for l_i in 11..30 {
+            z_term.process(format!("line-{l_i:02}\r\n").as_bytes());
+        }
+        assert_eq!(z_term.history_lines(), 10);
+        let z_base_full = z_term.history_base();
+        let z_view_offset = 4usize;
+        z_term.parser.screen_mut().set_scrollback(z_view_offset);
+        let z_frozen_hist_row0 = select_screen_cells(z_term.parser.screen(), (0, 0), (0, 6), false, 256).text;
+        z_term.parser.screen_mut().set_scrollback(0);
+
+        // 满缓冲状态下后台继续输出 3 行 (顶部淘汰 3 行).
+        for l_i in 30..33 {
+            z_term.process(format!("line-{l_i:02}\r\n").as_bytes());
+        }
+        assert_eq!(z_term.history_lines(), 10);
+        assert_eq!(z_term.history_base(), z_base_full + 3);
+        let z_eff2 = z_term.effective_scroll_offset(z_view_offset, Some(z_base_full));
+        assert_eq!(z_eff2, z_view_offset + 3);
+        z_term.parser.screen_mut().set_scrollback(z_eff2);
+        assert_eq!(
+            select_screen_cells(z_term.parser.screen(), (0, 0), (0, 6), false, 256).text,
+            z_frozen_hist_row0
+        );
+    }
+
+    #[test]
+    fn collect_viewport_runs_deduplicates_overlapping_pages() {
+        use std::collections::HashSet;
+
+        let mut z_term = Terminal::new(6, 20, 50);
+        for l_i in 0..16 {
+            z_term.process(format!("row-{l_i:02}\r\n").as_bytes());
+        }
+        let z_history = z_term.history_lines();
+        // 分别测试距顶不足一页 (offset=z_history-1) 与距底不足一页 (offset=2).
+        for z_offset in [z_history.saturating_sub(1), 2] {
+            let z_screen = z_term.parser.screen_mut();
+            z_screen.set_scrollback(z_offset);
+            let z_runs = collect_viewport_runs(z_screen, 6, z_history, z_offset, false);
+            let mut z_seen = HashSet::new();
+            for l_run in &z_runs {
+                assert!(
+                    z_seen.insert((l_run.row, l_run.col)),
+                    "全局行 {} 列 {} 生成了重复 Run (offset={z_offset})",
+                    l_run.row,
+                    l_run.col
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_screen_cells_trims_unwritten_wide_wrap_pad_but_keeps_explicit_space() {
+        // 1) 5 列宽写 "abcd中文": 第 4 列未写入且 vt100 置 row_wrapped(0)=false, 跨行复制不吐出多余尾空格 "abcd ".
+        let mut z_term = Terminal::new(4, 5, 20);
+        z_term.process("abcd中文\r\n".as_bytes());
+        assert!(!z_term.parser.screen().row_wrapped(0));
+        let z_wide = select_screen_cells(z_term.parser.screen(), (0, 0), (1, 3), false, 256);
+        assert_eq!(z_wide.text, "abcd\n中文");
+
+        // 2) 显式空格恰好落在第 4 列并触发折行 ("abcd " + "ef"): 显式空格 has_contents()=true 必须完整保留.
+        let mut z_term2 = Terminal::new(4, 5, 20);
+        z_term2.process(b"abcd ef\r\n");
+        assert!(z_term2.parser.screen().row_wrapped(0));
+        let z_explicit = select_screen_cells(z_term2.parser.screen(), (0, 0), (1, 1), false, 256);
+        assert_eq!(z_explicit.text, "abcd ef");
+
+        // 3) 折行后擦除第 4 列 ('d'): 保留中间显式空格, 裁掉行尾被擦除的未写入格.
+        let mut z_term3 = Terminal::new(4, 5, 20);
+        z_term3.process(b"ab cde\x1b[1;5H\x1b[1X");
+        assert!(!z_term3.parser.screen().row_wrapped(0));
+        let z_erased = select_screen_cells(z_term3.parser.screen(), (0, 0), (0, 4), false, 256);
+        assert_eq!(z_erased.text, "ab c");
+    }
+
+    #[test]
+    fn terminal_color_conversion_and_flexoki_ansi_mapping() {
+        // 1) vt100::Color -> TerminalColor 无损转换.
+        assert_eq!(TerminalColor::from(vt100::Color::Default), TerminalColor::Default);
+        assert_eq!(TerminalColor::from(vt100::Color::Idx(6)), TerminalColor::Ansi(6));
+        assert_eq!(
+            TerminalColor::from(vt100::Color::Rgb(0x3A, 0xA9, 0x9F)),
+            TerminalColor::Rgb(0x3A, 0xA9, 0x9F)
+        );
+
+        // 2) Flexoki Dark 官方 ANSI 16 色与 16..255 标准色表映射.
+        let z_expected_16 = [
+            "#100f0f", "#d14d41", "#879a39", "#d0a215",
+            "#4385be", "#ce5d97", "#3aa99f", "#878580",
+            "#575653", "#e8705f", "#a0af54", "#dfb431",
+            "#66a0c8", "#e47da8", "#5abdac", "#fffcf0",
+        ];
+        for (l_idx, l_hex) in z_expected_16.iter().enumerate() {
+            assert_eq!(color_hex(TerminalColor::Ansi(l_idx as u8), "#100f0f"), *l_hex);
+        }
+        assert_eq!(ansi_rgb(16), (0, 0, 0));
+        assert_eq!(ansi_rgb(196), (255, 0, 0));
+        assert_eq!(ansi_rgb(231), (255, 255, 255));
+        assert_eq!(ansi_rgb(232), (8, 8, 8));
+        assert_eq!(ansi_rgb(255), (238, 238, 238));
+
+        // 3) run_data 强类型字段、反显交换与 MCP runs_to_json 格式化一致性.
+        let z_normal = run_data(
+            0,
+            (0, "err".into(), (vt100::Color::Idx(1), vt100::Color::Default, true, false, false, false, false), 3),
+        );
+        assert_eq!(z_normal.fg, TerminalColor::Ansi(1));
+        assert_eq!(z_normal.bg, TerminalColor::Default);
+        assert!(!z_normal.fg_default && z_normal.bg_default);
+
+        let z_inv = run_data(
+            1,
+            (2, "hi".into(), (vt100::Color::Default, vt100::Color::Idx(6), false, false, true, false, false), 2),
+        );
+        assert_eq!(z_inv.fg, TerminalColor::Ansi(6));
+        assert_eq!(z_inv.bg, TerminalColor::Default);
+        assert!(!z_inv.fg_default && z_inv.bg_default);
+
+        let z_rgb = run_data(
+            2,
+            (0, "x".into(), (vt100::Color::Rgb(0x12, 0x34, 0x56), vt100::Color::Default, false, false, false, false, false), 1),
+        );
+        assert_eq!(z_rgb.fg, TerminalColor::Rgb(0x12, 0x34, 0x56));
+
+        let z_json = runs_to_json(vec![z_normal, z_inv, z_rgb]);
+        assert_eq!(z_json[0]["fg"], "#d14d41");
+        assert_eq!(z_json[0]["bg"], "#100f0f");
+        assert_eq!(z_json[1]["fg"], "#3aa99f");
+        assert_eq!(z_json[1]["bg"], "#cecdc3");
+        assert_eq!(z_json[2]["fg"], "#123456");
+    }
 }

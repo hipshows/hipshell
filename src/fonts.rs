@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use slint::fontique_011::fontique;
+use slint::fontique_012::fontique;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -45,7 +45,7 @@ pub(crate) fn register_downloaded(c_dir: &Path) {
 
 // 当前可用的候选字体 (系统已安装或已下载), 未安装的不出现在列表里.
 pub(crate) fn installed() -> Vec<String> {
-    let mut z_collection = slint::fontique_011::shared_collection();
+    let mut z_collection = slint::fontique_012::shared_collection();
     SYSTEM
         .iter()
         .chain(DOWNLOADS.iter().map(|c| &c.0))
@@ -66,10 +66,10 @@ pub(crate) fn download(c_name: &str, c_dir: &Path) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(&z_work)?;
     let z_result = (|| {
         let z_zip = z_work.join("font.zip");
-        run(Command::new("curl").args(["-fsSL", "--max-time", "180", "-o"]).arg(&z_zip).arg(z_url))
+        run(Command::new(system_tool("curl")).args(["-fsSL", "--max-time", "180", "-o"]).arg(&z_zip).arg(z_url))
             .context("下载失败, 请检查网络或代理")?;
         ensure!(std::fs::metadata(&z_zip)?.len() <= 64 * 1024 * 1024, "下载文件过大");
-        run(Command::new("tar").arg("-xf").arg(&z_zip).arg("-C").arg(&z_work)).context("解压失败")?;
+        run(Command::new(system_tool("tar")).arg("-xf").arg(&z_zip).arg("-C").arg(&z_work)).context("解压失败")?;
         std::fs::create_dir_all(c_dir)?;
         let mut z_installed = Vec::new();
         for z_file in z_files {
@@ -91,12 +91,34 @@ pub(crate) fn download(c_name: &str, c_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn register_files(c_files: impl IntoIterator<Item = impl AsRef<Path>>) {
-    let mut z_collection = slint::fontique_011::shared_collection();
+    let mut z_collection = slint::fontique_012::shared_collection();
     for z_path in c_files {
         if let Ok(z_bytes) = std::fs::read(z_path) {
             z_collection.register_fonts(fontique::Blob::new(Arc::new(z_bytes)), None);
         }
     }
+}
+
+// Windows 优先调用 System32 内置的 curl.exe 与 tar.exe (bsdtar 支持直接解压 zip),
+// 避免 PATH 中 Git for Windows / MSYS2 的 GNU tar 排在前面导致解压 zip 失败.
+#[cfg(windows)]
+fn system_tool(c_name: &str) -> PathBuf {
+    let z_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|c| !c.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let z_candidate = z_root.join("System32").join(format!("{c_name}.exe"));
+    if z_candidate.is_file() {
+        z_candidate
+    } else {
+        PathBuf::from(c_name)
+    }
+}
+
+#[cfg(not(windows))]
+fn system_tool(c_name: &str) -> PathBuf {
+    PathBuf::from(c_name)
 }
 
 fn run(c_command: &mut Command) -> Result<()> {

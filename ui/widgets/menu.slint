@@ -1,7 +1,81 @@
-// Slint 1.18.1 Fluent 菜单: 保留原有交互和主题, 只缩小空白宽度.
-import { MenuFrame as FluentMenuFrame } from "../fluent/menu.slint";
-export { MenuBarItem, MenuBar, MenuItem } from "../fluent/menu.slint";
+// Slint 1.19.1 自定义右键菜单 (Flexoki 方案 B 配色):
+// 基于官方 common/menu-base.slint 保留全部原生交互、快捷键与子菜单逻辑, 将底色、边框、悬停与分隔线统一到 Flexoki Paper/Black.
+import { Icons } from "styling.slint";
+import { MenuBarItemBase, MenuBarBase, MenuFrameBase, MenuItemBase } from "../common/menu-base.slint";
+import { Palette } from "style-base.slint";
 
-export component MenuFrame inherits FluentMenuFrame {
+export component MenuBarItem {
+    in property <MenuEntry> entry <=> base.entry;
+
+    callback clicked <=> base.clicked;
+    callback hovered <=> base.hovered;
+
+    private property <bool> light: Palette.color-scheme == ColorScheme.light;
+
+    min-width: base.min-width;
+    min-height: base.min-height;
+
+    base := MenuBarItemBase {
+        horizontal-padding: 11px;
+        top-padding: 4px;
+        bottom-padding: 6px;
+        default-foreground: root.light ? #100F0F : #CECDC3;
+        hover-foreground: root.light ? #100F0F : #CECDC3;
+        pressed-foreground: root.light ? #6F6E69 : #878580;
+        hover-background: root.light ? #E6E4D9 : #282726;
+        pressed-background: root.light ? #DAD8CE : #343331;
+        border-radius: 3px;
+    }
+}
+
+export component MenuBar inherits MenuBarBase {
+    spacing: 10px;
+    min-layout-height: 40px;
+}
+
+export component MenuFrame inherits MenuFrameBase {
+    private property <bool> light: Palette.color-scheme == ColorScheme.light;
+
+    background: root.light ? #FFFCF0 : #1C1B1A;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.light ? #DAD8CE : #343331;
+    drop-shadow-color: root.light ? #100F0F24 : #08070788;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-blur: 16px;
+    margin: 5px;
     layout-min-width: 190px;
+}
+
+export component MenuItem {
+    in property <bool> is-current <=> base.is-current;
+    in property <MenuEntry> entry <=> base.entry;
+
+    callback set-current <=> base.set-current;
+    callback clear-current <=> base.clear-current;
+    callback activate <=> base.activate;
+
+    private property <bool> light: Palette.color-scheme == ColorScheme.light;
+
+    min-height: entry.is-separator ? 9px : max(32px, base.min-height);
+    max-height: entry.is-separator ? 9px : base.max-height;
+
+    HorizontalLayout {
+        padding: entry.is-separator ? 4px : 1px;
+        padding-left: entry.is-separator ? 0px : 1px;
+        padding-right: entry.is-separator ? 0px : 1px;
+
+        base := MenuItemBase {
+            default-foreground: root.light ? #100F0F : #CECDC3;
+            alternate-foreground: root.light ? #6F6E69 : #878580;
+            current-foreground: root.light ? #100F0F : #CECDC3;
+            current-background: root.light ? #E6E4D9 : #282726;
+            separator-color: root.light ? #E6E4D9 : #282726;
+            border-radius: 4px;
+            horizontal-padding: 11px;
+            spacing: 8px;
+            sub-menu-icon: Icons.arrow-forward;
+            icon-size: 12px;
+        }
+    }
 }

@@ -3,13 +3,25 @@ use slint::{
     ComponentHandle,
     winit_030::{EventResult, WinitWindowAccessor, winit},
 };
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+// 多文件拖放尾沿合并窗口与最长等待上限: 避免系统分波投递大量文件时把一次拖放拆成多次冲突弹窗.
+const DROP_MERGE_WINDOW: Duration = Duration::from_millis(25);
+const DROP_MERGE_MAX_WAIT: Duration = Duration::from_millis(150);
 
 struct DropBatch {
     paths: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
     session: String,
     directory: String,
     position: (f32, f32),
+    started: Instant,
 }
 
 pub(crate) fn install(c_ui: &AppWindow) {
@@ -20,6 +32,9 @@ pub(crate) fn install(c_ui: &AppWindow) {
     let z_weak = c_ui.as_weak();
     slint::Timer::single_shot(Duration::ZERO, move || {
         let Some(z_ui) = z_weak.upgrade() else { return; };
+        // 窗口首次创建完成即同步系统原生标题栏与边框配色, 避免浅色主题保留系统深色标题栏.
+        apply_window_theme(z_ui.window(), z_ui.get_theme_index() == 1);
+        z_ui.invoke_apply_theme();
         z_ui.window().with_winit_window(|c_window| {
             // 恢复的位置不在任何显示器上 (显示器已拔掉或分辨率变了) 时, 移到主显示器左上角附近, 标题栏保持可见.
             if let Ok(l_position) = c_window.outer_position() {
@@ -39,14 +54,38 @@ pub(crate) fn install(c_ui: &AppWindow) {
                 c_window.set_maximized(true);
             }
         });
+        apply_window_theme(z_ui.window(), z_ui.get_theme_index() == 1);
     });
     let z_weak = c_ui.as_weak();
     let z_pending = Rc::new(RefCell::new(None::<DropBatch>));
+    let z_drop_timer = Rc::new(slint::Timer::default());
     let z_cursor = std::cell::Cell::new(None::<(f32, f32)>);
+    // 记录窗口建窗后、首次获得焦点后以及防止重入的主题同步状态, 确保浅色启动时不残留系统深色标题栏.
+    let z_theme_synced = std::cell::Cell::new(false);
+    let z_focus_synced = std::cell::Cell::new(false);
+    let z_in_theme_sync = std::cell::Cell::new(false);
     let z_window = c_ui.window();
     #[cfg(windows)]
     let z_minimized = std::cell::Cell::new(false);
     z_window.on_winit_window_event(move |c_window, c_event| {
+        if let Some(l_ui) = z_weak.upgrade() {
+            let l_light = l_ui.get_theme_index() == 1;
+            let l_expected = if l_light { winit::window::Theme::Light } else { winit::window::Theme::Dark };
+            let l_is_theme_changed = matches!(c_event, winit::event::WindowEvent::ThemeChanged(_));
+            let l_sync = !z_theme_synced.replace(true)
+                || (matches!(c_event, winit::event::WindowEvent::Focused(true)) && !z_focus_synced.replace(true))
+                || matches!(c_event, winit::event::WindowEvent::ThemeChanged(t) if *t != l_expected);
+            if l_sync && !z_in_theme_sync.replace(true) {
+                apply_window_theme(c_window, l_light);
+                // Slint winit 后端在首次显示窗口或收到系统 ThemeChanged 时会把 Palette.color-scheme 改回系统主题, 需同步拉回应用所选主题.
+                l_ui.invoke_apply_theme();
+                z_in_theme_sync.set(false);
+            }
+            // 应用主题由用户设置显式控制, 拦截系统 ThemeChanged 避免 Slint 默认分支把 Palette.color-scheme 改回系统深/浅色.
+            if l_is_theme_changed {
+                return EventResult::PreventDefault;
+            }
+        }
         // 跟踪指针逻辑坐标, 供传输面板外部点击判断使用.
         match c_event {
             winit::event::WindowEvent::CursorMoved { position: l_pos, .. } => {
@@ -70,7 +109,9 @@ pub(crate) fn install(c_ui: &AppWindow) {
         }
         // Windows: 最小化期间绘制的内容不会留在窗口上, 恢复后软件渲染器仍认为缓冲区有效, 只补画变化的部分,
         // 窗口因此只显示一半或几块 (最大化时恢复动画更长, 更常见). 恢复、重新可见或获得焦点时让整窗重绘,
-        // 动画期间画的帧可能再丢, 0.3 秒和 1 秒后各补一次. 启用 Skia 渲染时不走此路径, 仅显卡不可用退回软件渲染时需要.
+        // 动画期间画的帧可能再丢, 0.3 秒和 1 秒后各补一次.
+        // 注: 当前 Slint 未公开无开销接口在运行时区分 Skia GPU 表面与 Skia/Winit 软件回退渲染
+        // (注册 set_rendering_notifier 会关闭局部渲染并在每帧触发额外 GPU flush), 因此保留补画逻辑以兜底软件渲染.
         #[cfg(windows)]
         {
             let z_restore = match c_event {
@@ -95,19 +136,14 @@ pub(crate) fn install(c_ui: &AppWindow) {
                 }
             }
         }
+        // macOS 的 flagsChanged 可能没有对应的按键事件, 需同步修饰键到 Slint;
+        // Windows/Linux 由 winit 正常派发修饰键并经 Slint 处理 AltGr, 不重复注入避免破坏 AltGr 字符输入.
+        #[cfg(target_os = "macos")]
         if let winit::event::WindowEvent::ModifiersChanged(z_modifiers) = c_event {
             if let Some(z_ui) = z_weak.upgrade() {
                 let z_state = z_modifiers.state();
-                let z_control = if cfg!(target_os = "macos") {
-                    z_state.super_key()
-                } else {
-                    z_state.control_key()
-                };
-                let z_meta = if cfg!(target_os = "macos") {
-                    z_state.control_key()
-                } else {
-                    z_state.super_key()
-                };
+                let z_control = z_state.super_key();
+                let z_meta = z_state.control_key();
                 // flagsChanged 可能没有对应的按键事件, 同步 Slint 状态让标准输入框也能使用快捷键.
                 for (z_key, z_previous, z_pressed) in [
                     (slint::platform::Key::Control, z_ui.get_native_control(), z_control),
@@ -157,15 +193,18 @@ pub(crate) fn install(c_ui: &AppWindow) {
             }
         }
         if matches!(c_event, winit::event::WindowEvent::Focused(false)) {
-            if let Some(z_ui) = z_weak.upgrade() {
+            if let Some(_z_ui) = z_weak.upgrade() {
                 for z_key in [slint::platform::Key::Control, slint::platform::Key::Meta, slint::platform::Key::Alt, slint::platform::Key::Shift] {
                     c_window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: z_key.into() });
                 }
-                z_ui.set_native_control(false);
-                z_ui.set_native_meta(false);
-                z_ui.set_native_alt(false);
-                z_ui.set_native_shift(false);
-                z_ui.set_native_modifiers_valid(false);
+                #[cfg(target_os = "macos")]
+                {
+                    _z_ui.set_native_control(false);
+                    _z_ui.set_native_meta(false);
+                    _z_ui.set_native_alt(false);
+                    _z_ui.set_native_shift(false);
+                    _z_ui.set_native_modifiers_valid(false);
+                }
             }
         }
         let winit::event::WindowEvent::DroppedFile(z_path) = c_event else {
@@ -174,12 +213,12 @@ pub(crate) fn install(c_ui: &AppWindow) {
         let Some(z_ui) = z_weak.upgrade() else {
             return EventResult::PreventDefault;
         };
-        // 同一批多文件拖放 (1ms 合并窗口内) 复用首批已确认的落点, 避免松手瞬间移开鼠标截断后续文件.
+        // 同一批多文件拖放 (25ms 尾沿合并, 最长 150ms) 复用首批已确认的落点, 避免分波拆批和松手瞬间移开鼠标截断后续文件.
         let z_existing_pos = z_pending.borrow().as_ref().map(|c| c.position);
         let z_position = match z_existing_pos {
             Some(l_pos) => l_pos,
             None => {
-                let Some(l_pos) = c_window.with_winit_window(drop_position).flatten() else {
+                let Some(l_pos) = c_window.with_winit_window(drop_position).flatten().or_else(|| z_cursor.get()) else {
                     z_ui.invoke_notify(2, crate::i18n::t("无法确定拖放位置, 请使用右键上传", "Could not detect drop target; right-click to upload").into());
                     return EventResult::PreventDefault;
                 };
@@ -191,24 +230,26 @@ pub(crate) fn install(c_ui: &AppWindow) {
             }
         };
         let z_cap = (z_ui.get_transfer_batch_limit().max(1) as usize) + 1;
-        let z_schedule = z_existing_pos.is_none();
-        {
+        let z_rearm = {
             let mut z_pending = z_pending.borrow_mut();
             let z_batch = z_pending.get_or_insert_with(|| DropBatch {
                 paths: Vec::with_capacity(z_cap.min(64)),
+                seen: HashSet::with_capacity(z_cap.min(64)),
                 session: z_ui.get_active_session().to_string(),
                 directory: z_ui.get_browse_path().to_string(),
                 position: z_position,
+                started: Instant::now(),
             });
             // 合并同一批系统事件, 多收 1 项以便交由 upload_paths 统一提示超出单次数量上限.
-            if z_batch.paths.len() < z_cap && !z_batch.paths.contains(&z_path) {
+            if z_batch.paths.len() < z_cap && z_batch.seen.insert(z_path.clone()) {
                 z_batch.paths.push(z_path.clone());
             }
-        }
-        if z_schedule {
+            !z_drop_timer.running() || z_batch.started.elapsed() < DROP_MERGE_MAX_WAIT
+        };
+        if z_rearm {
             let z_weak = z_weak.clone();
             let z_pending = z_pending.clone();
-            slint::Timer::single_shot(Duration::from_millis(1), move || {
+            z_drop_timer.start(slint::TimerMode::SingleShot, DROP_MERGE_WINDOW, move || {
                 let Some(z_batch) = z_pending.borrow_mut().take() else {
                     return;
                 };
@@ -229,6 +270,84 @@ pub(crate) fn install(c_ui: &AppWindow) {
         }
         EventResult::PreventDefault
     });
+}
+
+// 同步窗口原生主题与标题栏配色 (Windows/macOS 双端通用):
+// 1. 通过 winit set_theme 切换系统窗口明暗外观 (macOS Aqua/DarkAqua 与 Windows 均生效);
+// 2. Windows 额外通过 DWM 属性设置标题栏底色、标题文字色与窗口边框色以匹配 Flexoki Paper/Black.
+pub(crate) fn apply_window_theme(c_window: &slint::Window, c_light: bool) {
+    let z_theme = if c_light {
+        winit::window::Theme::Light
+    } else {
+        winit::window::Theme::Dark
+    };
+    c_window.with_winit_window(|c_win| {
+        c_win.set_theme(Some(z_theme));
+        #[cfg(windows)]
+        apply_windows_dwm_theme(c_win, c_light);
+    });
+}
+
+#[cfg(windows)]
+fn apply_windows_dwm_theme(c_window: &winit::window::Window, c_light: bool) {
+    use std::ffi::c_void;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Win32 DWM 窗口属性常量; COLORREF 字节序固定为 0x00BBGGRR (BGR).
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            c_hwnd: *mut c_void,
+            c_attr: u32,
+            c_value: *const c_void,
+            c_size: u32,
+        ) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowPos(
+            c_hwnd: *mut c_void,
+            c_insert_after: *mut c_void,
+            c_x: i32,
+            c_y: i32,
+            c_cx: i32,
+            c_cy: i32,
+            c_flags: u32,
+        ) -> i32;
+    }
+    // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED.
+    const SWP_REFRESH_FRAME: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020;
+
+    let Ok(z_handle) = c_window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(z_win32) = z_handle.as_raw() else {
+        return;
+    };
+    let z_hwnd = z_win32.hwnd.get() as *mut c_void;
+    let z_dark_mode: u32 = if c_light { 0 } else { 1 };
+    // 浅色: 标题栏 #E6E4D9 (Flexoki 100, 与 #F2F0E5 标签栏拉开分区) -> 0x00D9E4E6, 文字 #100F0F -> 0x000F0F10, 边框 #CECDC3 -> 0x00C3CDCE.
+    // 深色: 标题栏 #1C1B1A (Flexoki 950, 与 #100F0F 标签栏拉开分区) -> 0x001A1B1C, 文字 #CECDC3 -> 0x00C3CDCE, 边框 #343331 -> 0x00313334.
+    let (z_caption, z_text, z_border): (u32, u32, u32) = if c_light {
+        (0x00D9_E4E6, 0x000F_0F10, 0x00C3_CDCE)
+    } else {
+        (0x001A_1B1C, 0x00C3_CDCE, 0x0031_3334)
+    };
+    let z_size = std::mem::size_of::<u32>() as u32;
+    // 在事件主线程借用有效 HWND; Win10 不支持 34/35/36 属性时会返回非零 HRESULT, 安全忽略即可.
+    unsafe {
+        let _ = DwmSetWindowAttribute(z_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const z_dark_mode).cast(), z_size);
+        let _ = DwmSetWindowAttribute(z_hwnd, DWMWA_CAPTION_COLOR, (&raw const z_caption).cast(), z_size);
+        let _ = DwmSetWindowAttribute(z_hwnd, DWMWA_TEXT_COLOR, (&raw const z_text).cast(), z_size);
+        let _ = DwmSetWindowAttribute(z_hwnd, DWMWA_BORDER_COLOR, (&raw const z_border).cast(), z_size);
+        // 强制刷新非客户区标题栏, 避免首次建窗或未失焦时保留系统默认深色标题栏.
+        let _ = SetWindowPos(z_hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_REFRESH_FRAME);
+    }
 }
 
 #[cfg(target_os = "macos")]

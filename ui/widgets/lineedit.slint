@@ -1,10 +1,9 @@
-// Slint 1.18.1 Fluent 输入框的精简版: 外观与交互同原版, 只改三处:
-// 1. 选中文字用绿色 (原版取系统强调色, macOS 下为蓝色), 与全局强调色统一, 颜色同 Theme.text-selection;
+// Slint 1.19.1 自定义输入框 (Flexoki 方案 B 配色):
+// 1. 底色、边框、文字、占位符、选区与聚焦下划线全部采用 Flexoki Paper/Black + Cyan, 不回退到系统蓝或冷灰白;
 // 2. 不带内置的显示密码按钮, 密码框统一用外侧的眼睛按钮;
 // 3. 最小宽度 60px (原版 160px), 两栏表单里窄输入框不会把同行按钮挤出卡片.
-import { FluentPalette } from "styling.slint";
 import { LineEditBase, LineEditClearIcon } from "../common/lineedit-base.slint";
-import { Palette } from "std-widgets.slint";
+import { Palette } from "style-base.slint";
 
 export component LineEdit {
     in property <length> font-size <=> base.font-size;
@@ -17,6 +16,9 @@ export component LineEdit {
     out property <bool> has-focus: base.has-focus;
     callback accepted <=> base.accepted;
     callback edited <=> base.edited;
+
+    // 跟随 AppWindow 同步到 Palette.color-scheme 的深浅色状态.
+    private property <bool> light: Palette.color-scheme == ColorScheme.light;
 
     public function select-all() { base.select-all(); }
     public function clear-selection() { base.clear-selection(); }
@@ -39,31 +41,33 @@ export component LineEdit {
 
     states [
         disabled when !root.enabled : {
-            background.background: FluentPalette.control-disabled;
-            base.text-color: FluentPalette.text-disabled;
-            base.placeholder-color: FluentPalette.text-disabled;
+            background.background: root.light ? #E6E4D9 : #282726;
+            background.border-color: root.light ? #E6E4D9 : #282726;
+            base.text-color: root.light ? #878580 : #6F6E69;
+            base.placeholder-color: root.light ? #878580 : #6F6E69;
         }
         focused when root.has-focus : {
-            background.background: FluentPalette.control-input-active;
-            focus-border.background: FluentPalette.accent-background;
+            background.background: root.light ? #FFFCF0 : #100F0F;
+            background.border-color: root.light ? #CECDC3 : #403E3C;
+            focus-border.background: root.light ? #24837B : #3AA99F;
         }
     ]
 
     background := Rectangle {
         border-radius: 4px;
-        background: FluentPalette.control-background;
+        background: root.light ? #FFFCF0 : #161514;
         border-width: 1px;
-        border-color: FluentPalette.text-control-border;
+        border-color: root.light ? #DAD8CE : #343331;
 
         layout := HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
 
             base := LineEditBase {
-                selection-background-color: Palette.color-scheme == ColorScheme.light ? #159b7f40 : #38b29b66;
-                selection-foreground-color: FluentPalette.foreground;
-                text-color: FluentPalette.foreground;
-                placeholder-color: FluentPalette.text-secondary;
+                selection-background-color: root.light ? #24837B33 : #3AA99F4D;
+                selection-foreground-color: root.light ? #100F0F : #CECDC3;
+                text-color: root.light ? #100F0F : #CECDC3;
+                placeholder-color: root.light ? #878580 : #6F6E69;
                 margin: layout.padding-left + layout.padding-right;
                 horizontal-stretch: 1;
             }
@@ -71,7 +75,7 @@ export component LineEdit {
             if !root.text.is-empty && root.input-type != InputType.password && root.enabled && !root.read-only && root.has-focus: LineEditClearIcon {
                 width: 14px;
                 source: @image-url("../icons/x.svg");
-                colorize: base.text-color;
+                colorize: root.light ? #6F6E69 : #878580;
                 clear => {
                     base.text = "";
                     root.edited("");

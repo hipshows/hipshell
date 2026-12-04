@@ -18,9 +18,10 @@ fn main() {
     }
     if let Err(err) = run() {
         eprintln!("HiPShell: {err}");
-        // 从桌面或 Finder 启动时没有终端可看, 界面模式的启动错误改用对话框提示.
+        // 无命令行参数从桌面或 Finder 启动时没有终端可看, 界面模式的启动错误改用对话框提示;
+        // 带 CLI 参数 (--serve/--import/--help/无效参数等) 一律走控制台输出, 不弹阻塞弹窗.
         #[cfg(feature = "desktop")]
-        if !std::env::args().skip(1).any(|c| matches!(c.as_str(), "--serve" | "--help" | "--version")) {
+        if cli_args().is_empty() {
             rfd::MessageDialog::new()
                 .set_title("HiPShell")
                 .set_description(format!("{err:#}"))
@@ -31,8 +32,17 @@ fn main() {
     }
 }
 
+// 收集用户命令行参数, 统一过滤 macOS LaunchServices 启动时附带的 -psn_* 进程序号参数.
+fn cli_args() -> Vec<String> {
+    filter_cli_args(std::env::args().skip(1))
+}
+
+fn filter_cli_args(c_args: impl IntoIterator<Item = String>) -> Vec<String> {
+    c_args.into_iter().filter(|c| !c.starts_with("-psn_")).collect()
+}
+
 fn run() -> Result<()> {
-    let mut z_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut z_args = cli_args();
     attach_console(&z_args);
     // 唯一配置目录: macOS 在 Application Support, Windows 为程序旁的 config.
     let z_dir = ConfigStore::default_directory()?;
@@ -82,7 +92,7 @@ fn run() -> Result<()> {
         // 无界面模式只为提供 MCP, 未能启动即失败退出.
         let z_url = z_mcp.map_err(anyhow::Error::msg)?;
         eprintln!("HiPShell 后台已启动, MCP 网址: {z_url}");
-        z_runtime.block_on(tokio::signal::ctrl_c())?;
+        z_runtime.block_on(wait_shutdown_signal())?;
         z_runtime.block_on(z_backend.stop_mcp());
         return Ok(());
     }
@@ -141,3 +151,57 @@ fn attach_console(c_args: &[String]) {
 
 #[cfg(not(all(windows, feature = "desktop")))]
 fn attach_console(_: &[String]) {}
+
+// Windows --serve 模式下同时监听 Ctrl+C、Ctrl+Break、关闭控制台窗口与系统关机信号, 确保优雅停服释放端口.
+#[cfg(windows)]
+async fn wait_shutdown_signal() -> Result<()> {
+    let mut z_ctrl_c = tokio::signal::windows::ctrl_c()?;
+    let mut z_ctrl_break = tokio::signal::windows::ctrl_break()?;
+    let mut z_ctrl_close = tokio::signal::windows::ctrl_close()?;
+    let mut z_ctrl_shutdown = tokio::signal::windows::ctrl_shutdown()?;
+    tokio::select! {
+        _ = z_ctrl_c.recv() => {}
+        _ = z_ctrl_break.recv() => {}
+        _ = z_ctrl_close.recv() => {}
+        _ = z_ctrl_shutdown.recv() => {}
+    }
+    Ok(())
+}
+
+// Unix --serve 模式下同时监听 SIGINT 与 SIGTERM, 确保 systemd/launchd/docker 停服时优雅释放端口与落盘.
+#[cfg(unix)]
+async fn wait_shutdown_signal() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut z_sigint = signal(SignalKind::interrupt())?;
+    let mut z_sigterm = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = z_sigint.recv() => {}
+        _ = z_sigterm.recv() => {}
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+async fn wait_shutdown_signal() -> Result<()> {
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_cli_args;
+
+    #[test]
+    fn filter_cli_args_strips_macos_psn() {
+        let z_finder = filter_cli_args(["-psn_0_123456".to_owned()]);
+        assert!(z_finder.is_empty());
+
+        let z_mixed = filter_cli_args([
+            "-psn_0_987654".to_owned(),
+            "--serve".to_owned(),
+            "--import".to_owned(),
+            "demo.json".to_owned(),
+        ]);
+        assert_eq!(z_mixed, vec!["--serve", "--import", "demo.json"]);
+    }
+}

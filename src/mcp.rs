@@ -461,7 +461,10 @@ async fn route_http(
         if !c_client.is_empty() && c_args.is_object() {
             c_args["_client"] = Value::String(c_client.chars().take(48).collect());
         }
-        tokio::time::timeout(Duration::from_secs(20), c_backend.call(&c_name, c_args, Actor::Mcp))
+        // 与后端长耗时操作上限对齐: list_files 可能等待 file_slot 与慢代理 SFTP 补全, run_command 含建通道与同步等待,
+        // 避免 MCP 提前超时而后台任务仍在运行, 导致客户端误判失败后重复调用.
+        let z_timeout = mcp_call_timeout(&c_name);
+        tokio::time::timeout(z_timeout, c_backend.call(&c_name, c_args, Actor::Mcp))
             .await
             .context("后台调用超时")?
     })
@@ -506,6 +509,15 @@ async fn route_http(
     match z_response {
         Some(l_response) => (200, z_extra, l_response.to_string().into_bytes()),
         None => (202, z_extra, Vec::new()),
+    }
+}
+
+// 按工具类型区分后台调用超时: 远端目录列表与命令同步等待给足宽裕窗口, 轻量操作保持 25 秒上限.
+fn mcp_call_timeout(c_method: &str) -> Duration {
+    match c_method {
+        "list_files" | "list_local_files" => Duration::from_secs(45),
+        "run_command" => Duration::from_secs(40),
+        _ => Duration::from_secs(25),
     }
 }
 

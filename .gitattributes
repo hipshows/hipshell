@@ -1,0 +1,33 @@
+# 跨平台文本文件默认使用 LF, 避免 macOS 与 Windows 协同开发出现换行符抖动.
+* text=auto eol=lf
+
+# 脚本按目标运行平台锁定换行符.
+*.sh text eol=lf
+*.command text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 显式标记常见二进制资源, 防止 Git 进行换行符转换.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.ico binary
+*.icns binary
+*.tif binary
+*.tiff binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.xz binary
+*.7z binary
+*.dmg binary
+*.dsstore binary
+.DS_Store binary

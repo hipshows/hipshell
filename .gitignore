@@ -1,17 +1,24 @@
 # Rust 构建缓存、可执行文件和 macOS 应用包均在 target 内.
 /target/
 *.rs.bk
+*.pdb
 
-# 打包产物: dmg / zip 发布到 Release, Windows 编译副本每次由 run-macos.sh 重新生成.
-/dist/
-/windows-build/
+# 打包与测试产物: dmg / zip 发布到 Release.
+dist/
+hipssh.exe
+*.dmg
 
-# 本机运行数据及 FinalShell 连接导出, 可能包含凭据和授权信息.
-/config/
+# 本机运行数据及导出文件, 可能包含凭据、授权信息或个人运维脚本.
+config/
 /.local/
 *_connect_config.json
+hipshell_commands.json
+mcp_sessions.json
+disconnect.log.old
+*.hipssh-part
+*.tmp-*
 
-# 使用 --data-dir . 时写入项目根目录的运行文件.
+# 项目根目录可能残留的本地运行与缓存文件, 避免误提交.
 /settings.json
 /commands.json
 /proxies.json
@@ -25,9 +32,8 @@
 /operations.previous.jsonl
 /keys/
 /fonts/
-/*.tmp-*
 
-# 本地密钥文件, 不读取或同步其内容.
+# 本地密钥、环境变量、代码签名证书与崩溃转储, 严禁随源码提交.
 /.ssh/
 *.pem
 *.key
@@ -40,18 +46,42 @@ id_ecdsa
 id_ecdsa.*
 id_ed25519
 id_ed25519.*
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.cer
+*.mobileprovision
+*.dmp
+*.mdmp
+*.stackdump
 
 # 个人 AI 协作规则与本机工具配置, 不随源码发布.
 /AGENTS.md
 /CLAUDE.md
+AGENTS.local.md
+CLAUDE.local.md
 /编译程序.md
 /.claude/
 /.codex/
+/.cursor/
+/.windsurf/
+/.gemini/
+/.zed/
 /.mcp.json
 
-# 编辑器配置、日志、临时文件及 macOS / Windows 系统杂项.
+# 编辑器、IDE、性能分析、日志、临时文件及 macOS / Windows 系统杂项.
 /.vscode/
 /.idea/
+.vs/
+*.suo
+*.user
+*.code-workspace
+*.iml
+*.profraw
+*.profdata
+lcov.info
 *.log
 *.swp
 *.swo
@@ -59,5 +89,12 @@ id_ed25519.*
 .DS_Store
 ._*
 .AppleDouble/
+.Spotlight-V100
+.Trashes
+.fseventsd
+.TemporaryItems
+.LSOverride
 Thumbs.db
-Desktop.ini
+ehthumbs*.db
+[Dd]esktop.ini
+*.lnk

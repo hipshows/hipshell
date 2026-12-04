@@ -198,7 +198,7 @@ impl ConfigStore {
     }
 
     // 返回已解析内容, 读取连接时不必再次打开和解析同一文件.
-    // 文件修改时间与大小都未变时直接返回缓存; 写入均为原子替换, 修改时间必然变化.
+    // 文件修改时间与大小都未变时直接返回缓存; 进程内每次保存或删除后主动移除对应缓存条目, 避免同精度时间戳内等长覆写命中旧缓存.
     fn read_cached(&self, c_path: &Path) -> Result<serde_json::Value> {
         let z_meta = fs::symlink_metadata(c_path).context("读取配置文件信息失败")?;
         let z_key = (z_meta.modified().ok(), z_meta.len());
@@ -561,6 +561,7 @@ impl ConfigStore {
             z_expected.as_deref(),
             z_local_path.is_some(),
         )?;
+        self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
         Ok(c_conn)
     }
 
@@ -646,7 +647,7 @@ impl ConfigStore {
         let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.get(c_id)?;
         let z_path = native_path(&self.directory, c_id)?;
-        fs::remove_file(&z_path).context("删除连接配置失败")?;
+        retry_windows_io(|| fs::remove_file(&z_path)).context("删除连接配置失败")?;
         self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
         self.clear_recent_locked(Some(c_id))
     }
@@ -862,7 +863,7 @@ impl ConfigStore {
         ensure!(z_previous_size <= MAX_LOG, "旧操作记录超过容量上限");
         if z_current_size + z_line.len() as u64 > MAX_LOG {
             if z_current_size > 0 {
-                fs::rename(&z_current, &z_previous).context("滚动操作记录失败")?;
+                retry_windows_io(|| fs::rename(&z_current, &z_previous)).context("滚动操作记录失败")?;
             }
             // 新日志采用独占创建，避免链接到配置目录外的文件。
             let mut z_options = fs::OpenOptions::new();
@@ -1040,11 +1041,31 @@ fn write_json_atomic<T: Serialize>(c_path: &Path, c_value: &T) -> Result<()> {
 pub(crate) fn write_bytes_atomic(c_path: &Path, c_bytes: &[u8]) -> Result<()> {
     let z_temp = c_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     write_private_new(&z_temp, c_bytes).context("写入临时文件失败")?;
-    let z_result = fs::rename(&z_temp, c_path).context("替换文件失败");
+    let z_result = retry_windows_io(|| fs::rename(&z_temp, c_path)).context("替换文件失败");
     if z_result.is_err() {
-        let _ = fs::remove_file(&z_temp);
+        let _ = retry_windows_io(|| fs::remove_file(&z_temp));
     }
     z_result
+}
+
+// Windows 上安全软件实时扫描或云盘同步可能短暂占用刚关闭的文件, 对访问拒绝/共享冲突做短退避重试.
+#[cfg(windows)]
+fn retry_windows_io<T>(mut c_operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut i = 0u64;
+    loop {
+        match c_operation() {
+            Err(err) if i < 8 && matches!(err.raw_os_error(), Some(5 | 32)) => {
+                i += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20 * i));
+            }
+            l_result => return l_result,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_windows_io<T>(mut c_operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    c_operation()
 }
 
 pub(crate) fn write_private_new(c_path: &Path, c_bytes: &[u8]) -> Result<()> {
@@ -1072,4 +1093,39 @@ fn set_directory_permissions(c_path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_directory_permissions(_: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigStore;
+    use crate::model::{AdminPassword, AuthMethod, Connection};
+
+    #[test]
+    fn save_invalidates_file_cache_for_same_length_overwrite() {
+        let z_dir = std::env::temp_dir().join(format!("hipshell-cfg-test-{}", uuid::Uuid::new_v4()));
+        let z_store = ConfigStore::load(z_dir.clone()).expect("加载临时配置目录失败");
+        let z_conn = Connection {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "srv-a".into(),
+            group: "默认".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth: AuthMethod::Password,
+            private_key_path: None,
+            proxy_id: None,
+            admin_password: AdminPassword::None,
+            mcp_allowed: false,
+        };
+        let z_saved = z_store.save(z_conn, Some("pw")).expect("首次保存失败");
+        // 先读取填充 file_cache.
+        assert_eq!(z_store.get(&z_saved.id).expect("首次读取失败").name, "srv-a");
+        // 同毫秒、同字节长度覆写连接名称: 必须失效 file_cache 读到最新值.
+        let mut z_updated = z_saved;
+        z_updated.name = "srv-b".into();
+        z_store.save(z_updated.clone(), None).expect("二次保存失败");
+        assert_eq!(z_store.get(&z_updated.id).expect("二次读取失败").name, "srv-b");
+
+        let _ = std::fs::remove_dir_all(&z_dir);
+    }
 }

@@ -6,9 +6,8 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use des::{
     Des,
-    cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray},
+    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -369,16 +368,7 @@ fn import_records(c_path: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
                     z_directories.push(z_entry.path());
                 } else if z_type.is_file() {
                     let z_path = z_entry.path();
-                    if z_path.extension().and_then(|s| s.to_str()) == Some("json")
-                        && !matches!(
-                            z_path.file_name().and_then(|s| s.to_str()),
-                            Some(
-                                "settings.json"
-                                    | "known_hosts.json"
-                                    | "commands.json"
-                            )
-                        )
-                    {
+                    if is_import_candidate_json(&z_path) {
                         z_files.push(z_path);
                         ensure!(
                             z_files.len() <= MAX_CONNECTIONS,
@@ -446,6 +436,24 @@ fn import_records(c_path: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
     }
     ensure!(!z_records.is_empty(), "导入路径没有连接配置");
     Ok(z_records)
+}
+
+fn is_import_candidate_json(c_path: &Path) -> bool {
+    let z_json = c_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("json"));
+    if !z_json {
+        return false;
+    }
+    !c_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("settings.json")
+                || s.eq_ignore_ascii_case("known_hosts.json")
+                || s.eq_ignore_ascii_case("commands.json")
+        })
 }
 
 fn is_connection_filename(c_path: &Path) -> bool {
@@ -553,10 +561,7 @@ pub(super) fn decrypt_password(c_encoded: &str) -> Result<String> {
         Des::new_from_slice(&z_key[..]).map_err(|_| anyhow::anyhow!("FinalShell DES 密钥无效"))?;
     let mut z_plaintext = Zeroizing::new(z_ciphertext.to_vec());
     for z_chunk in z_plaintext.chunks_exact_mut(8) {
-        let mut z_block = GenericArray::clone_from_slice(z_chunk);
-        z_cipher.decrypt_block(&mut z_block);
-        z_chunk.copy_from_slice(&z_block);
-        z_block.as_mut_slice().zeroize();
+        z_cipher.decrypt_block(z_chunk.try_into().expect("DES 块长度固定为 8 字节"));
     }
     let z_padding = *z_plaintext.last().context("FinalShell 密文为空")? as usize;
     ensure!(
@@ -574,27 +579,27 @@ pub(super) fn decrypt_password(c_encoded: &str) -> Result<String> {
 
 pub(super) fn encrypt_password(c_password: &str) -> Result<String> {
     let mut z_head = [0u8; 8];
-    let z_key = loop {
-        rand::rngs::OsRng.fill_bytes(&mut z_head);
-        match derive_key(&z_head) {
-            Ok(z_key) => break Zeroizing::new(z_key),
-            Err(_) => continue,
+    loop {
+        getrandom::fill(&mut z_head).map_err(|err| anyhow::anyhow!("生成随机数失败: {err}"))?;
+        if derive_key(&z_head).is_ok() {
+            return encrypt_password_with_head(c_password, z_head);
         }
-    };
+    }
+}
+
+fn encrypt_password_with_head(c_password: &str, mut c_head: [u8; 8]) -> Result<String> {
+    let z_key = Zeroizing::new(derive_key(&c_head)?);
     let z_cipher =
         Des::new_from_slice(&z_key[..]).map_err(|_| anyhow::anyhow!("FinalShell DES 密钥无效"))?;
     let mut z_plaintext = Zeroizing::new(c_password.as_bytes().to_vec());
     let z_padding = 8 - (z_plaintext.len() % 8);
     z_plaintext.extend(std::iter::repeat(z_padding as u8).take(z_padding));
     for z_chunk in z_plaintext.chunks_exact_mut(8) {
-        let mut z_block = GenericArray::clone_from_slice(z_chunk);
-        z_cipher.encrypt_block(&mut z_block);
-        z_chunk.copy_from_slice(&z_block);
-        z_block.as_mut_slice().zeroize();
+        z_cipher.encrypt_block(z_chunk.try_into().expect("DES 块长度固定为 8 字节"));
     }
-    let mut z_blob = Zeroizing::new(z_head.to_vec());
+    let mut z_blob = Zeroizing::new(c_head.to_vec());
     z_blob.extend_from_slice(&z_plaintext);
-    z_head.zeroize();
+    c_head.zeroize();
     Ok(STANDARD.encode(&z_blob[..]))
 }
 
@@ -686,4 +691,39 @@ fn write_atomic(c_path: &Path, c_bytes: &[u8]) -> Result<()> {
         );
     }
     write_bytes_atomic(c_path, c_bytes).context("替换 FinalShell 文件失败")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decrypt_password, encrypt_password, encrypt_password_with_head, is_import_candidate_json};
+    use std::path::Path;
+
+    #[test]
+    fn import_candidate_json_ignores_ascii_case() {
+        assert!(is_import_candidate_json(Path::new("a_connect_config.json")));
+        assert!(is_import_candidate_json(Path::new("a_connect_config.JSON")));
+        assert!(is_import_candidate_json(Path::new("host.Json")));
+        assert!(!is_import_candidate_json(Path::new("host.txt")));
+        assert!(!is_import_candidate_json(Path::new("settings.json")));
+        assert!(!is_import_candidate_json(Path::new("SETTINGS.JSON")));
+        assert!(!is_import_candidate_json(Path::new("Known_Hosts.Json")));
+        assert!(!is_import_candidate_json(Path::new("COMMANDS.JSON")));
+    }
+
+    #[test]
+    fn finalshell_password_golden_vectors_and_roundtrip() {
+        // 由原 des 0.8 + md5 0.7 + base64 0.22 逻辑生成的黄金密文, 覆盖普通 ASCII、8 字节整块填充与多字节 UTF-8.
+        let z_head = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let z_vectors = [
+            ("Hello@2026", "EjRWeJq83vCdfuU0u4k+RqYkf9FphcI+"),
+            ("12345678", "EjRWeJq83vBUXSM7wMapHpS3LZYjfkNG"),
+            ("P@ssw0rd!中文123", "EjRWeJq83vAbfYWQ8SAxQIK35+B0ssT5XmKlUxdHAp0="),
+        ];
+        for (l_plain, l_expected) in z_vectors {
+            assert_eq!(encrypt_password_with_head(l_plain, z_head).unwrap(), l_expected);
+            assert_eq!(decrypt_password(l_expected).unwrap(), l_plain);
+            let l_rand = encrypt_password(l_plain).unwrap();
+            assert_eq!(decrypt_password(&l_rand).unwrap(), l_plain);
+        }
+    }
 }
