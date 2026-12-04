@@ -66,9 +66,16 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/hipshows/hi
 | **macOS (Intel)** | `HiPShell-Ver.<x.y>-macos-x86_64.dmg` | For Intel Macs, macOS 11.0+ |
 | **Windows (x64)** | `HiPShell-Ver.<x.y>-windows-x64.zip` | Portable build; extract to any user-writable folder and run `hipssh.exe` |
 
-> [!TIP]
-> - **macOS**: Release `.dmg` packages currently use local ad-hoc signing (`codesign --sign -`, without Apple Developer notarization). If Gatekeeper warns on first launch, allow it under **System Settings → Privacy & Security**.
-> - **Windows**: Portable configs are stored in a sibling `config\` folder next to `hipssh.exe`. Avoid placing it inside read-only folders like `C:\Program Files`.
+> [!IMPORTANT]
+> **macOS first-launch warning ("Apple could not verify HiPShell.app")**:
+> Release `.dmg` packages use ad-hoc signing (`codesign --sign -`, without paid Apple Developer notarization), so macOS Gatekeeper blocks the first launch of binaries downloaded via a browser. Click **Done** (not **Move to Trash**), then allow it once using either method:
+> 1. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**.
+> 2. After dragging `HiPShell.app` into **Applications**, clear the browser quarantine flag in Terminal:
+>    ```sh
+>    xattr -cr /Applications/HiPShell.app
+>    ```
+
+Windows portable builds store config files in a sibling `config\` folder next to `hipssh.exe`; avoid read-only directories like `C:\Program Files`.
 
 ## MCP Setup
 

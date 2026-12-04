@@ -66,9 +66,16 @@
 | **macOS (Intel)** | `HiPShell-Ver.<x.y>-macos-x86_64.dmg` | 适用于 Intel 芯片，要求 macOS 11.0+ |
 | **Windows (x64)** | `HiPShell-Ver.<x.y>-windows-x64.zip` | 免安装绿色版，解压到任意用户可写目录后运行 `hipssh.exe` |
 
-> [!TIP]
-> - **macOS**：发布包当前使用本地 ad-hoc 签名（`codesign --sign -`，未经过 Apple Developer 公证），首次打开时若系统提示安全警告，可在“系统设置 → 隐私与安全性”中放行。
-> - **Windows**：免安装版配置保存在 `hipssh.exe` 同级的 `config\` 目录，请勿直接放在 `C:\Program Files` 等普通用户无写权限的目录。
+> [!IMPORTANT]
+> **macOS 首次打开提示“无法验证 / 未打开 HiPShell.app”**：
+> 发布包采用本地自签名（`codesign --sign -`，未做付费 Apple Developer 公证），通过浏览器从 GitHub 下载后 macOS 会拦截首次启动，属于开源软件常见现象。在弹窗中点 **完成**（不要点“移到废纸篓”），任选以下一种方式放行一次即可：
+> 1. 打开 **系统设置 → 隐私与安全性**，滑到「安全性」一栏点击 **仍要打开**；
+> 2. 将 `HiPShell.app` 拖入「应用程序」后，在终端执行一次清除下载隔离属性的命令：
+>    ```sh
+>    xattr -cr /Applications/HiPShell.app
+>    ```
+
+Windows 免安装版配置保存在 `hipssh.exe` 同级的 `config\` 目录，请勿直接放在 `C:\Program Files` 等普通用户无写权限的位置。
 
 ## 接入 MCP
 
