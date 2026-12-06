@@ -129,6 +129,9 @@ const MAX_PROXIES: usize = 64;
 struct Volatile {
     host_keys: HostKeys,
     settings: AppSettings,
+    // 写穿缓存: 避免 500ms 状态轮询反复读盘与遍历目录; 写入/删除/导入/调整排序时同步更新或精确失效.
+    connections: Option<Vec<Connection>>,
+    proxies: Option<Vec<Proxy>>,
 }
 
 pub struct ConfigStore {
@@ -187,6 +190,8 @@ impl ConfigStore {
             state: Mutex::new(Volatile {
                 host_keys: z_host_keys,
                 settings: z_settings,
+                connections: None,
+                proxies: None,
             }),
             write_lock: Mutex::new(()),
             file_cache: Mutex::new(HashMap::new()),
@@ -226,12 +231,25 @@ impl ConfigStore {
     }
 
     pub fn settings(&self) -> Result<AppSettings> {
-        let mut z_settings = self.state.lock().unwrap_or_else(PoisonError::into_inner)
-            .settings
-            .clone();
-        z_settings
-            .recent_connections
-            .retain(|c_id| self.get(c_id).is_ok());
+        let mut z_settings = {
+            let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_settings = l_state.settings.clone();
+            if let Some(l_conns) = l_state.connections.as_ref() {
+                if !l_settings.recent_connections.is_empty() {
+                    let l_ids: HashSet<&str> = l_conns.iter().map(|c| c.id.as_str()).collect();
+                    l_settings.recent_connections.retain(|c_id| l_ids.contains(c_id.as_str()));
+                }
+                return Ok(l_settings);
+            }
+            l_settings
+        };
+        if !z_settings.recent_connections.is_empty() {
+            let z_conns = self.list();
+            let z_ids: HashSet<&str> = z_conns.iter().map(|c| c.id.as_str()).collect();
+            z_settings
+                .recent_connections
+                .retain(|c_id| z_ids.contains(c_id.as_str()));
+        }
         Ok(z_settings)
     }
 
@@ -417,6 +435,9 @@ impl ConfigStore {
             return Ok(());
         }
         write_json_atomic(&self.directory.join("settings.json"), &z_settings)?;
+        if z_state.settings.connection_order != z_settings.connection_order {
+            z_state.connections = None;
+        }
         z_state.settings = z_settings;
         Ok(())
     }
@@ -450,6 +471,13 @@ impl ConfigStore {
     }
 
     pub fn list(&self) -> Vec<Connection> {
+        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).connections.as_ref() {
+            return z_cached.clone();
+        }
+        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).connections.as_ref() {
+            return z_cached.clone();
+        }
         let mut z_connections = Vec::new();
         let Ok(z_entries) = fs::read_dir(&self.directory) else {
             return z_connections;
@@ -472,9 +500,17 @@ impl ConfigStore {
                 z_connections.push(z_conn);
             }
         }
-        let z_order = self.settings().map(|c| c.connection_order).unwrap_or_default();
-        let z_position = |c_id: &str| z_order.iter().position(|c| c == c_id).unwrap_or(usize::MAX);
+        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_order_pos: HashMap<&str, usize> = z_state
+            .settings
+            .connection_order
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.as_str(), i))
+            .collect();
+        let z_position = |c_id: &str| z_order_pos.get(c_id).copied().unwrap_or(usize::MAX);
         z_connections.sort_by(|a, b| a.group.cmp(&b.group).then(z_position(&a.id).cmp(&z_position(&b.id))).then(a.name.cmp(&b.name)));
+        z_state.connections = Some(z_connections.clone());
         z_connections
     }
 
@@ -562,6 +598,7 @@ impl ConfigStore {
             z_local_path.is_some(),
         )?;
         self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).connections = None;
         Ok(c_conn)
     }
 
@@ -649,6 +686,7 @@ impl ConfigStore {
         let z_path = native_path(&self.directory, c_id)?;
         retry_windows_io(|| fs::remove_file(&z_path)).context("删除连接配置失败")?;
         self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).connections = None;
         self.clear_recent_locked(Some(c_id))
     }
 
@@ -676,11 +714,26 @@ impl ConfigStore {
 
     // 代理列表保存在 proxies.json; 返回给界面时不含密码, 只标记是否已设置.
     pub fn proxies(&self) -> Result<Vec<Proxy>> {
-        let z_path = self.directory.join("proxies.json");
-        if !z_path.exists() {
-            return Ok(Vec::new());
+        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies.as_ref() {
+            return Ok(z_cached.clone());
         }
-        read_json_limited(&z_path)
+        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.proxies_locked()
+    }
+
+    // 调用方已持 write_lock, 缺失缓存时从磁盘加载并回填写穿缓存.
+    fn proxies_locked(&self) -> Result<Vec<Proxy>> {
+        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies.as_ref() {
+            return Ok(z_cached.clone());
+        }
+        let z_path = self.directory.join("proxies.json");
+        let z_proxies = if !z_path.exists() {
+            Vec::new()
+        } else {
+            read_json_limited(&z_path)?
+        };
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies.clone());
+        Ok(z_proxies)
     }
 
     pub fn proxy_has_password(c_proxy: &Proxy) -> bool {
@@ -702,7 +755,7 @@ impl ConfigStore {
         ensure!(c_proxy.port != 0, "代理端口不能为 0");
         ensure!(c_proxy.username.len() <= 255 && !c_proxy.username.chars().any(char::is_control), "代理用户名无效");
         let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut z_proxies = self.proxies()?;
+        let mut z_proxies = self.proxies_locked()?;
         ensure!(!z_proxies.iter().any(|c| c.name == c_proxy.name && c.id != c_proxy.id), "代理名称重复");
         let z_existing = z_proxies.iter().position(|c| !c_proxy.id.is_empty() && c.id == c_proxy.id);
         c_proxy.password = match c_password {
@@ -723,6 +776,7 @@ impl ConfigStore {
             }
         }
         write_json_atomic(&self.directory.join("proxies.json"), &z_proxies)?;
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies);
         Ok(c_proxy)
     }
 
@@ -730,11 +784,12 @@ impl ConfigStore {
     pub fn delete_proxy(&self, c_id: &str) -> Result<usize> {
         {
             let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut z_proxies = self.proxies()?;
+            let mut z_proxies = self.proxies_locked()?;
             let z_count = z_proxies.len();
             z_proxies.retain(|c| c.id != c_id);
             ensure!(z_proxies.len() < z_count, "代理不存在");
             write_json_atomic(&self.directory.join("proxies.json"), &z_proxies)?;
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies);
         }
         let z_ids = self.list().into_iter().filter(|c| c.proxy_id.as_deref() == Some(c_id)).map(|c| c.id).collect::<Vec<_>>();
         self.set_connection_proxy(&z_ids, None)
@@ -1125,6 +1180,56 @@ mod tests {
         z_updated.name = "srv-b".into();
         z_store.save(z_updated.clone(), None).expect("二次保存失败");
         assert_eq!(z_store.get(&z_updated.id).expect("二次读取失败").name, "srv-b");
+
+        let _ = std::fs::remove_dir_all(&z_dir);
+    }
+
+    #[test]
+    fn write_through_cache_invalidates_connections_and_proxies() {
+        let z_dir = std::env::temp_dir().join(format!("hipshell-cfg-cache-{}", uuid::Uuid::new_v4()));
+        let z_store = ConfigStore::load(z_dir.clone()).expect("加载临时配置目录失败");
+        assert!(z_store.list().is_empty());
+        assert!(z_store.proxies().unwrap().is_empty());
+
+        let z_conn = Connection {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "host-1".into(),
+            group: "默认".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth: AuthMethod::Password,
+            private_key_path: None,
+            proxy_id: None,
+            admin_password: AdminPassword::None,
+            mcp_allowed: false,
+        };
+        let z_saved = z_store.save(z_conn, Some("pw")).expect("保存连接失败");
+        let z_list = z_store.list();
+        assert_eq!(z_list.len(), 1);
+        assert_eq!(z_list[0].id, z_saved.id);
+        z_store.record_recent(&z_saved.id).expect("记录最近连接失败");
+        assert_eq!(z_store.settings().unwrap().recent_connections, vec![z_saved.id.clone()]);
+
+        let z_proxy = super::Proxy {
+            id: String::new(),
+            name: "p1".into(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        };
+        let z_saved_proxy = z_store.save_proxy(z_proxy, None).expect("保存代理失败");
+        assert_eq!(z_store.proxies().unwrap().len(), 1);
+        assert_eq!(z_store.proxies().unwrap()[0].id, z_saved_proxy.id);
+
+        z_store.delete_proxy(&z_saved_proxy.id).expect("删除代理失败");
+        assert!(z_store.proxies().unwrap().is_empty());
+
+        z_store.remove(&z_saved.id).expect("删除连接失败");
+        assert!(z_store.list().is_empty());
+        assert!(z_store.settings().unwrap().recent_connections.is_empty());
 
         let _ = std::fs::remove_dir_all(&z_dir);
     }

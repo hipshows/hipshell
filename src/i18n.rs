@@ -85,6 +85,10 @@ pub fn localize_error(c_error: &str) -> String {
     replace_digits(&mut z_text, " · 已重协商 ", " 次", |c| format!(" · Rekeyed {c}x"));
     replace_digits(&mut z_text, "等待服务器响应超时 (", " 秒)", |c| format!("Server response timed out ({c}s)"));
     replace_digits(&mut z_text, "自动重连 ", " 次仍失败", |c| format!("Failed after {c} auto-reconnects"));
+    replace_digits(&mut z_text, "连续自动重连 ", " 次后很快断开, 已停止自动重连", |c| {
+        format!("Disconnected shortly after {c} consecutive auto-reconnects; auto-reconnect stopped")
+    });
+    replace_digits(&mut z_text, "自动重连 ", " 次失败 (", |c| format!("Auto-reconnect failed after {c} attempts ("));
     replace_digits(&mut z_text, "端口 ", " 被其他程序占用, 请换一个", |c| format!("Port {c} is in use by another app; pick another"));
     replace_digits(&mut z_text, "端口 ", " 被占用, 请换一个", |c| format!("Port {c} is in use; pick another"));
     replace_digits(&mut z_text, "命令超过 ", " 秒未完成", |c| format!("Command timed out after {c}s"));
@@ -276,8 +280,29 @@ fn localize_transfer_line(c_line: &str) -> String {
             localize_error(l_reason)
         );
     }
-    if let Some(l_n) = c_line.strip_prefix("本次上传 ").and_then(|c| c.strip_suffix(" 字节")) {
-        return format!("Uploaded {l_n} bytes");
+    if let Some(l_rest) = c_line.strip_prefix("本次上传 ") {
+        let (l_bytes_part, l_link_suffix) = match l_rest.split_once(" · 连接: ") {
+            Some((l_head, l_link)) => (l_head, Some(l_link)),
+            None => (l_rest, None),
+        };
+        if let Some(l_n) = l_bytes_part.strip_suffix(" 字节") {
+            return match l_link_suffix {
+                Some(l_link) => format!("Uploaded {l_n} bytes · Link: {}", localize_link_spec(l_link)),
+                None => format!("Uploaded {l_n} bytes"),
+            };
+        }
+    }
+    if let Some((l_label, l_rest)) = c_line
+        .strip_prefix("上传已取消 (已确认 ")
+        .map(|c| ("Upload cancelled", c))
+        .or_else(|| c_line.strip_prefix("上传中断 (已确认 ").map(|c| ("Upload interrupted", c)))
+        && let Some((l_progress, l_after)) = l_rest.split_once(") · 用时 ")
+        && let Some((l_secs, l_link)) = l_after.split_once(" 秒 · 连接: ")
+    {
+        return format!(
+            "{l_label} (acked {l_progress}) · elapsed {l_secs}s · Link: {}",
+            localize_link_spec(l_link)
+        );
     }
     if let Some(l_n) = c_line.strip_prefix("续传起点 ").and_then(|c| c.strip_suffix(" 字节 · 进度按本次上传计算")) {
         return format!("Resumed at {l_n} bytes · progress is for this transfer");
@@ -319,6 +344,37 @@ fn localize_transfer_line(c_line: &str) -> String {
                 .replace(" 秒 · 等待本地写入 ", "s · local write ")
         );
     }
+    if let Some((l_label, l_rest)) = c_line
+        .strip_prefix("下载已取消 (已传 ")
+        .map(|c| ("Download cancelled", c))
+        .or_else(|| c_line.strip_prefix("下载中断 (已传 ").map(|c| ("Download interrupted", c)))
+        && let Some((l_progress, l_after)) = l_rest.split_once(") · 用时 ")
+        && let Some(l_body) = l_after.strip_suffix(" 秒")
+    {
+        return format!(
+            "{l_label} (received {l_progress}) · elapsed {}s",
+            l_body
+                .replace(" 秒 · 等待远端数据 ", "s · remote wait ")
+                .replace(" 秒 · 等待本地写入 ", "s · local write ")
+        );
+    }
+    if let Some(l_rest) = c_line.strip_prefix("连接: ")
+        && l_rest.contains(" · 协商块长 ")
+    {
+        return format!("Link: {}", localize_download_diag_detail(l_rest));
+    }
+    if let Some(l_rest) = c_line.strip_prefix("连接池降级: 扩容受限已收敛至 ")
+        && let Some((l_conns, l_tail)) = l_rest.split_once(" 条专连 (")
+        && let Some(l_reason) = l_tail.strip_suffix(')')
+    {
+        return format!(
+            "Pool degraded: capped at {l_conns} dedicated link(s) ({})",
+            localize_error(l_reason)
+        );
+    }
+    if c_line == "提示: 服务端未返回文件修改时间 (mtime), 为确保数据一致性本次重连从头下载" {
+        return "Note: server did not return file mtime; restarted download from 0 to ensure integrity".into();
+    }
     if let Some(l_rest) = c_line.strip_prefix("临时文件创建结果未知或清理失败, 可能遗留: ") {
         return format!("Temp file state unknown or cleanup failed; may remain: {l_rest}");
     }
@@ -353,6 +409,30 @@ fn localize_transfer_line(c_line: &str) -> String {
         return format!("Skipped {l_rest}");
     }
     localize_error(c_line)
+}
+
+// 本地化连接链路描述, 如 "专连 (直连)"、"专连 (代理, 池 3 条)"、"主连 (TUN/Fake-IP)".
+fn localize_link_spec(c_spec: &str) -> String {
+    let mut z_out = c_spec
+        .replace("专连 (", "Dedicated (")
+        .replace("主连 (", "Main (")
+        .replace("直连 (命中 Fake-IP/TUN)", "Direct (Fake-IP/TUN)")
+        .replace("经代理", "Via Proxy")
+        .replace("代理", "Proxy")
+        .replace("直连", "Direct");
+    replace_digits(&mut z_out, ", 池 ", " 条", |c| format!(", pool {c}"));
+    z_out
+}
+
+// 本地化下载诊断第二行 ("专连 (直连, 池 3 条) · 分段 3 路 · 协商块长 65408 B · 短读 0 次 · 窗口峰值 40 块").
+fn localize_download_diag_detail(c_rest: &str) -> String {
+    let mut z_out = localize_link_spec(c_rest)
+        .replace(" · 协商块长 ", " · chunk ")
+        .replace(" -> 实落 ", " -> actual ");
+    replace_digits(&mut z_out, " · 分段 ", " 路", |c| format!(" · {c} segments"));
+    replace_digits(&mut z_out, " · 短读 ", " 次", |c| format!(" · {c} short reads"));
+    replace_digits(&mut z_out, " · 窗口峰值 ", " 块", |c| format!(" · peak window {c}"));
+    z_out
 }
 
 fn localize_cn_duration_body(c_body: &str) -> Option<String> {
@@ -449,8 +529,16 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("本地网络或代理链路已中断", "Local network or proxy link interrupted"),
     ("网络读写超时, 连接已中断", "Network I/O timed out; connection lost"),
     ("服务器长时间未答复通道打开请求, 无法再打开终端或执行命令", "Server did not reply to channel open requests; cannot open terminal or run commands"),
+    ("探活超时, 持续发出的数据没有得到服务器回应 (连接发送受阻)", "Keepalive timed out; outbound data received no reply (outbound blocked)"),
+    ("探活超时, 长时间没有收到服务器回应 (网络或代理链路中断)", "Keepalive timed out; no reply from server (network or proxy lost)"),
+    ("系统唤醒后探活无回应 (网络或代理链路已断开)", "No keepalive reply after system wake (network or proxy lost)"),
     ("探活超时, 约 3 分钟发出的数据没有得到服务器回应 (连接发送受阻)", "Keepalive timed out (~3m without reply; outbound blocked)"),
     ("探活超时, 约 2 分钟没有收到服务器回应 (网络或代理链路中断)", "Keepalive timed out (~2m without reply; network or proxy lost)"),
+    ("主机指纹已变化, 已停止自动重连, 请手动核对后重连", "Host key changed; auto-reconnect stopped, please verify manually"),
+    ("独立传输连接已关闭", "Dedicated transfer link closed"),
+    ("旧会话专连已退役", "Previous session transfer links retired"),
+    ("未解析到可用服务器地址", "No usable server address resolved"),
+    ("无法建立 TCP 连接", "Unable to establish TCP connection"),
     (" · 直连 (命中 Fake-IP/TUN)", " · Direct (Fake-IP/TUN)"),
     (" · 经代理", " · Via Proxy"),
     (" · 直连", " · Direct"),
@@ -505,6 +593,7 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("代理关闭了连接", "Proxy closed the connection"),
     ("SOCKS5 错误码 ", "SOCKS5 error code "),
     ("连接已断开", "Connection lost"),
+    ("网络中断", "Network interrupted"),
     ("连接超时", "Connection timed out"),
     ("会话已断开", "Session disconnected"),
     ("会话不存在", "Session not found"),
@@ -549,7 +638,26 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("上传源必须是普通文件", "Upload source must be a regular file"),
     ("上传源不存在", "Upload source not found"),
     ("下载源在传输期间被截断", "Download source truncated during transfer"),
+    ("下载源在传输期间被修改", "Download source modified during transfer"),
     ("下载源必须是普通文件", "Download source must be a regular file"),
+    ("下载已中止", "Download aborted"),
+    ("分段下载工作任务异常", "Segmented download worker failed"),
+    ("分段下载块偏移不连续", "Segmented download chunk offset mismatch"),
+    ("分段下载数据不完整", "Segmented download data incomplete"),
+    ("预分配本地临时文件任务异常", "Local temp file pre-allocation task failed"),
+    ("预分配本地临时文件空间失败", "Failed to pre-allocate local temp file"),
+    ("启动分段写盘线程失败", "Failed to start segmented writer thread"),
+    ("本地写盘任务异常", "Local disk writer task failed"),
+    ("本地写盘通道已关闭", "Local disk writer channel closed"),
+    ("本地写盘句柄缺失", "Local disk writer handle missing"),
+    ("扫描远端目录任务异常", "Remote directory scan task failed"),
+    ("批量创建本地子目录任务异常", "Local subfolder batch creation task failed"),
+    ("创建本地目标上级目录失败", "Failed to create local parent folder"),
+    ("创建本地文件夹失败", "Failed to create local folder"),
+    ("标签已重新连接, 服务器主机指纹与原连接不同, 无法续传", "Tab reconnected to a host with a different fingerprint; cannot resume"),
+    ("标签已重新连接到其他服务器或账号, 无法续传", "Tab reconnected to a different server or account; cannot resume"),
+    ("打开远端源文件失败", "Failed to open remote file"),
+    ("读取远端文件信息失败", "Failed to read remote file info"),
     ("服务器返回的数据块长度超出请求范围", "Server returned data chunk larger than requested"),
     ("服务器未返回文件长度", "Server did not return file size"),
     ("续传后远端临时文件长度不符", "Remote temp file size mismatch after resume"),
@@ -764,3 +872,90 @@ const EN_TO_ZH: &[(&str, &str)] = &[
     ("Connection reset by peer", "连接被对方重置"),
     ("cannot remove", "无法删除"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LangReset(Lang);
+    impl Drop for LangReset {
+        fn drop(&mut self) {
+            set(self.0);
+        }
+    }
+
+    fn has_cjk(c_text: &str) -> bool {
+        c_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    }
+
+    #[test]
+    fn r15_localize_transfer_output_and_errors_cover_all_new_formats() {
+        let _z_guard = LangReset(current());
+        set(Lang::En);
+
+        let z_upload_ok = localize_transfer_output(
+            "本次上传 1048576 字节 · 连接: 专连 (代理)\n续传起点 4096 字节 · 进度按本次上传计算\n",
+        );
+        assert_eq!(
+            z_upload_ok,
+            "Uploaded 1048576 bytes · Link: Dedicated (Proxy)\nResumed at 4096 bytes · progress is for this transfer\n"
+        );
+        assert!(!has_cjk(&z_upload_ok));
+
+        let z_upload_cancel = localize_transfer_output(
+            "上传已取消 (已确认 100/200 B) · 用时 1.25 秒 · 连接: 主连 (TUN/Fake-IP)",
+        );
+        assert_eq!(
+            z_upload_cancel,
+            "Upload cancelled (acked 100/200 B) · elapsed 1.25s · Link: Main (TUN/Fake-IP)"
+        );
+        assert!(!has_cjk(&z_upload_cancel));
+
+        let z_upload_interrupt = localize_transfer_output(
+            "上传中断 (已确认 50/200 B) · 用时 0.80 秒 · 连接: 专连 (直连)",
+        );
+        assert_eq!(
+            z_upload_interrupt,
+            "Upload interrupted (acked 50/200 B) · elapsed 0.80s · Link: Dedicated (Direct)"
+        );
+        assert!(!has_cjk(&z_upload_interrupt));
+
+        let z_download_full = localize_transfer_output(concat!(
+            "下载数据 4194304 B · 用时 2.50 秒 · 等待远端数据 1.90 秒 · 等待本地写入 0.15 秒\n",
+            "连接: 专连 (直连, 池 3 条) · 分段 3 路 · 协商块长 65408 B -> 实落 32768 B · 短读 2 次 · 窗口峰值 40 块\n",
+            "连接池降级: 扩容受限已收敛至 2 条专连 (建立独立连接超时)\n",
+            "提示: 服务端未返回文件修改时间 (mtime), 为确保数据一致性本次重连从头下载",
+        ));
+        assert!(z_download_full.contains("Downloaded 4194304 B · elapsed 2.50s · remote wait 1.90s · local write 0.15s"));
+        assert!(z_download_full.contains(
+            "Link: Dedicated (Direct, pool 3) · 3 segments · chunk 65408 B -> actual 32768 B · 2 short reads · peak window 40"
+        ));
+        assert!(z_download_full.contains("Pool degraded: capped at 2 dedicated link(s) (Dedicated link timed out)"));
+        assert!(z_download_full.contains("Note: server did not return file mtime"));
+        assert!(!has_cjk(&z_download_full), "英文模式传输诊断不应残留中文: {z_download_full}");
+
+        let z_download_cancel = localize_transfer_output(
+            "下载已取消 (已传 1024/4096 B) · 用时 0.90 秒 · 等待远端数据 0.70 秒 · 等待本地写入 0.05 秒",
+        );
+        assert_eq!(
+            z_download_cancel,
+            "Download cancelled (received 1024/4096 B) · elapsed 0.90s · remote wait 0.70s · local write 0.05s"
+        );
+        assert!(!has_cjk(&z_download_cancel));
+
+        for l_msg in [
+            "系统唤醒后探活无回应 (网络或代理链路已断开)",
+            "探活超时, 持续发出的数据没有得到服务器回应 (连接发送受阻)",
+            "探活超时, 长时间没有收到服务器回应 (网络或代理链路中断)",
+            "连续自动重连 5 次后很快断开, 已停止自动重连",
+            "连接已断开: 自动重连 5 次失败 (网络中断)",
+            "主机指纹已变化, 已停止自动重连, 请手动核对后重连",
+            "启动分段写盘线程失败",
+            "批量创建本地子目录任务异常",
+            "分段下载数据不完整",
+        ] {
+            let l_en = localize_error(l_msg);
+            assert!(!has_cjk(&l_en), "英文模式错误信息不应残留中文: {l_msg} -> {l_en}");
+        }
+    }
+}

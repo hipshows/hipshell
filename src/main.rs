@@ -41,54 +41,91 @@ fn filter_cli_args(c_args: impl IntoIterator<Item = String>) -> Vec<String> {
     c_args.into_iter().filter(|c| !c.starts_with("-psn_")).collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Version,
+    Help,
+    Run {
+        import_path: Option<PathBuf>,
+        allow_mcp: bool,
+        serve: bool,
+    },
+}
+
+// 启动前集中解析并校验命令行参数, 避免非法参数或双实例启动提前改写磁盘配置.
+fn parse_cli_args(c_args: &[String]) -> Result<CliAction> {
+    if c_args.first().is_some_and(|c| c == "--version") {
+        return Ok(CliAction::Version);
+    }
+    if c_args.first().is_some_and(|c| c == "--help") {
+        return Ok(CliAction::Help);
+    }
+    let mut z_rest = c_args.to_vec();
+    let z_import_path = if let Some(z_index) = z_rest.iter().position(|c| c == "--import") {
+        let l_file = PathBuf::from(z_rest.get(z_index + 1).context("--import 缺少文件或目录")?);
+        z_rest.drain(z_index..=z_index + 1);
+        Some(l_file)
+    } else {
+        None
+    };
+    let z_allow_mcp = z_rest.iter().any(|c| c == "--allow-mcp");
+    z_rest.retain(|c| c != "--allow-mcp");
+    anyhow::ensure!(
+        z_rest.is_empty() || z_rest == ["--serve"],
+        "不支持的启动参数, 使用 --help 查看用法"
+    );
+    Ok(CliAction::Run {
+        import_path: z_import_path,
+        allow_mcp: z_allow_mcp,
+        serve: z_rest == ["--serve"],
+    })
+}
+
 fn run() -> Result<()> {
-    let mut z_args = cli_args();
+    let z_args = cli_args();
     attach_console(&z_args);
+    let (z_import_path, z_allow_mcp, z_serve) = match parse_cli_args(&z_args)? {
+        CliAction::Version => {
+            println!("HiPShell {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Help => {
+            println!(
+                "HiPShell\n  hipssh [--import <文件或目录> [--allow-mcp]]\n  hipssh --serve    无界面运行, 只提供 MCP (HTTP 方式)"
+            );
+            return Ok(());
+        }
+        CliAction::Run { import_path, allow_mcp, serve } => (import_path, allow_mcp, serve),
+    };
     // 唯一配置目录: macOS 在 Application Support, Windows 为程序旁的 config.
     let z_dir = ConfigStore::default_directory()?;
-    // 按 CPU 核数有界分配异步线程, 阻塞线程池与最大并发传输数对齐 (按需创建、空闲回收), 避免多文件传输和本地扫描互相排队.
-    let z_workers = std::thread::available_parallelism().map_or(4, |c| c.get().clamp(2, 4));
-    let z_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(z_workers)
-        .max_blocking_threads(16)
-        .enable_all()
-        .build()?;
-    if z_args.first().is_some_and(|c| c == "--version") {
-        println!("HiPShell {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if z_args.first().is_some_and(|c| c == "--help") {
-        println!(
-            "HiPShell\n  hipssh [--import <文件或目录> [--allow-mcp]]\n  hipssh --serve    无界面运行, 只提供 MCP (HTTP 方式)"
-        );
-        return Ok(());
-    }
+    // 先拿到单实例锁再加载配置与执行 --import, 避免并发改写被运行中实例覆盖.
+    let _lock = lock_instance(&z_dir)?;
     let z_store = Arc::new(ConfigStore::load(z_dir.clone())?);
-    if let Some(z_index) = z_args.iter().position(|c| c == "--import") {
-        let z_file = PathBuf::from(z_args.get(z_index + 1).context("--import 缺少文件或目录")?);
+    if let Some(z_file) = z_import_path {
         let (z_connections, z_skipped) = z_store.import_finalshell(&z_file, None)?;
         for l_skip in &z_skipped {
             eprintln!("HiPShell: 跳过 {l_skip}");
         }
-        if z_args.iter().any(|c| c == "--allow-mcp") {
+        if z_allow_mcp {
             // 授权必须来自用户启动参数, 导入文件自身不能为 LLM 授权.
             for mut l_conn in z_connections {
                 l_conn.mcp_allowed = true;
                 z_store.save(l_conn, None)?;
             }
         }
-        z_args.drain(z_index..=z_index + 1);
     }
-    z_args.retain(|c| c != "--allow-mcp");
-    anyhow::ensure!(
-        z_args.is_empty() || z_args == ["--serve"],
-        "不支持的启动参数, 使用 --help 查看用法"
-    );
-    let _lock = lock_instance(&z_dir)?;
+    // 按 CPU 核数有界分配异步线程, 阻塞线程池上限 64 (按需创建、空闲自动回收), 避免高并发传输与本地/DNS 阻塞调用互相饥饿.
+    let z_workers = std::thread::available_parallelism().map_or(4, |c| c.get().clamp(2, 4));
+    let z_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(z_workers)
+        .max_blocking_threads(64)
+        .enable_all()
+        .build()?;
     let z_backend = Backend::new(z_store);
     // AI 客户端按网址直连的 MCP 服务; 有界面时失败原因显示在设置页, 不影响其他功能.
     let z_mcp = z_runtime.block_on(z_backend.apply_mcp());
-    if z_args == ["--serve"] {
+    if z_serve {
         // 无界面模式只为提供 MCP, 未能启动即失败退出.
         let z_url = z_mcp.map_err(anyhow::Error::msg)?;
         eprintln!("HiPShell 后台已启动, MCP 网址: {z_url}");
@@ -189,7 +226,8 @@ async fn wait_shutdown_signal() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::filter_cli_args;
+    use super::{CliAction, filter_cli_args, parse_cli_args};
+    use std::path::PathBuf;
 
     #[test]
     fn filter_cli_args_strips_macos_psn() {
@@ -203,5 +241,19 @@ mod tests {
             "demo.json".to_owned(),
         ]);
         assert_eq!(z_mixed, vec!["--serve", "--import", "demo.json"]);
+    }
+
+    #[test]
+    fn parse_cli_args_validates_before_lock_or_import() {
+        assert_eq!(parse_cli_args(&[]).unwrap(), CliAction::Run { import_path: None, allow_mcp: false, serve: false });
+        assert_eq!(parse_cli_args(&["--version".into()]).unwrap(), CliAction::Version);
+        assert_eq!(parse_cli_args(&["--help".into()]).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli_args(&["--import".into(), "demo.json".into(), "--allow-mcp".into(), "--serve".into()]).unwrap(),
+            CliAction::Run { import_path: Some(PathBuf::from("demo.json")), allow_mcp: true, serve: true }
+        );
+        // 缺少导入路径或混入非法参数时必须直接拒绝, 不能进入落盘阶段.
+        assert!(parse_cli_args(&["--import".into()]).is_err());
+        assert!(parse_cli_args(&["--import".into(), "demo.json".into(), "--unknown".into()]).is_err());
     }
 }

@@ -2122,7 +2122,7 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hipssh"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "anyhow",
  "base64",

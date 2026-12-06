@@ -2,7 +2,7 @@
 # HiPShell macOS 编译与打包脚本 (Finder 中双击即可编译打包).
 # 用法:
 #   双击 build-macos.command 或执行 ./build-macos.command
-#       编译并打包 dist/HiPShell-Ver.x.y-macos-<架构>.dmg
+#       编译并打包 dist/HiPShell-Ver.x.y.z-macos-<架构>.dmg
 #   ./build-macos.command --target <triple>
 #       指定 Rust 目标三元组打包 (如 aarch64-apple-darwin / x86_64-apple-darwin)
 #   ./build-macos.command install [程序参数...]
@@ -157,8 +157,17 @@ EOF
 
 if [ "$task_mode" != install ]; then
     build_release
-    # 对外版本取 Cargo.toml 的主次版本, 如 Ver.1.9.
-    task_version=$(sed -n 's/^version = "\([0-9]*\)\.\([0-9]*\)\..*"/\1.\2/p' Cargo.toml | head -n 1)
+    # 对外版本取 Cargo.toml [package] 完整版本号, 如 Ver.1.9.1.
+    task_version=$(tr -d '\r' < Cargo.toml | awk '
+        /^\[package\]/ { in_pkg = 1; next }
+        /^\[/ { in_pkg = 0 }
+        in_pkg && /^version[[:space:]]*=[[:space:]]*"[^"]*"/ {
+            sub(/^[^"]*"/, "")
+            sub(/".*$/, "")
+            print
+            exit
+        }
+    ')
     if [ -z "$task_version" ]; then
         printf '%s\n' '无法从 Cargo.toml 读取版本号.' >&2
         exit 1

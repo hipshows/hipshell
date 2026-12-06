@@ -1781,6 +1781,7 @@ export component AppWindow inherits Window {
     // 0 中文 (默认), 1 English.
     in-out property <int> language-index;
     in-out property <string> terminal-text;
+    in property <bool> has-terminal-content;
     in-out property <string> task-output;
     in-out property <string> selected-task;
     in-out property <string> browse-path: ".";
@@ -1883,6 +1884,7 @@ export component AppWindow inherits Window {
     // 自动折行的行号, 选择复制时这些行与下一行之间不插入换行.
     in property <[int]> terminal-wrapped-rows;
     in property <int> terminal-history-lines;
+    in property <int> terminal-evicted-rows;
     in property <int> terminal-view-offset;
     in-out property <int> terminal-scroll-offset;
     private property <int> terminal-view-first-row: max(0, root.terminal-history-lines - root.terminal-view-offset);
@@ -2471,11 +2473,11 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: terminal-scroll.content-width; height: terminal-scroll.content-height;
                             for run in root.terminal-runs: Rectangle {
-                                // run.row 从历史顶端算起, 与内容区顶端一致.
-                                x: 8px + run.col * root.cell-width; y: 8px + run.row * root.cell-height;
+                                // run.row 绑定单调逻辑行号, 减去已淘汰基准行号即映射到内容区坐标, 滚屏时不改动存活行的 row 值.
+                                x: 8px + run.col * root.cell-width; y: 8px + (run.row - root.terminal-evicted-rows) * root.cell-height;
                                 width: max(1, run.cells) * root.cell-width; height: root.cell-height;
                                 property <color> foreground: run.fg-default ? (run.inverse ? Theme.terminal : Theme.terminal-text) : run.fg;
-                                background: run.bg-default ? (run.inverse ? Theme.terminal-text : Theme.terminal) : run.bg;
+                                background: run.bg-default ? (run.inverse ? Theme.terminal-text : transparent) : run.bg;
                                 Text { visible: run.block == 0; x: 0px; y: 0px; width: parent.width; height: parent.height; text: run.text; color: run.dim ? parent.foreground.with-alpha(0.55) : parent.foreground; font-family: root.effective-terminal-font; font-size: root.term-font-size; font-weight: run.bold ? 700 : 400; font-italic: run.italic; vertical-alignment: center; }
                                 // 方块字形铺满终端格子, 避免字体行距把像素图案切断.
                                 if run.block != 0: Rectangle {
@@ -2575,7 +2577,7 @@ export component AppWindow inherits Window {
                             MenuItem { title: root.is-macos ? I18n.t("输入管理员密码 (⇧⌘P)", "Send Sudo Password (⇧⌘P)") : I18n.t("输入管理员密码 (Ctrl+Shift+P)", "Send Sudo Password (Ctrl+Shift+P)"); enabled: root.active-terminal-ready; activated => { root.return-to-live-terminal(); root.action("input_admin_password", ""); } }
                             MenuSeparator {}
                             MenuItem { title: I18n.t("复制所选", "Copy Selection"); enabled: root.selected-terminal-text != ""; activated => { root.copy-text(root.selected-terminal-text); } }
-                            MenuItem { title: I18n.t("复制当前屏幕", "Copy Screen"); enabled: root.terminal-text != ""; activated => { root.terminal-selection(0, 0, root.terminal-display-rows, root.terminal-display-cols, false); root.copy-text(root.selected-terminal-text); root.clear-terminal-selection(); } }
+                            MenuItem { title: I18n.t("复制当前屏幕", "Copy Screen"); enabled: root.has-terminal-content; activated => { root.terminal-selection(0, 0, root.terminal-display-rows, root.terminal-display-cols, false); root.copy-text(root.selected-terminal-text); root.clear-terminal-selection(); } }
                             MenuSeparator {}
                             MenuItem { title: I18n.t("清屏", "Clear"); enabled: root.active-terminal-ready; activated => { root.return-to-live-terminal(); root.action("terminal_clear", ""); } }
                             MenuItem { title: I18n.t("发送 Ctrl+C", "Send Ctrl+C"); enabled: root.active-terminal-ready; activated => { root.return-to-live-terminal(); root.action("terminal_interrupt", ""); } }

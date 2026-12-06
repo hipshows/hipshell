@@ -477,9 +477,7 @@ fn export_bytes(c_store: &ConfigStore, c_id: &str, c_include_password: bool) -> 
     let z_conn = c_store.get(c_id)?;
     let z_original = c_store.native_record(c_id)?;
     let z_password = if c_include_password && z_conn.auth == AuthMethod::Password {
-        let z_password = c_store.secret(c_id)?;
-        ensure!(z_password.is_some(), "当前连接没有可导出的密码");
-        z_password
+        c_store.secret(c_id)?
     } else {
         None
     };
@@ -725,5 +723,35 @@ mod tests {
             let l_rand = encrypt_password(l_plain).unwrap();
             assert_eq!(decrypt_password(&l_rand).unwrap(), l_plain);
         }
+    }
+
+    #[test]
+    fn export_password_auth_without_saved_secret_succeeds() {
+        let z_dir = std::env::temp_dir().join(format!("hipshell-fs-export-{}", uuid::Uuid::new_v4()));
+        let z_store = super::ConfigStore::load(z_dir.clone()).expect("加载临时配置目录失败");
+        let z_conn = super::Connection {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "no-secret-host".into(),
+            group: "默认".into(),
+            host: "10.0.0.2".into(),
+            port: 22,
+            username: "root".into(),
+            auth: super::AuthMethod::Password,
+            private_key_path: None,
+            proxy_id: None,
+            admin_password: super::AdminPassword::None,
+            mcp_allowed: false,
+        };
+        let z_saved = z_store.save(z_conn, None).expect("保存无密码连接失败");
+        let z_single = z_dir.join("single_export.json");
+        z_store.export_finalshell(&z_saved.id, &z_single, true).expect("单条导出无密码连接不应报错");
+        let z_val: serde_json::Value = serde_json::from_slice(&std::fs::read(&z_single).unwrap()).unwrap();
+        assert_eq!(z_val["password"], "");
+
+        let z_batch_dir = z_dir.join("batch");
+        let z_count = z_store.export_all_finalshell(&z_batch_dir, true, None).expect("批量导出无密码连接不应报错");
+        assert_eq!(z_count, 1);
+
+        let _ = std::fs::remove_dir_all(&z_dir);
     }
 }

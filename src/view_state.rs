@@ -45,6 +45,7 @@ impl SessionViews {
         c_ui.set_selected_terminal_text(SharedString::default());
         c_ui.set_selection_spans(ModelRc::default());
         c_ui.set_selection_dragging(false);
+        crate::ui::clear_selection_baseline();
         c_ui.set_tree_loading(SharedString::default());
         c_ui.set_file_loading_path(SharedString::default());
         match self.views.get(c_id) {
@@ -70,7 +71,7 @@ impl SessionViews {
         if c_id == self.active_id {
             c_ui.set_remote_listed_session(SharedString::default());
             if c_discard {
-                c_ui.set_files(ModelRc::default());
+                crate::ui::clear_file_rows(c_ui);
                 c_ui.set_directory_tree(ModelRc::default());
             }
         } else if let Some(z_view) = self.views.get_mut(c_id) {
@@ -92,11 +93,13 @@ impl SessionViews {
 #[derive(Default)]
 struct SessionView {
     terminal_text: SharedString,
+    has_terminal_content: bool,
     terminal_runs: ModelRc<TerminalRun>,
     terminal_display_cols: i32,
     terminal_display_rows: i32,
     terminal_wrapped_rows: ModelRc<i32>,
     terminal_history_lines: i32,
+    terminal_evicted_rows: i32,
     terminal_history_base: Option<u64>,
     terminal_view_offset: i32,
     cursor_row: i32,
@@ -131,11 +134,13 @@ impl SessionView {
     fn capture(c_ui: &AppWindow) -> Self {
         Self {
             terminal_text: c_ui.get_terminal_text(),
+            has_terminal_content: c_ui.get_has_terminal_content(),
             terminal_runs: c_ui.get_terminal_runs(),
             terminal_display_cols: c_ui.get_terminal_display_cols(),
             terminal_display_rows: c_ui.get_terminal_display_rows(),
             terminal_wrapped_rows: c_ui.get_terminal_wrapped_rows(),
             terminal_history_lines: c_ui.get_terminal_history_lines(),
+            terminal_evicted_rows: c_ui.get_terminal_evicted_rows(),
             terminal_history_base: crate::ui::rendered_history_base(),
             terminal_view_offset: c_ui.get_terminal_view_offset(),
             cursor_row: c_ui.get_cursor_row(),
@@ -174,10 +179,12 @@ impl SessionView {
 
     fn restore(&self, c_ui: &AppWindow) {
         c_ui.set_terminal_text(self.terminal_text.clone());
+        c_ui.set_has_terminal_content(self.has_terminal_content);
         c_ui.set_terminal_display_cols(self.terminal_display_cols);
         c_ui.set_terminal_display_rows(self.terminal_display_rows);
         c_ui.set_terminal_wrapped_rows(self.terminal_wrapped_rows.clone());
         c_ui.set_terminal_history_lines(self.terminal_history_lines);
+        c_ui.set_terminal_evicted_rows(self.terminal_evicted_rows);
         crate::ui::set_rendered_history_base(self.terminal_history_base);
         c_ui.set_terminal_view_offset(self.terminal_view_offset);
         c_ui.set_cursor_row(self.cursor_row);
@@ -192,11 +199,11 @@ impl SessionView {
         c_ui.set_mouse_mode(self.mouse_mode);
         c_ui.set_mouse_tracking(self.mouse_tracking);
         c_ui.set_terminal_runs(self.terminal_runs.clone());
-        c_ui.set_files(if self.files.row_count() > 0 {
-            ModelRc::new(slint::VecModel::from(crate::ui::localize_file_rows(self.files.iter())))
+        if self.files.row_count() > 0 {
+            crate::ui::set_file_rows(c_ui, crate::ui::localize_file_rows(self.files.iter()));
         } else {
-            self.files.clone()
-        });
+            crate::ui::clear_file_rows(c_ui);
+        }
         c_ui.set_directory_tree(self.directory_tree.clone());
         c_ui.set_browse_path(self.browse_path.clone());
         c_ui.set_remote_listed_session(self.remote_listed_session.clone());
@@ -215,5 +222,65 @@ impl SessionView {
         c_ui.set_network_interface_index(self.network_interface_index);
         c_ui.set_saved_command_id(self.saved_command_id.clone());
         c_ui.set_command_text(self.command_text.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::SessionRow;
+    use slint::VecModel;
+
+    #[test]
+    fn session_view_captures_and_restores_evicted_rows_and_has_content() {
+        let (z_ui, _z_win) = crate::ui::tests::init_test_window(1200, 760);
+        z_ui.set_sessions(ModelRc::new(VecModel::from(vec![
+            SessionRow {
+                id: "s1".into(),
+                name: "host1".into(),
+                label: "host1".into(),
+                group: "默认".into(),
+                empty: false,
+                connected: true,
+                state: 2,
+            },
+            SessionRow {
+                id: "s2".into(),
+                name: "host2".into(),
+                label: "host2".into(),
+                group: "默认".into(),
+                empty: false,
+                connected: true,
+                state: 2,
+            },
+        ])));
+
+        let mut z_views = SessionViews::default();
+        assert!(z_views.activate(&z_ui, "s1"));
+        z_ui.set_terminal_evicted_rows(123);
+        z_ui.set_has_terminal_content(true);
+        z_ui.set_terminal_history_lines(500);
+        crate::ui::set_rendered_history_base(Some(623));
+
+        // 切至新标签 s2: s1 状态已保存, s2 复位为默认值.
+        assert!(z_views.activate(&z_ui, "s2"));
+        assert_eq!(z_ui.get_terminal_evicted_rows(), 0);
+        assert!(!z_ui.get_has_terminal_content());
+        assert_eq!(crate::ui::rendered_history_base(), None);
+
+        z_ui.set_terminal_evicted_rows(7);
+        z_ui.set_has_terminal_content(true);
+
+        // 切回 s1: 准确恢复 evicted_rows、has_terminal_content 与 rendered_history_base.
+        assert!(z_views.activate(&z_ui, "s1"));
+        assert_eq!(z_ui.get_terminal_evicted_rows(), 123);
+        assert!(z_ui.get_has_terminal_content());
+        assert_eq!(z_ui.get_terminal_history_lines(), 500);
+        assert_eq!(crate::ui::rendered_history_base(), Some(623));
+
+        // 再切回 s2: 准确恢复 s2 的字段.
+        assert!(z_views.activate(&z_ui, "s2"));
+        assert_eq!(z_ui.get_terminal_evicted_rows(), 7);
+        assert!(z_ui.get_has_terminal_content());
     }
 }

@@ -1,5 +1,5 @@
 @echo off
-rem HiPShell Windows 编译与打包: 生成 dist\HiPShell-Ver.x.y-windows-x64\hipssh.exe 及同名 zip.
+rem HiPShell Windows 编译与打包: 生成 dist\HiPShell-Ver.x.y.z-windows-x64\hipssh.exe 及同名 zip.
 rem 资源管理器双击运行结束会自动停屏; 在终端或 CI 中执行不会阻塞.
 chcp 65001 >nul
 setlocal
@@ -32,9 +32,9 @@ if errorlevel 1 (
     goto :finish
 )
 
-rem 对外版本取 Cargo.toml 的主次版本, 如 Ver.1.9.
+rem 对外版本取 Cargo.toml [package] 完整版本号, 如 Ver.1.9.1.
 set "VER="
-for /f "usebackq delims=" %%v in (`powershell -NoProfile -Command "$m=[regex]::Match((Get-Content Cargo.toml -Raw),'(?m)^version\s*=\s*\x22(\d+)\.(\d+)'); if ($m.Success) { $m.Groups[1].Value + '.' + $m.Groups[2].Value }"`) do set "VER=%%v"
+for /f "usebackq delims=" %%v in (`powershell -NoProfile -Command "$inPkg=$false; foreach ($l in Get-Content Cargo.toml) { if ($l -match '^\[package\]') { $inPkg=$true; continue } if ($l -match '^\[') { $inPkg=$false } if ($inPkg -and $l -match '^version\s*=\s*\x22([^\x22]+)\x22') { $Matches[1]; break } }"`) do set "VER=%%v"
 if "%VER%"=="" (
     echo 无法从 Cargo.toml 读取版本号.
     set "EXIT_CODE=1"
