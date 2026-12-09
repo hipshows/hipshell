@@ -288,7 +288,7 @@ pub fn local_collision_key(name: &str) -> String {
     if cfg!(any(windows, target_os = "macos")) {
         name.to_lowercase()
     } else {
-        name.to_owned()
+        name.to_string()
     }
 }
 
