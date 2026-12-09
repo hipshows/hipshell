@@ -14,6 +14,9 @@ use std::{
 // 多文件拖放尾沿合并窗口与最长等待上限: 避免系统分波投递大量文件时把一次拖放拆成多次冲突弹窗.
 const DROP_MERGE_WINDOW: Duration = Duration::from_millis(25);
 const DROP_MERGE_MAX_WAIT: Duration = Duration::from_millis(150);
+// Windows 滚轮每系统滚动行对应的逻辑像素 (系统默认 3 行 -> 96px/格), 供全界面滚动与远端终端滚轮换算共用.
+#[cfg(windows)]
+pub(crate) const WINDOWS_WHEEL_LINE_PX: f32 = 32.0;
 
 struct DropBatch {
     paths: Vec<PathBuf>,
@@ -27,6 +30,8 @@ struct DropBatch {
 pub(crate) fn install(c_ui: &AppWindow) {
     #[cfg(target_os = "macos")]
     disable_app_nap();
+    #[cfg(windows)]
+    c_ui.set_wheel_notch(windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX);
     // 小屏或高缩放时默认窗口可能比屏幕还大 (标题栏或底部落在屏幕外): 窗口创建后发现放不下就最大化, 正好占满工作区.
     // 高度给任务栏、菜单栏约留出屏幕的 1/12.
     let z_weak = c_ui.as_weak();
@@ -104,6 +109,32 @@ pub(crate) fn install(c_ui: &AppWindow) {
                 }
                 // 事件继续向下传递, 右键点击文件列表时关闭面板的同时仍立即弹出右键菜单.
                 return EventResult::Propagate;
+            }
+            // Windows: winit 忽略系统滚轮行数且 Slint 对无 phase 的 Moved 强套 180ms 减速动画, 导致全界面发黏并在终端翻历史时连续触发多帧重绘;
+            // 改为读取系统 SPI_GETWHEELSCROLLLINES 并以 PointerScrolled 即时单帧滚动, macOS 触控板原生平滑惯性不受影响.
+            #[cfg(windows)]
+            winit::event::WindowEvent::MouseWheel { delta: l_delta, .. } => {
+                let Some((l_x, l_y)) = z_cursor
+                    .get()
+                    .or_else(|| c_window.with_winit_window(drop_position).flatten())
+                else {
+                    return EventResult::Propagate;
+                };
+                let l_notch_px = windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX;
+                if let Some(l_ui) = z_weak.upgrade()
+                    && (l_ui.get_wheel_notch() - l_notch_px).abs() > 0.5
+                {
+                    l_ui.set_wheel_notch(l_notch_px);
+                }
+                let (l_dx, l_dy) = windows_wheel_delta(*l_delta, c_window.scale_factor() as f64, l_notch_px);
+                if l_dx != 0.0 || l_dy != 0.0 {
+                    c_window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                        position: slint::LogicalPosition::new(l_x, l_y),
+                        delta_x: l_dx,
+                        delta_y: l_dy,
+                    });
+                }
+                return EventResult::PreventDefault;
             }
             _ => {}
         }
@@ -405,6 +436,53 @@ fn drop_position(c_window: &winit::window::Window) -> Option<(f32, f32)> {
 }
 
 #[cfg(target_os = "windows")]
+fn normalize_windows_wheel_lines(c_ok: bool, c_lines: u32) -> u32 {
+    if !c_ok || c_lines == 0 {
+        3
+    } else if c_lines == u32::MAX {
+        // Windows "一次滚动一屏" (WHEEL_PAGESCROLL): 映射为适度页步进.
+        12
+    } else {
+        c_lines.clamp(1, 20)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wheel_scroll_lines() -> u32 {
+    use std::ffi::c_void;
+    const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(
+            c_action: u32,
+            c_param: u32,
+            c_out: *mut c_void,
+            c_flags: u32,
+        ) -> i32;
+    }
+    let mut z_lines = 3u32;
+    let z_ok = unsafe {
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut z_lines).cast(), 0) != 0
+    };
+    normalize_windows_wheel_lines(z_ok, z_lines)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wheel_delta(
+    c_delta: winit::event::MouseScrollDelta,
+    c_scale_factor: f64,
+    c_notch_px: f32,
+) -> (f32, f32) {
+    match c_delta {
+        winit::event::MouseScrollDelta::LineDelta(lx, ly) => (lx * c_notch_px, ly * c_notch_px),
+        winit::event::MouseScrollDelta::PixelDelta(l_d) => {
+            let l_d = l_d.to_logical::<f32>(c_scale_factor);
+            (l_d.x, l_d.y)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn drop_position(c_window: &winit::window::Window) -> Option<(f32, f32)> {
     use std::ffi::c_void;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -490,4 +568,38 @@ fn disable_app_nap() {
             }
         }
     });
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_wheel_lines_and_delta_conversion() {
+        assert_eq!(normalize_windows_wheel_lines(false, 0), 3);
+        assert_eq!(normalize_windows_wheel_lines(true, 0), 3);
+        assert_eq!(normalize_windows_wheel_lines(true, 1), 1);
+        assert_eq!(normalize_windows_wheel_lines(true, 3), 3);
+        assert_eq!(normalize_windows_wheel_lines(true, 6), 6);
+        assert_eq!(normalize_windows_wheel_lines(true, 50), 20);
+        assert_eq!(normalize_windows_wheel_lines(true, u32::MAX), 12);
+
+        let z_notch = 3.0 * WINDOWS_WHEEL_LINE_PX;
+        assert_eq!(
+            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, 1.0), 1.5, z_notch),
+            (0.0, 96.0)
+        );
+        assert_eq!(
+            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, -0.25), 1.5, z_notch),
+            (0.0, -24.0)
+        );
+        assert_eq!(
+            windows_wheel_delta(
+                winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(15.0, -30.0)),
+                1.5,
+                z_notch,
+            ),
+            (10.0, -20.0)
+        );
+    }
 }

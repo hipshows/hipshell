@@ -7648,4 +7648,98 @@ pub(crate) mod tests {
         assert!(z_ui.get_selected_terminal_text().is_empty());
         assert!(SELECTION_SPANS_BASELINE.with_borrow(Option::is_none));
     }
+
+    #[test]
+    fn terminal_wheel_steps_per_mode_and_resets_on_reverse() {
+        let (z_ui, z_window) = init_test_window(1200, 760);
+        z_ui.set_is_macos(false);
+        z_ui.set_active_session("s1".into());
+        z_ui.set_active_session_empty(false);
+        z_ui.set_active_state(2);
+        z_ui.set_active_connected(true);
+        z_ui.set_terminal_display_rows(40);
+        z_ui.set_terminal_display_cols(120);
+        z_ui.set_wheel_notch(96.0);
+
+        let z_recorded = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let z_sink = z_recorded.clone();
+        z_ui.on_terminal_wheel(move |c_lines, _, _, _| {
+            z_sink.borrow_mut().push(c_lines);
+            true
+        });
+
+        let mut z_buf = vec![slint::platform::software_renderer::Rgb565Pixel(0); 1200 * 760];
+        let mut z_render = || {
+            slint::platform::update_timers_and_animations();
+            z_window.draw_if_needed(|renderer| {
+                renderer.render(&mut z_buf, 1200);
+            });
+        };
+        z_render();
+
+        let z_pos = slint::LogicalPosition::new(300.0, 200.0);
+        let z_scroll = |c_dy: f32| {
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: z_pos,
+                delta_x: 0.0,
+                delta_y: c_dy,
+            });
+        };
+
+        // 1) 远端鼠标上报模式 (tmux): 单格 96px 精确发 1 次事件, 触控板细小增量累计满 1 格再发, 反向时立即清零残留.
+        z_ui.set_mouse_mode(2);
+        z_ui.set_mouse_tracking(3);
+        z_ui.set_alternate_screen(true);
+        z_scroll(96.0);
+        z_scroll(-96.0);
+        z_scroll(40.0);
+        z_scroll(40.0);
+        z_scroll(40.0); // 累计 120 -> 发 +1, 留 +24
+        z_scroll(-96.0); // 反向清零 +24, 立即发 -1
+        assert_eq!(*z_recorded.borrow(), vec![1, -1, 1, -1]);
+
+        // 2) 备用屏无鼠标上报 (less/man): Windows 按每系统行 32px 发送 3 行方向键.
+        z_recorded.borrow_mut().clear();
+        z_ui.set_mouse_mode(0);
+        z_ui.set_mouse_tracking(0);
+        z_scroll(96.0);
+        z_scroll(-96.0);
+        assert_eq!(*z_recorded.borrow(), vec![3, -3]);
+
+        // 3) macOS 鼠标上报模式按默认 60px/格发 1 次事件.
+        z_recorded.borrow_mut().clear();
+        z_ui.set_is_macos(true);
+        z_ui.set_wheel_notch(60.0);
+        z_ui.set_mouse_mode(2);
+        z_ui.set_mouse_tracking(3);
+        z_scroll(60.0);
+        assert_eq!(*z_recorded.borrow(), vec![1]);
+
+        // 4) 本地列表收到 PointerScrolled (Windows 接管路径) 立即单帧滚动到位, 不依赖 180ms 动画推进.
+        z_ui.set_is_macos(false);
+        z_ui.set_remote_ready(true);
+        z_ui.set_bottom_page(0);
+        z_ui.set_bottom_collapsed(false);
+        z_ui.set_bottom_height(240.0);
+        let z_files = (0..40)
+            .map(|i| FileRow {
+                name: format!("file_{i:02}.log").into(),
+                path: format!("/tmp/file_{i:02}.log").into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        z_ui.set_files(ModelRc::new(VecModel::from(z_files)));
+        z_ui.set_file_scroll_y(0.0);
+        z_render();
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(600.0, 650.0),
+            delta_x: 0.0,
+            delta_y: -96.0,
+        });
+        assert!(
+            (z_ui.get_file_scroll_y() + 96.0).abs() < 1.0,
+            "文件列表未即时滚动到位: {}",
+            z_ui.get_file_scroll_y()
+        );
+    }
 }

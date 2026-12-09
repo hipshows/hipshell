@@ -1,5 +1,5 @@
 @echo off
-rem HiPShell Windows 编译与打包: 生成 dist\HiPShell-Ver.x.y.z-windows-x64\hipssh.exe 及同名 zip.
+rem HiPShell Windows 编译与打包: 生成 dist\HiPShell-Ver.x.y.z-windows-x64\hipshell.exe 及同名 zip.
 rem 资源管理器双击运行结束会自动停屏; 在终端或 CI 中执行不会阻塞.
 chcp 65001 >nul
 setlocal
@@ -64,9 +64,9 @@ if errorlevel 1 (
     set "EXIT_CODE=1"
     goto :finish
 )
-copy /y "target\release\hipssh.exe" "dist\%NAME%\hipssh.exe" >nul
+copy /y "target\release\hipshell.exe" "dist\%NAME%\hipshell.exe" >nul
 if errorlevel 1 (
-    echo 复制 target\release\hipssh.exe 失败.
+    echo 复制 target\release\hipshell.exe 失败.
     set "EXIT_CODE=1"
     goto :finish
 )
@@ -78,7 +78,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo 已生成 dist\%NAME%\hipssh.exe 与 dist\%NAME%.zip
+echo 已生成 dist\%NAME%\hipshell.exe 与 dist\%NAME%.zip
 
 :finish
 if not defined CI if /i not "%~1"=="--no-pause" (

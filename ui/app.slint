@@ -124,7 +124,8 @@ component Icon inherits Image {
         : root.index == 13 ? @image-url("icons/settings.svg")
         : root.index == 14 ? @image-url("icons/eye.svg")
         : root.index == 15 ? @image-url("icons/eye-off.svg")
-        : root.index == 16 ? @image-url("icons/loader.svg") : @image-url("icons/file.svg");
+        : root.index == 16 ? @image-url("icons/loader.svg")
+        : root.index == 17 ? @image-url("icons/plus.svg") : @image-url("icons/file.svg");
     width: 16px; height: 16px;
     colorize: Theme.secondary;
 }
@@ -1877,6 +1878,8 @@ export component AppWindow inherits Window {
     in-out property <int> mouse-mode;
     // 0 关闭, 1 仅按下, 2 按下和释放, 3 含拖动, 4 含无按钮移动.
     in-out property <int> mouse-tracking;
+    // 单格鼠标滚轮对应的逻辑像素 (Windows 按系统滚轮行数同步; macOS 沿用 winit 60px/格).
+    in-out property <length> wheel-notch: 60px;
     private property <length> wheel-rest;
     in-out property <string> terminal-font: "Menlo";
     in property <int> terminal-display-cols;
@@ -2362,8 +2365,8 @@ export component AppWindow inherits Window {
                 AppButton {
                     x: tab-area.overflowing ? tab-area.width - 34px : root.sessions.length == 0 ? 0px : tab-row.preferred-width + 6px;
                     // 与顶栏其他按钮同高 (30px), 在 32px 的标签行中居中.
-                    y: 1px; width: 34px; height: 30px;
-                    text: "+"; accessible-name: I18n.t("新建标签", "New tab"); font-size: 14px;
+                    y: 1px; width: 34px; height: 30px; horizontal-padding: 0px;
+                    text: I18n.t("新建标签", "New tab"); icon: 17;
                     clicked => { root.action("new_tab", ""); }
                 }
             }
@@ -2599,6 +2602,7 @@ export component AppWindow inherits Window {
                         changed reporting => {
                             if !self.reporting { self.remote-button = -1; }
                             self.last-row = -1;
+                            root.wheel-rest = 0px;
                         }
                         pointer-event(event) => {
                             let z_button = event.button == PointerEventButton.left ? 0 : event.button == PointerEventButton.middle ? 1 : event.button == PointerEventButton.right ? 2 : -1;
@@ -2669,10 +2673,18 @@ export component AppWindow inherits Window {
                                 root.wheel-rest = 0px;
                                 return reject;
                             }
-                            // 触控板的细小增量累计满一行才发送; 正值为向上滚.
+                            // 远端开启鼠标上报 (tmux、vim 等) 按单格滚轮发 1 次事件, 由远端控制步进;
+                            // 未开启鼠标上报的全屏程序 (less、man) 按行发方向键 (Windows 对齐每系统行 32px, macOS 按行高累计).
+                            let z_step = root.mouse-mode != 0
+                                ? max(1px, root.wheel-notch)
+                                : (root.is-macos ? max(1px, root.cell-height) : 32px);
+                            if (event.delta-y > 0 && root.wheel-rest < 0) || (event.delta-y < 0 && root.wheel-rest > 0) {
+                                root.wheel-rest = 0px;
+                            }
+                            // 触控板的细小增量累计满一步才发送; 正值为向上滚.
                             root.wheel-rest += event.delta-y;
-                            let z_lines = root.wheel-rest > 0 ? floor(root.wheel-rest / root.cell-height) : -floor(-root.wheel-rest / root.cell-height);
-                            root.wheel-rest -= z_lines * root.cell-height;
+                            let z_lines = root.wheel-rest > 0 ? floor(root.wheel-rest / z_step) : -floor(-root.wheel-rest / z_step);
+                            root.wheel-rest -= z_lines * z_step;
                             if z_lines == 0 { return accept; }
                             let z_control = root.is-macos ? event.modifiers.meta : event.modifiers.control;
                             let z_modifiers = (event.modifiers.alt ? 8 : 0) + (z_control ? 16 : 0);

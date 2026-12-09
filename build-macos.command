@@ -72,14 +72,14 @@ fi
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 
 if [ -n "$task_target" ]; then
-    task_bin="target/$task_target/release/hipssh"
+    task_bin="target/$task_target/release/hipshell"
     case "$task_target" in
         aarch64-apple-darwin) task_arch=arm64 ;;
         x86_64-apple-darwin) task_arch=x86_64 ;;
         *) task_arch=${task_target%%-*} ;;
     esac
 else
-    task_bin="target/release/hipssh"
+    task_bin="target/release/hipshell"
     task_arch=$(uname -m)
 fi
 
@@ -107,10 +107,10 @@ assemble_bundle() {
     cp packaging/macos/Info.plist "$task_bundle/Contents/Info.plist"
     cp assets/HiPShell.icns "$task_bundle/Contents/Resources/HiPShell.icns"
     # 原子替换可执行文件, 独立副本避免应用包签名改写 Cargo 产物.
-    task_executable=$(mktemp "$task_bundle/Contents/MacOS/.hipssh.XXXXXX")
+    task_executable=$(mktemp "$task_bundle/Contents/MacOS/.hipshell.XXXXXX")
     trap 'rm -f "$task_executable"' 0
     cp -p "$task_bin" "$task_executable"
-    mv -f "$task_executable" "$task_bundle/Contents/MacOS/hipssh"
+    mv -f "$task_executable" "$task_bundle/Contents/MacOS/hipshell"
     trap - 0
     codesign --force --sign - --timestamp=none "$task_bundle"
     codesign --verify --strict "$task_bundle"
@@ -240,7 +240,7 @@ fi
 
 # 检查已有应用包进程 (含 --serve 等带参实例; MCP 由主进程提供, 没有其他常驻进程).
 gui_running() {
-    pgrep -f '.*/HiPShell\.app/Contents/MacOS/hipssh($| )' >/dev/null 2>&1
+    pgrep -f '.*/HiPShell\.app/Contents/MacOS/hipshell($| )' >/dev/null 2>&1
 }
 if gui_running; then
     printf '%s\n' '请先关闭 HiPShell 窗口, 再更新启动.' >&2

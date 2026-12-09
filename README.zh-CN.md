@@ -62,9 +62,9 @@
 
 | 平台 | 安装包 | 说明 |
 |---|---|---|
-| **macOS (Apple Silicon)** | `HiPShell-Ver.<x.y>-macos-arm64.dmg` | 适用于 M 系列芯片，要求 macOS 11.0+ |
-| **macOS (Intel)** | `HiPShell-Ver.<x.y>-macos-x86_64.dmg` | 适用于 Intel 芯片，要求 macOS 11.0+ |
-| **Windows (x64)** | `HiPShell-Ver.<x.y>-windows-x64.zip` | 免安装绿色版，解压到任意用户可写目录后运行 `hipssh.exe` |
+| **macOS (Apple Silicon)** | `HiPShell-Ver.<x.y.z>-macos-arm64.dmg` | 适用于 M 系列芯片，要求 macOS 11.0+ |
+| **macOS (Intel)** | `HiPShell-Ver.<x.y.z>-macos-x86_64.dmg` | 适用于 Intel 芯片，要求 macOS 11.0+ |
+| **Windows (x64)** | `HiPShell-Ver.<x.y.z>-windows-x64.zip` | 免安装绿色版，解压到任意用户可写目录后运行 `hipshell.exe` |
 
 > [!IMPORTANT]
 > **macOS 首次打开提示“无法验证 / 未打开 HiPShell.app”**：
@@ -75,7 +75,7 @@
 >    xattr -cr /Applications/HiPShell.app
 >    ```
 
-Windows 免安装版配置保存在 `hipssh.exe` 同级的 `config\` 目录，请勿直接放在 `C:\Program Files` 等普通用户无写权限的位置。
+Windows 免安装版配置保存在 `hipshell.exe` 同级的 `config\` 目录，请勿直接放在 `C:\Program Files` 等普通用户无写权限的位置。
 
 ## 接入 MCP
 
@@ -99,7 +99,7 @@ Claude Code 可通过命令行直接添加：
 claude mcp add --transport http --scope user hipshell http://127.0.0.1:7391/mcp
 ```
 
-如需无界面仅运行 MCP 服务，使用 `hipssh --serve`。
+如需无界面仅运行 MCP 服务，使用 `hipshell --serve`。
 
 ### 内置 MCP 工具
 
@@ -123,8 +123,8 @@ claude mcp add --transport http --scope user hipshell http://127.0.0.1:7391/mcp
 
 仓库根目录为两个平台各提供一份可直接双击运行的打包脚本，产物统一输出到 `dist/`：
 
-- **Windows**：双击 `build-windows.bat`（或在终端运行 `.\build-windows.bat`），生成 `dist\HiPShell-Ver.<x.y>-windows-x64\hipssh.exe` 与同名 `.zip`。
-- **macOS**：双击 `build-macos.command`（或在终端运行 `./build-macos.command`），生成 `dist/HiPShell-Ver.<x.y>-macos-<架构>.dmg`；若下载源码压缩包导致失去执行权限，先执行一次 `chmod +x build-macos.command`。
+- **Windows**：双击 `build-windows.bat`（或在终端运行 `.\build-windows.bat`），生成 `dist\HiPShell-Ver.<x.y.z>-windows-x64\hipshell.exe` 与同名 `.zip`。
+- **macOS**：双击 `build-macos.command`（或在终端运行 `./build-macos.command`），生成 `dist/HiPShell-Ver.<x.y.z>-macos-<架构>.dmg`；若下载源码压缩包导致失去执行权限，先执行一次 `chmod +x build-macos.command`。
 
 macOS 脚本支持额外参数：
 
@@ -162,7 +162,7 @@ Windows 桌面版使用 Slint `renderer-skia`（改善小字号清晰度，无�
 | `skia-bindings` 提示缺少 LLVM / `clang-cl` / Python | 预编译库下载失败回退到了源码编译；配好代理、删除 `target\` 后重新编译，**不要手动安装 LLVM**。 |
 | `link.exe not found` 或找不到 MSVC | 安装 Visual Studio 生成工具的 **“使用 C++ 的桌面开发”** 工作负载后重开终端。 |
 | 找不到 `rc.exe` 或嵌入图标失败 | 缺少 Windows 10/11 SDK；在 Visual Studio Installer 中补装或在 Developer PowerShell 中编译。 |
-| 启动提示无法创建配置目录 | `hipssh.exe` 所在目录不可写，将其移至用户可写目录（如 `D:\HiPShell\`）。 |
+| 启动提示无法创建配置目录 | `hipshell.exe` 所在目录不可写，将其移至用户可写目录（如 `D:\HiPShell\`）。 |
 | 杀毒软件拦截本地编译产物 | 本地未签名可执行文件的常见误报，核实后加入信任目录。 |
 
 </details>
@@ -189,7 +189,7 @@ Windows 桌面版使用 Slint `renderer-skia`（改善小字号清晰度，无�
 ## 数据位置与安全
 
 - **macOS**：`~/Library/Application Support/HiPShell`
-- **Windows**：`hipssh.exe` 同级的 `config\` 目录
+- **Windows**：`hipshell.exe` 同级的 `config\` 目录
 
 保存的密码采用与 FinalShell 兼容的可逆加密格式，请妥善保管上述数据目录，避免上传至公开仓库或网盘。
 

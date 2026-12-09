@@ -1,11 +1,15 @@
 [package]
 name = "hipssh"
-version = "1.9.1"
+version = "1.9.2"
 authors = ["HiPsHoW"]
 edition = "2024"
 rust-version = "1.95"
 description = "GUI 与 MCP 共用后台的轻量 SSH 客户端"
 license = "MIT"
+
+[[bin]]
+name = "hipshell"
+path = "src/main.rs"
 
 [features]
 default = ["desktop"]
@@ -20,7 +24,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 md5 = "0.8"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
-russh-sftp = "3.0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "signal"] }

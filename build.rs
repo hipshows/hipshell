@@ -20,7 +20,7 @@ fn main() {
             .set("FileDescription", "HiPShell")
             .set("CompanyName", "HiPsHoW")
             .set("LegalCopyright", "© 2026 HiPsHoW")
-            .set("OriginalFilename", "hipssh.exe")
+            .set("OriginalFilename", "hipshell.exe")
             // 启用通用控件 6.0 (rfd 自定义按钮依赖)、长路径支持与每显示器高 DPI 感知.
             .set_manifest(
                 r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">

@@ -62,9 +62,9 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/hipshows/hi
 
 | Platform | Package | Notes |
 |---|---|---|
-| **macOS (Apple Silicon)** | `HiPShell-Ver.<x.y>-macos-arm64.dmg` | For M-series Macs, macOS 11.0+ |
-| **macOS (Intel)** | `HiPShell-Ver.<x.y>-macos-x86_64.dmg` | For Intel Macs, macOS 11.0+ |
-| **Windows (x64)** | `HiPShell-Ver.<x.y>-windows-x64.zip` | Portable build; extract to any user-writable folder and run `hipssh.exe` |
+| **macOS (Apple Silicon)** | `HiPShell-Ver.<x.y.z>-macos-arm64.dmg` | For M-series Macs, macOS 11.0+ |
+| **macOS (Intel)** | `HiPShell-Ver.<x.y.z>-macos-x86_64.dmg` | For Intel Macs, macOS 11.0+ |
+| **Windows (x64)** | `HiPShell-Ver.<x.y.z>-windows-x64.zip` | Portable build; extract to any user-writable folder and run `hipshell.exe` |
 
 > [!IMPORTANT]
 > **macOS first-launch warning ("Apple could not verify HiPShell.app")**:
@@ -75,7 +75,7 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/hipshows/hi
 >    xattr -cr /Applications/HiPShell.app
 >    ```
 
-Windows portable builds store config files in a sibling `config\` folder next to `hipssh.exe`; avoid read-only directories like `C:\Program Files`.
+Windows portable builds store config files in a sibling `config\` folder next to `hipshell.exe`; avoid read-only directories like `C:\Program Files`.
 
 ## MCP Setup
 
@@ -99,7 +99,7 @@ For Claude Code:
 claude mcp add --transport http --scope user hipshell http://127.0.0.1:7391/mcp
 ```
 
-To run the MCP server headless without a window, launch `hipssh --serve`.
+To run the MCP server headless without a window, launch `hipshell --serve`.
 
 ### Available MCP Tools
 
@@ -123,8 +123,8 @@ To run the MCP server headless without a window, launch `hipssh --serve`.
 
 The repository root includes one double-clickable packaging script per platform, both writing to `dist/`:
 
-- **Windows**: Double-click `build-windows.bat` (or run `.\build-windows.bat`) to build `dist\HiPShell-Ver.<x.y>-windows-x64\hipssh.exe` and `dist\HiPShell-Ver.<x.y>-windows-x64.zip`.
-- **macOS**: Double-click `build-macos.command` (or run `./build-macos.command`) to build `dist/HiPShell-Ver.<x.y>-macos-<arch>.dmg`. If a source zip stripped execute permissions, run `chmod +x build-macos.command` once.
+- **Windows**: Double-click `build-windows.bat` (or run `.\build-windows.bat`) to build `dist\HiPShell-Ver.<x.y.z>-windows-x64\hipshell.exe` and `dist\HiPShell-Ver.<x.y.z>-windows-x64.zip`.
+- **macOS**: Double-click `build-macos.command` (or run `./build-macos.command`) to build `dist/HiPShell-Ver.<x.y.z>-macos-<arch>.dmg`. If a source zip stripped execute permissions, run `chmod +x build-macos.command` once.
 
 Additional macOS script arguments:
 
@@ -162,8 +162,8 @@ If GitHub or crates.io is slow or blocked, configure a proxy before running `.\b
 | `skia-bindings` reports missing LLVM / `clang-cl` / Python | Prebuilt download failed and fell back to building from source. Configure your proxy, delete `target\`, and rebuild—**do not install LLVM manually**. |
 | `link.exe not found` or MSVC missing | Install the **"Desktop development with C++"** workload in Visual Studio Build Tools, then open a new terminal. |
 | `rc.exe` not found or icon embedding fails | Install Windows 10/11 SDK in Visual Studio Installer or build from Developer PowerShell for VS. |
-| Cannot create config directory on launch | Move `hipssh.exe` to a user-writable directory (e.g. `D:\HiPShell\`). |
-| Antivirus flags locally built `hipssh.exe` | Common false positive for unsigned local binaries; whitelist the folder after verifying. |
+| Cannot create config directory on launch | Move `hipshell.exe` to a user-writable directory (e.g. `D:\HiPShell\`). |
+| Antivirus flags locally built `hipshell.exe` | Common false positive for unsigned local binaries; whitelist the folder after verifying. |
 
 </details>
 
@@ -189,7 +189,7 @@ The repository includes [.github/workflows/release.yml](.github/workflows/releas
 ## Data Directory & Security
 
 - **macOS**: `~/Library/Application Support/HiPShell`
-- **Windows**: `config\` next to `hipssh.exe`
+- **Windows**: `config\` next to `hipshell.exe`
 
 Saved passwords use FinalShell-compatible reversible encryption. Keep this directory private and never commit it to public repositories.
 

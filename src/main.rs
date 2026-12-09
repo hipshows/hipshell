@@ -91,7 +91,7 @@ fn run() -> Result<()> {
         }
         CliAction::Help => {
             println!(
-                "HiPShell\n  hipssh [--import <文件或目录> [--allow-mcp]]\n  hipssh --serve    无界面运行, 只提供 MCP (HTTP 方式)"
+                "HiPShell\n  hipshell [--import <文件或目录> [--allow-mcp]]\n  hipshell --serve    无界面运行, 只提供 MCP (HTTP 方式)"
             );
             return Ok(());
         }

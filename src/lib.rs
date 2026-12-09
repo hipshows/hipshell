@@ -5,6 +5,7 @@ pub mod finalshell;
 pub mod i18n;
 pub mod mcp;
 pub mod model;
+pub mod transfer;
 #[cfg(feature = "desktop")]
 mod fonts;
 #[cfg(feature = "desktop")]
