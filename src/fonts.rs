@@ -116,7 +116,19 @@ fn system_tool(c_name: &str) -> PathBuf {
     }
 }
 
-#[cfg(not(windows))]
+// macOS 优先调用系统内置的 /usr/bin/curl 与 /usr/bin/tar (bsdtar 支持直接解压 zip),
+// 避免终端启动时 PATH 中 Homebrew gnu-tar (gnubin/tar) 排在前面导致解压 zip 失败.
+#[cfg(target_os = "macos")]
+fn system_tool(c_name: &str) -> PathBuf {
+    let z_candidate = Path::new("/usr/bin").join(c_name);
+    if z_candidate.is_file() {
+        z_candidate
+    } else {
+        PathBuf::from(c_name)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn system_tool(c_name: &str) -> PathBuf {
     PathBuf::from(c_name)
 }

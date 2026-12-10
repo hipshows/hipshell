@@ -112,6 +112,8 @@ assemble_bundle() {
     cp -p "$task_bin" "$task_executable"
     mv -f "$task_executable" "$task_bundle/Contents/MacOS/hipshell"
     trap - 0
+    # 清理旧版 (v1.9.1 及之前) 遗留的 hipssh 可执行文件, 避免残余 Mach-O 破坏严格签名校验.
+    rm -f "$task_bundle/Contents/MacOS/hipssh"
     codesign --force --sign - --timestamp=none "$task_bundle"
     codesign --verify --strict "$task_bundle"
 }
@@ -155,6 +157,41 @@ EOF
     ln -s /Applications "$task_dest"
 }
 
+# CI 托管机上 Spotlight / diskarbitrationd 偶发占用导致 hdiutil 报 Resource busy, 做有限次退避重试.
+retry_hdiutil() {
+    task_attempt=1
+    while [ "$task_attempt" -le 5 ]; do
+        if hdiutil "$@"; then
+            return 0
+        fi
+        if [ "$task_attempt" -eq 5 ]; then
+            return 1
+        fi
+        sleep "$task_attempt"
+        task_attempt=$((task_attempt + 1))
+    done
+}
+
+# 卸载指定挂载点 (退避重试, 后期升级 -force 兜底), 确保不残留同名卷导致次包漂移到 "HiPShell 1".
+detach_volume() {
+    task_mp=$1
+    task_attempt=1
+    while [ -d "$task_mp" ] && [ "$task_attempt" -le 5 ]; do
+        if [ "$task_attempt" -le 2 ]; then
+            if hdiutil detach -quiet "$task_mp" >/dev/null 2>&1; then
+                return 0
+            fi
+        else
+            if hdiutil detach -quiet -force "$task_mp" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        sleep "$task_attempt"
+        task_attempt=$((task_attempt + 1))
+    done
+    [ ! -d "$task_mp" ]
+}
+
 if [ "$task_mode" != install ]; then
     build_release
     # 对外版本取 Cargo.toml [package] 完整版本号, 如 Ver.1.9.1.
@@ -183,17 +220,52 @@ if [ "$task_mode" != install ]; then
     # 先做可写镜像, 挂载后放入窗口布局 (背景、图标位置), 再压缩为只读 dmg.
     # 卷名固定为 HiPShell (不带版本): 布局里的背景图按卷名和路径引用, 换版本也能沿用同一份布局模板.
     task_volume="HiPShell"
+    task_mount="/Volumes/$task_volume"
     task_rw="dist/$task_name-rw.dmg"
     task_layout=packaging/macos/dmg-layout.dsstore
-    hdiutil create -quiet -volname "$task_volume" -srcfolder "$task_stage" -ov -format UDRW "$task_rw"
+    task_mounted=0
+    cleanup_dmg() {
+        if [ "$task_mounted" -eq 1 ] && [ -d "$task_mount" ]; then
+            detach_volume "$task_mount" || true
+        fi
+        rm -rf "$task_stage" "$task_rw"
+    }
+    trap cleanup_dmg 0
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    retry_hdiutil create -quiet -volname "$task_volume" -srcfolder "$task_stage" -ov -format UDRW "$task_rw"
     rm -rf "$task_stage"
-    # 同名卷已挂载时会挂到别的路径, 先卸载.
-    [ -d "/Volumes/$task_volume" ] && hdiutil detach -quiet "/Volumes/$task_volume"
-    hdiutil attach -quiet -readwrite -noverify -noautoopen "$task_rw"
-    create_applications_link "/Volumes/$task_volume/应用程序"
+    # 同名卷已挂载时会挂到别的路径 (如 HiPShell 1), 挂载前先彻底卸载.
+    if [ -d "$task_mount" ]; then
+        if ! detach_volume "$task_mount"; then
+            printf '%s\n' "无法卸载已有挂载卷: $task_mount" >&2
+            exit 1
+        fi
+    fi
+    task_attach_out=$(retry_hdiutil attach -readwrite -noverify -noautoopen "$task_rw")
+    task_actual_mount=$(printf '%s\n' "$task_attach_out" | awk -F '\t' '
+        NF >= 3 {
+            p = $3
+            sub(/^[[:space:]]+/, "", p)
+            sub(/[[:space:]]+$/, "", p)
+            if (p != "") {
+                print p
+                exit
+            }
+        }
+    ')
+    if [ "$task_actual_mount" != "$task_mount" ] || [ ! -d "$task_mount" ]; then
+        printf '%s\n' "DMG 挂载点异常: 期望 $task_mount, 实际 ${task_actual_mount:-<空>}" >&2
+        if [ -n "$task_actual_mount" ] && [ -d "$task_actual_mount" ]; then
+            detach_volume "$task_actual_mount" || true
+        fi
+        exit 1
+    fi
+    task_mounted=1
+    create_applications_link "$task_mount/应用程序"
     if [ -f "$task_layout" ]; then
         # 已有布局模板: 直接放入, 不打开 Finder 窗口 (无头 CI 环境也稳定可用).
-        cp "$task_layout" "/Volumes/$task_volume/.DS_Store"
+        cp "$task_layout" "$task_mount/.DS_Store"
     elif [ "$task_is_ci" -eq 1 ]; then
         printf '%s\n' '未找到 packaging/macos/dmg-layout.dsstore, CI 无头环境跳过 Finder 窗口布局设置.' >&2
     else
@@ -227,20 +299,25 @@ end tell
 EOF
         # 等 Finder 把视图设置写入 .DS_Store 再保存.
         sleep 2
-        [ -f "/Volumes/$task_volume/.DS_Store" ] && cp "/Volumes/$task_volume/.DS_Store" "$task_layout"
+        [ -f "$task_mount/.DS_Store" ] && cp "$task_mount/.DS_Store" "$task_layout"
     fi
-    rm -rf "/Volumes/$task_volume/.fseventsd"
+    rm -rf "$task_mount/.fseventsd"
     sync
-    hdiutil detach -quiet "/Volumes/$task_volume" || { sleep 2; hdiutil detach -quiet -force "/Volumes/$task_volume"; }
-    hdiutil convert -quiet "$task_rw" -format UDZO -imagekey zlib-level=9 -ov -o "dist/$task_name.dmg"
+    if ! detach_volume "$task_mount"; then
+        printf '%s\n' "卸载临时挂载卷失败: $task_mount" >&2
+        exit 1
+    fi
+    task_mounted=0
+    retry_hdiutil convert -quiet "$task_rw" -format UDZO -imagekey zlib-level=9 -ov -o "dist/$task_name.dmg"
     rm -f "$task_rw"
+    trap - 0 INT TERM
     printf '%s\n' "已生成 dist/$task_name.dmg"
     exit 0
 fi
 
-# 检查已有应用包进程 (含 --serve 等带参实例; MCP 由主进程提供, 没有其他常驻进程).
+# 检查已有应用包进程 (兼容旧版 hipssh 与新版 hipshell, 含 --serve 等带参实例; MCP 由主进程提供, 没有其他常驻进程).
 gui_running() {
-    pgrep -f '.*/HiPShell\.app/Contents/MacOS/hipshell($| )' >/dev/null 2>&1
+    pgrep -f '.*/HiPShell\.app/Contents/MacOS/(hipshell|hipssh)($| )' >/dev/null 2>&1
 }
 if gui_running; then
     printf '%s\n' '请先关闭 HiPShell 窗口, 再更新启动.' >&2

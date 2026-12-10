@@ -474,6 +474,44 @@ impl ProgressSink {
         self.maybe_emit_throttled();
     }
 
+    /// 回退已累计字节 (用于目录传输内单文件续传起点回退或重置重传, 防止父目录进度重复累加超额).
+    /// 同步重置测速滑窗基线并立即推送非数据定位 (`is_data = false`), 避免无符号下溢或虚假速率峰值.
+    pub fn rewind_bytes(&self, delta: u64) -> u64 {
+        if delta == 0 {
+            return self.done.load(Ordering::Acquire);
+        }
+        let mut cur = self.done.load(Ordering::Acquire);
+        let next = loop {
+            let target = cur.saturating_sub(delta);
+            match self.done.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break target,
+                Err(actual) => cur = actual,
+            }
+        };
+        self.committed.store(false, Ordering::Release);
+        let total = self.total.load(Ordering::Acquire);
+        let now = Instant::now();
+        {
+            let mut speed = self.speed.lock().unwrap_or_else(PoisonError::into_inner);
+            speed.reset_at(now, next);
+        }
+        self.last_emit_ms.store(mono_ms(), Ordering::Release);
+        self.invoke_callback(ProgressUpdate {
+            reported_bytes: clamp_pre_commit_bytes(next, total),
+            actual_bytes: next,
+            total_bytes: total,
+            speed_bytes_per_sec: 0,
+            is_data: false,
+            committed: false,
+        });
+        next
+    }
+
     /// 设置续传初始偏移: 重置测速滑窗起点并立即上报非数据定位 (`is_data = false`), 不产生虚假速率峰值.
     pub fn set_resume_offset(&self, offset: u64) {
         self.committed.store(false, Ordering::Release);
@@ -1081,24 +1119,24 @@ impl TransferReport {
             ));
         }
 
-        // Windows 发送缓冲遥测: 非 Windows 或全为 0 时自动省略, 不刷屏.
+        // Windows 发送缓冲遥测: 非 Windows 或全为 0 时自动省略, 不刷屏 (英文界面由 i18n 映射).
         if self.sndbuf_initial > 0 || self.sndbuf_peak > 0 || self.isb_peak > 0 {
             let mut parts = Vec::with_capacity(3);
             if self.sndbuf_initial > 0 {
-                parts.push(format!("init {}", format_buffer_size(self.sndbuf_initial)));
+                parts.push(format!("初始 {}", format_buffer_size(self.sndbuf_initial)));
             }
             if self.sndbuf_peak > 0 {
-                parts.push(format!("peak {}", format_buffer_size(self.sndbuf_peak)));
+                parts.push(format!("峰值 {}", format_buffer_size(self.sndbuf_peak)));
             }
             if self.isb_peak > 0 {
-                parts.push(format!("ISB peak {}", format_buffer_size(self.isb_peak)));
+                parts.push(format!("ISB 峰值 {}", format_buffer_size(self.isb_peak)));
             }
-            lines.push(format!("TCP SO_SNDBUF: {}", parts.join(" · ")));
+            lines.push(format!("TCP 发送缓冲 (SO_SNDBUF): {}", parts.join(" · ")));
         }
 
-        // 并行上传退回单流原因 (纯 ASCII 前缀保证中英文界面零残留乱码, 原因文本经 i18n 自动兜底翻译).
+        // 并行上传退回单流原因 (统一使用中文基准标签, 英文界面由 i18n 映射).
         if let Some(reason) = &self.parallel_upload_fallback {
-            lines.push(format!("Parallel upload -> 1 stream ({reason})"));
+            lines.push(format!("并行上传降级为单流 ({reason})"));
         }
 
         // 连接池扩容降级行 (命中 i18n.rs:366-374 规则).
@@ -1454,9 +1492,9 @@ mod tests {
         );
         assert_eq!(
             lines[8],
-            "TCP SO_SNDBUF: init 2048 KiB · peak 4096 KiB · ISB peak 3072 KiB"
+            "TCP 发送缓冲 (SO_SNDBUF): 初始 2048 KiB · 峰值 4096 KiB · ISB 峰值 3072 KiB"
         );
-        assert_eq!(lines[9], "Parallel upload -> 1 stream (fstat probe mismatch)");
+        assert_eq!(lines[9], "并行上传降级为单流 (fstat probe mismatch)");
     }
 
     #[test]
@@ -1542,5 +1580,41 @@ mod tests {
         report.record_ack_progress(1_200_000, 1_200_000, Duration::from_millis(400), 4, None);
         assert!(report.milestones.first_acked.is_some());
         assert!(report.milestones.pct_5.is_some());
+    }
+
+    #[test]
+    fn progress_sink_rewind_bytes_clamps_and_emits_non_data_reset() {
+        let updates = Arc::new(Mutex::new(Vec::<ProgressUpdate>::new()));
+        let updates_c = Arc::clone(&updates);
+        let sink = ProgressSink::with_throttle(
+            10_000,
+            Duration::from_millis(0),
+            Arc::new(move |u| {
+                updates_c
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(u);
+            }),
+        );
+        sink.add_bytes(6_000);
+        assert_eq!(sink.done_bytes(), 6_000);
+
+        let after_rewind = sink.rewind_bytes(2_500);
+        assert_eq!(after_rewind, 3_500);
+        assert_eq!(sink.done_bytes(), 3_500);
+        assert_eq!(sink.reported_bytes(), 3_500);
+
+        // 超过当前已累计字节时钳位至 0, 绝不下溢.
+        let clamped = sink.rewind_bytes(99_999);
+        assert_eq!(clamped, 0);
+        assert_eq!(sink.done_bytes(), 0);
+        assert_eq!(sink.reported_bytes(), 0);
+
+        let recorded = updates.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = recorded.last().copied().unwrap();
+        assert!(!last.is_data);
+        assert!(!last.committed);
+        assert_eq!(last.actual_bytes, 0);
+        assert_eq!(last.speed_bytes_per_sec, 0);
     }
 }

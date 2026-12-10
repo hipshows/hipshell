@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
@@ -343,7 +343,7 @@ pub fn run(
         }
     });
     // 关闭窗口先确认, 确认后保存窗口位置大小与面板布局 (下次启动恢复) 再退出.
-    // macOS 用 ⌘Q 退出时不经过关闭事件, 事件循环结束后补存布局.
+    // macOS ⌘Q 同样通过 CloseRequested 走此确认流程; 若经系统直接结束事件循环, 退出后仍兜底补存布局.
     let z_layout_saved = Arc::new(AtomicBool::new(false));
     let (z_exit_runtime, z_exit_backend) = (c_runtime.clone(), c_backend.clone());
     let (z_backend, z_runtime, z_weak, z_saved_flag) = (c_backend.clone(), c_runtime.clone(), z_ui.as_weak(), z_layout_saved.clone());
@@ -806,8 +806,7 @@ pub fn run(
             z_limit,
         );
     });
-    crate::native_drop::install(&z_ui);
-    let (z_input_tx, mut z_input_rx) = tokio::sync::mpsc::channel::<(String, String, (u64, u64))>(256);
+    let (z_input_tx, mut z_input_rx) = tokio::sync::mpsc::channel::<(String, TerminalInputMsg, (u64, u64))>(256);
     // 各标签的输入代次: 重连、断开、开关终端时加一. 输入在界面线程入队时就记下代次, 与代次变更先后一致;
     // 之前排队未发出的输入 (如大段粘贴的剩余部分) 随之作废, 不会进入同一标签 ID 下的新终端.
     let z_input_epochs: InputEpochs = Arc::new(Mutex::new(HashMap::new()));
@@ -816,22 +815,26 @@ pub fn run(
     let z_weak = z_ui.as_weak();
     let z_epochs = z_input_epochs.clone();
     // 输入先进总队列, 再按标签分发到各自的发送任务: 同一标签保持顺序并合并连续键入,
-    // 某个标签发送受阻 (大量粘贴或服务器卡住) 时不影响其他标签. 空数据表示标签已关闭, 结束其发送任务.
+    // 某个标签发送受阻 (大量粘贴或服务器卡住) 时不影响其他标签. Close 消息表示标签已关闭, 结束其发送任务.
     c_runtime.spawn(async move {
-        let mut z_workers: HashMap<String, tokio::sync::mpsc::Sender<(String, (u64, u64))>> = HashMap::new();
-        while let Some((z_session, z_data, z_epoch)) = z_input_rx.recv().await {
+        let mut z_workers: HashMap<String, tokio::sync::mpsc::Sender<(TerminalInputMsg, (u64, u64))>> = HashMap::new();
+        while let Some((z_session, z_msg, z_epoch)) = z_input_rx.recv().await {
             z_workers.retain(|_, c| !c.is_closed());
-            // 代次记录保留 (每个关闭的标签只占几十字节): 删除后会回到 0, 旧代次的剩余输入反而又变得有效.
-            if z_data.is_empty() {
+            if matches!(z_msg, TerminalInputMsg::Close) {
                 z_workers.remove(&z_session);
                 continue;
             }
+            if matches!(&z_msg, TerminalInputMsg::Text(l_s) if l_s.is_empty())
+                || matches!(&z_msg, TerminalInputMsg::RawBytes(l_b) if l_b.is_empty())
+            {
+                continue;
+            }
             let z_worker = z_workers.entry(z_session.clone()).or_insert_with(|| {
-                let (l_tx, l_rx) = tokio::sync::mpsc::channel::<(String, (u64, u64))>(256);
+                let (l_tx, l_rx) = tokio::sync::mpsc::channel::<(TerminalInputMsg, (u64, u64))>(256);
                 tokio::spawn(terminal_input_worker(z_backend.clone(), z_weak.clone(), z_session.clone(), z_epochs.clone(), l_rx));
                 l_tx
             });
-            if z_worker.try_send((z_data, z_epoch)).is_err() {
+            if z_worker.try_send((z_msg, z_epoch)).is_err() {
                 show_notice(z_weak.clone(), NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again").into());
             }
         }
@@ -849,8 +852,8 @@ pub fn run(
             let z_confirm = c_pasted && z_lines > 1 && !z_ui.get_alternate_screen();
             // 发送时按当时的粘贴模式编码 (确认弹窗期间远端可能切换模式).
             let z_encode = move |c_ui: &AppWindow, c_text: String| if c_ui.get_bracketed_paste() && c_pasted {
-                // 去掉内容里的结束标记, 防止粘贴文本提前结束粘贴模式后被当作按键执行.
-                format!("\u{1b}[200~{}\u{1b}[201~", c_text.replace("\u{1b}[201~", ""))
+                // 迭代剥离嵌套的结束标记 (如 \x1b[\x1b[201~201~), 防止粘贴文本提前结束粘贴模式后被当作按键执行.
+                format!("\u{1b}[200~{}\u{1b}[201~", strip_bracketed_paste_end(&c_text))
             } else {
                 c_text
             };
@@ -907,8 +910,8 @@ pub fn run(
     let z_tx = z_input.clone();
     z_ui.on_terminal_wheel(move |c_lines, c_row, c_col, c_modifiers| {
         let Some(z_ui) = z_weak.upgrade() else { return false; };
-        let z_data = terminal_wheel(c_lines, c_row, c_col, c_modifiers, z_ui.get_mouse_mode(), z_ui.get_application_cursor());
-        if !enqueue_input(&z_tx, z_ui.get_active_session().to_string(), z_data, 0) {
+        let z_msg = terminal_wheel_payload(c_lines, c_row, c_col, c_modifiers, z_ui.get_mouse_mode(), z_ui.get_application_cursor());
+        if !enqueue_input_msg(&z_tx, z_ui.get_active_session().to_string(), z_msg, 0) {
             notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
         }
         true
@@ -921,60 +924,34 @@ pub fn run(
         if z_mode == 0 {
             return false;
         }
-        let z_data = terminal_mouse(c_code, c_row, c_col, c_release, z_mode);
-        enqueue_input(&z_tx, z_ui.get_active_session().to_string(), z_data, 0)
+        let z_msg = terminal_mouse_payload(c_code, c_row, c_col, c_release, z_mode);
+        enqueue_input_msg(&z_tx, z_ui.get_active_session().to_string(), z_msg, 0)
     });
     let z_weak = z_ui.as_weak();
     let z_tx = z_input.clone();
     z_ui.on_terminal_key(move |c_text, c_control, c_alt, c_shift, c_meta| {
         let Some(z_ui) = z_weak.upgrade() else {
-            return false;
+            return 0;
         };
-        // Slint 在 macOS 中把 Command 映射为 control, 真正的 Control 映射为 meta.
-        let z_control = if cfg!(target_os = "macos") {
-            c_meta
-        } else {
-            c_control
-        };
-        let z_command = if cfg!(target_os = "macos") {
-            c_control
-        } else {
-            c_meta
-        };
-        let z_data = if z_command {
-            // macOS 终端习惯: ⌘←/→ 行首行尾, ⌘⌫ 删除到行首, ⌘K 清屏; 其余 Command 组合留给界面快捷键.
-            use slint::platform::Key;
-            let z_key = |c_key: Key| c_text == SharedString::from(c_key);
-            if !cfg!(target_os = "macos") || c_alt || z_control {
-                None
-            } else if z_key(Key::LeftArrow) {
-                Some("\u{1}".to_owned())
-            } else if z_key(Key::RightArrow) {
-                Some("\u{5}".to_owned())
-            } else if z_key(Key::Backspace) {
-                Some("\u{15}".to_owned())
-            } else if c_text.eq_ignore_ascii_case("k") {
-                Some("\u{c}".to_owned())
-            } else {
-                None
+        match resolve_terminal_key_action(
+            &c_text,
+            c_control,
+            c_alt,
+            c_shift,
+            c_meta,
+            z_ui.get_application_cursor(),
+            z_ui.get_modified_keys(),
+            cfg!(target_os = "macos"),
+        ) {
+            TerminalKeyAction::Pass => 0,
+            TerminalKeyAction::Swallow => 2,
+            TerminalKeyAction::Send(z_data) => {
+                if !enqueue_input(&z_tx, z_ui.get_active_session().to_string(), z_data, 0) {
+                    notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
+                }
+                1
             }
-        } else {
-            terminal_key(
-                &c_text,
-                z_control,
-                c_alt,
-                c_shift,
-                z_ui.get_application_cursor(),
-                z_ui.get_modified_keys(),
-            )
-        };
-        let Some(z_data) = z_data else {
-            return false;
-        };
-        if !enqueue_input(&z_tx, z_ui.get_active_session().to_string(), z_data, 0) {
-            notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
         }
-        true
     });
     let z_weak = z_ui.as_weak();
     let z_snapshot = z_state.clone();
@@ -1170,7 +1147,7 @@ pub fn run(
         if matches!(c_method.as_str(), "connect_tab" | "reconnect" | "connect_tab_files" | "open_terminal" | "close_terminal" | "disconnect_keep" | "disconnect") {
             *z_action_tx.1.lock().unwrap().entry(z_arg.clone()).or_default() += 1;
             if c_method == "disconnect" {
-                enqueue_input(&z_action_tx, z_arg.clone(), String::new(), 0);
+                enqueue_input_msg(&z_action_tx, z_arg.clone(), TerminalInputMsg::Close, 0);
             }
         }
         if c_method == "show_session" {
@@ -1791,7 +1768,12 @@ pub fn run(
         });
     });
     let z_busy = Arc::new(AtomicBool::new(false));
+    let z_ui_active = Arc::new(AtomicBool::new(true));
     let z_poll_clock = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
+    let z_last_state_rev = Arc::new(AtomicU64::new(u64::MAX));
+    let z_last_task_rev: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+    let z_last_mcp_refresh_ms = Arc::new(AtomicU64::new(0));
+    let z_resize_timer = Rc::new(slint::Timer::default());
     let z_dimensions = Rc::new(RefCell::new((String::new(), 0, 0)));
     // 拖拽窗口/侧栏/底栏时对终端行列变化做 70ms 尾沿防抖, 避免弱网/代理下连续狂发 SIGWINCH.
     let z_pending_resize = Rc::new(RefCell::new(None::<((String, i32, i32), Instant)>));
@@ -1801,57 +1783,181 @@ pub fn run(
     let z_rerun = Arc::new(AtomicBool::new(false));
     let z_wake_backend = c_backend.clone();
     let z_wake_runtime = c_runtime.clone();
+    let z_wake_ui_active = z_ui_active.clone();
+    let z_active_flag = z_ui_active.clone();
+    let z_active_poll_clock = z_poll_clock.clone();
+    let z_active_state_rev = z_last_state_rev.clone();
+    let z_active_last_seen = z_last_seen.clone();
+    let z_active_resize_timer = z_resize_timer.clone();
+    let z_active_backend = c_backend.clone();
+    let z_active_runtime = c_runtime.clone();
+    let z_tick_input = z_input.clone();
     let z_weak = z_ui.as_weak();
-    // 定时器负责状态轮询、尺寸和滚动同步; 终端新输出另由后台通知立即唤醒.
-    // 状态轮询 (会话、任务、监控) 每 500 毫秒一次, 有自己的忙标志: 要读配置并持全局锁, 偶尔较慢时不挡住终端画面刷新.
+    // 定时器负责状态轮询、尺寸和滚动同步 (活跃时 250ms, 最小化暂停); 终端新输出与尺寸防抖另由即时通知/单次定时器唤醒.
+    // 状态轮询 (会话、任务、监控) 每 500 毫秒检查后端轻量版本号, 未变更时零 spawn 零加锁.
     let z_state_busy = Arc::new(AtomicBool::new(false));
     let z_tick = Rc::new(move |c_wake: bool| {
+        if !z_ui_active.load(Ordering::Acquire) {
+            return;
+        }
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
         if z_poll_clock.get().elapsed() >= Duration::from_millis(500) && !z_state_busy.swap(true, Ordering::AcqRel) {
             z_poll_clock.set(Instant::now());
-            let z_generation = z_view_generation.load(Ordering::Relaxed);
+            let l_state_rev = c_backend.state_revision();
+            let l_state_rev_changed = z_last_state_rev.load(Ordering::Acquire) != l_state_rev;
             let z_selected_task = z_ui.get_selected_task().to_string();
-            let (z_backend, z_weak, z_state_busy, z_state, z_answers, z_refresh_runtime, z_view_generation) =
-                (c_backend.clone(), z_weak.clone(), z_state_busy.clone(), z_state.clone(), z_answers.clone(), c_runtime.clone(), z_view_generation.clone());
-            c_runtime.spawn(async move {
-                // 后台调用放进子任务: 万一 panic, 这里仍能释放忙标志.
-                let z_calls = {
-                    let (z_backend, z_selected_task) = (z_backend.clone(), z_selected_task.clone());
-                    tokio::spawn(async move {
-                        let z_new_state = z_backend.call("state", json!({}), Actor::User).await;
-                        let z_task = if z_selected_task.is_empty() {
-                            None
-                        } else {
-                            Some(z_backend.call("get_task", json!({"task_id":z_selected_task}), Actor::User).await)
-                        };
-                        (z_new_state, z_task)
-                    })
+            let l_task_visible = !z_selected_task.is_empty()
+                && z_ui.get_bottom_page() == 2
+                && !z_ui.get_bottom_collapsed();
+            let l_task_meta = l_task_visible
+                .then(|| c_backend.task_output_revision(&z_selected_task))
+                .flatten();
+            let l_need_task = match l_task_meta {
+                Some((l_rev, _)) => z_last_task_rev
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_none_or(|(l_id, l_prev)| l_id != &z_selected_task || *l_prev != l_rev),
+                None => false,
+            };
+            let (l_needs_files, l_day_changed, l_has_pending_refresh) = {
+                let l_cached = z_state.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_active = z_ui.get_active_session();
+                let l_active_connected = array(&l_cached, "sessions").iter().any(|c| {
+                    string(c, "session_id") == l_active.as_str() && string(c, "status") == "connected"
+                });
+                let l_needs_files = if l_active_connected {
+                    z_ui.get_remote_listed_session() != l_active
+                } else {
+                    z_ui.get_remote_ready()
+                        || z_ui.get_files().row_count() > 0
+                        || z_ui.get_directory_tree().row_count() > 0
+                        || !z_ui.get_file_loading_path().is_empty()
+                        || !z_ui.get_tree_loading().is_empty()
+                        || !z_ui.get_remote_listed_session().is_empty()
                 };
-                let Ok((z_new_state, z_task)) = z_calls.await else {
-                    z_state_busy.store(false, Ordering::Release);
-                    return;
-                };
-                let z_busy_fallback = z_state_busy.clone();
-                if slint::invoke_from_event_loop(move || {
-                    // A→B→A 时会话ID仍相同, 也不能应用切换前取到的旧状态; 无论是否应用都要释放忙标志.
-                    if let Some(z_ui) = z_weak.upgrade().filter(|_| z_view_generation.load(Ordering::Relaxed) == z_generation) {
-                        apply_polled_state(&z_ui, z_new_state, &z_state, &z_answers, &z_refresh_runtime, &z_backend);
-                        if let Some(Ok(z_value)) = z_task.filter(|_| z_ui.get_selected_task().as_str() == z_selected_task) {
-                            let z_output = task_output(&z_ui, &z_value);
-                            if z_ui.get_task_output().as_str() != z_output {
-                                z_ui.set_task_output(z_output.into());
+                let l_day_changed = !array(&l_cached, "tasks").is_empty() && LAST_LOCAL_DAY.get() != local_today();
+                let l_pending = PENDING_UPLOAD_REFRESH.with_borrow(|c| !c.is_empty());
+                (l_needs_files, l_day_changed, l_pending)
+            };
+            let l_need_state = l_state_rev_changed || l_needs_files || l_day_changed || l_has_pending_refresh;
+            if !l_need_state && !l_need_task {
+                if let Ok(l_cached) = z_state.try_lock()
+                    && !l_cached.is_null()
+                {
+                    let l_active = z_ui.get_active_session();
+                    if let Some(l_session) = array(&l_cached, "sessions")
+                        .iter()
+                        .find(|c| string(c, "session_id") == l_active.as_str())
+                        && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
+                    {
+                        let (l_text, l_waiting) = format_reconnect_status(l_session);
+                        z_ui.set_active_reconnect_waiting(l_waiting);
+                        z_ui.set_active_reconnect_text(l_text.into());
+                    }
+                    let l_now_ms = unix_now_ms();
+                    if z_ui.get_monitor_expanded()
+                        && mcp_relative_time_due(
+                            &l_cached["mcp_status"],
+                            z_last_mcp_refresh_ms.load(Ordering::Acquire),
+                            l_now_ms,
+                        )
+                    {
+                        z_last_mcp_refresh_ms.store(l_now_ms, Ordering::Release);
+                        apply_mcp_status(&z_ui, &l_cached["mcp_status"]);
+                    }
+                }
+                z_state_busy.store(false, Ordering::Release);
+            } else {
+                let z_generation = z_view_generation.load(Ordering::Relaxed);
+                let l_task_target_rev = l_task_meta.map(|(l_rev, _)| l_rev);
+                let (
+                    z_backend,
+                    z_weak,
+                    z_state_busy,
+                    z_state,
+                    z_answers,
+                    z_refresh_runtime,
+                    z_view_generation,
+                    z_poll_input,
+                    z_state_rev_slot,
+                    z_task_rev_slot,
+                    z_mcp_refresh_slot,
+                ) = (
+                    c_backend.clone(),
+                    z_weak.clone(),
+                    z_state_busy.clone(),
+                    z_state.clone(),
+                    z_answers.clone(),
+                    c_runtime.clone(),
+                    z_view_generation.clone(),
+                    z_tick_input.clone(),
+                    z_last_state_rev.clone(),
+                    z_last_task_rev.clone(),
+                    z_last_mcp_refresh_ms.clone(),
+                );
+                c_runtime.spawn(async move {
+                    // 后台调用放进子任务: 万一 panic, 这里仍能释放忙标志.
+                    let z_calls = {
+                        let (z_backend, z_selected_task) = (z_backend.clone(), z_selected_task.clone());
+                        tokio::spawn(async move {
+                            let z_new_state = if l_need_state {
+                                Some(z_backend.call("state", json!({}), Actor::User).await)
+                            } else {
+                                None
+                            };
+                            let z_task = if l_need_task {
+                                Some(z_backend.call("get_task", json!({"task_id":z_selected_task}), Actor::User).await)
+                            } else {
+                                None
+                            };
+                            (z_new_state, z_task)
+                        })
+                    };
+                    let Ok((z_new_state, z_task)) = z_calls.await else {
+                        z_state_busy.store(false, Ordering::Release);
+                        return;
+                    };
+                    let z_busy_fallback = z_state_busy.clone();
+                    if slint::invoke_from_event_loop(move || {
+                        // A→B→A 时会话ID仍相同, 也不能应用切换前取到的旧状态; 无论是否应用都要释放忙标志.
+                        if let Some(z_ui) = z_weak.upgrade().filter(|_| z_view_generation.load(Ordering::Relaxed) == z_generation) {
+                            if let Some(l_res) = z_new_state {
+                                if l_res.is_ok() {
+                                    z_state_rev_slot.store(l_state_rev, Ordering::Release);
+                                }
+                                apply_polled_state(
+                                    &z_ui,
+                                    l_res,
+                                    &z_state,
+                                    &z_answers,
+                                    &z_refresh_runtime,
+                                    &z_backend,
+                                    &z_poll_input,
+                                    &z_mcp_refresh_slot,
+                                );
+                            }
+                            if let Some(Ok(z_value)) = z_task.filter(|_| z_ui.get_selected_task().as_str() == z_selected_task) {
+                                if let Some(l_rev) = l_task_target_rev {
+                                    *z_task_rev_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        Some((z_selected_task.clone(), l_rev));
+                                }
+                                let z_output = task_output(&z_ui, &z_value);
+                                if z_ui.get_task_output().as_str() != z_output {
+                                    z_ui.set_task_output(z_output.into());
+                                }
                             }
                         }
+                        z_state_busy.store(false, Ordering::Release);
+                    })
+                    .is_err()
+                    {
+                        z_busy_fallback.store(false, Ordering::Release);
                     }
-                    z_state_busy.store(false, Ordering::Release);
-                })
-                .is_err()
-                {
-                    z_busy_fallback.store(false, Ordering::Release);
-                }
-            });
+                });
+            }
         }
         if z_busy.swap(true, Ordering::AcqRel) {
             if c_wake {
@@ -1863,7 +1969,7 @@ pub fn run(
         let z_generation = z_view_generation.load(Ordering::Relaxed);
         let z_empty = z_ui.get_active_session_empty();
         let z_state_code = z_ui.get_active_state();
-        // 未连接/连接中/失败标签停掉 25ms 终端轮询与尺寸同步; 仅文件 (state=3) 仅在后台唤醒或切标签时读一次 (承接"终端打开失败"提示).
+        // 未连接/连接中/失败标签停掉终端轮询与尺寸同步; 仅文件 (state=3) 仅在后台唤醒或切标签时读一次 (承接"终端打开失败"提示).
         let z_no_terminal = matches!(z_state_code, 0 | 1 | 4);
         if z_session.is_empty() || z_empty || z_no_terminal || (z_state_code == 3 && !c_wake) {
             if z_no_terminal {
@@ -1908,6 +2014,12 @@ pub fn run(
                     }
                     _ => {
                         *l_pending = Some((z_size.clone(), Instant::now()));
+                        let l_weak = z_weak.clone();
+                        z_resize_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(75), move || {
+                            if let Some(l_ui) = l_weak.upgrade() {
+                                l_ui.invoke_terminal_refresh();
+                            }
+                        });
                         false
                     }
                 }
@@ -1928,18 +2040,17 @@ pub fn run(
         let z_resize_debouncing = z_pending_resize.borrow().is_some();
         let z_target_rows = z_size.1.clamp(1, 200) as u16;
         let z_target_cols = z_size.2.clamp(1, 400) as u16;
-        // 无漏刷空闲早退: 在 read_terminal_view 前非阻塞读取后端轻量原子元数据, 全部空闲条件吻合时零 spawn 零唤醒直接返回.
+        // 无漏刷空闲早退 (覆盖实底与历史浏览): 在 read_terminal_view 前非阻塞读取后端轻量原子元数据, 吻合时零 spawn 直接返回.
         let z_poll_meta = (z_state_code == 2)
             .then(|| c_backend.terminal_poll_meta(&z_session))
             .flatten();
         let z_seen_key = z_poll_meta.and_then(|l_meta| {
             (!l_meta.sync_active && !l_meta.clipboard_pending).then(|| {
-                (z_session.clone(), l_meta.link, l_meta.meta_seq, z_target_rows, z_target_cols)
+                (z_session.clone(), l_meta.link, l_meta.meta_seq, z_target_rows, z_target_cols, z_scroll)
             })
         });
         if can_skip_idle_terminal_poll(
             z_state_code,
-            z_scroll,
             z_resize,
             z_resize_debouncing,
             z_selection,
@@ -1949,7 +2060,7 @@ pub fn run(
             z_busy.store(false, Ordering::Release);
             return;
         }
-        if z_scroll != 0 || z_resize || z_state_code != 2 {
+        if z_resize || z_state_code != 2 {
             *z_last_seen.lock().unwrap() = None;
         }
         let (z_after_seq, z_read_view) = {
@@ -2058,15 +2169,15 @@ pub fn run(
                                 *z_last_seen.lock().unwrap() = None;
                                 z_rerun.store(true, Ordering::Release);
                             } else if z_state_code == 2
-                                && z_scroll == 0
-                                && !z_events_only
+                                && !z_selection
                                 && !z_resize
                                 && !z_resize_debouncing
-                                && z_view.scroll_offset == 0
-                                && (z_view.rows, z_view.cols) == (z_target_rows, z_target_cols)
                                 && z_ui.get_active_session().as_str() == z_session
-                                && z_ui.get_terminal_scroll_offset() == 0
+                                && z_ui.get_terminal_scroll_offset() == z_scroll
                                 && !z_ui.get_selection_dragging()
+                                && (z_view.unchanged
+                                    || (z_view.scroll_offset as i32 == z_scroll
+                                        && (z_view.rows, z_view.cols) == (z_target_rows, z_target_cols)))
                                 && let Some(l_key) = z_seen_key
                             {
                                 *z_last_seen.lock().unwrap() = Some(l_key);
@@ -2088,15 +2199,38 @@ pub fn run(
             }
         });
     });
-    let z_timer = slint::Timer::default();
+    let z_timer = Rc::new(slint::Timer::default());
     let z_timer_tick = z_tick.clone();
-    z_timer.start(slint::TimerMode::Repeated, Duration::from_millis(25), move || z_timer_tick(false));
+    z_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || z_timer_tick(false));
+    let z_active_timer = z_timer.clone();
+    let z_active_tick = z_tick.clone();
+    crate::native_drop::install(&z_ui, move |c_active| {
+        z_active_flag.store(c_active, Ordering::Release);
+        {
+            let _l_guard = z_active_runtime.enter();
+            z_active_backend.set_ui_active(c_active);
+        }
+        if c_active {
+            let l_tick = z_active_tick.clone();
+            z_active_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || l_tick(false));
+            z_active_poll_clock.set(Instant::now() - Duration::from_secs(1));
+            z_active_state_rev.store(u64::MAX, Ordering::Release);
+            *z_active_last_seen.lock().unwrap() = None;
+            z_active_tick(true);
+        } else {
+            z_active_timer.stop();
+            z_active_resize_timer.stop();
+        }
+    });
     z_ui.on_terminal_refresh(move || z_tick(true));
     let z_weak = z_ui.as_weak();
-    // 交互首包 0ms 即时唤醒; 持续刷屏合并为 16ms (~60 Hz) 上限, 同时由忙标志按实际处理速度限速, 慢机器自动降频.
+    // 交互首包 0ms 即时唤醒; 持续刷屏合并为 16ms (~60 Hz) 上限, 最小化时跳过界面唤醒, 慢机器由忙标志自动降频.
     z_wake_runtime.spawn(async move {
         loop {
             z_wake_backend.terminal_changed.notified().await;
+            if !z_wake_ui_active.load(Ordering::Acquire) {
+                continue;
+            }
             if z_weak.upgrade_in_event_loop(|c_ui| c_ui.invoke_terminal_refresh()).is_err() {
                 break;
             }
@@ -2178,6 +2312,7 @@ fn current_expanded_groups(c_ui: &AppWindow) -> Vec<String> {
 }
 
 // 定时状态结果: 上传完成后让对应会话的文件列表失效; 新连接成功时读取一次目录.
+#[allow(clippy::too_many_arguments)]
 fn apply_polled_state(
     c_ui: &AppWindow,
     c_result: anyhow::Result<Value>,
@@ -2185,6 +2320,8 @@ fn apply_polled_state(
     c_answers: &Arc<Mutex<Vec<String>>>,
     c_runtime: &tokio::runtime::Handle,
     c_backend: &Arc<Backend>,
+    c_input: &InputQueue,
+    c_mcp_refresh_ms: &AtomicU64,
 ) {
     let z_value = match c_result {
         Ok(l_value) => l_value,
@@ -2201,11 +2338,6 @@ fn apply_polled_state(
             return;
         }
     };
-    if c_ui.get_monitor_expanded() {
-        apply_mcp_status(c_ui, &z_value["mcp_status"]);
-    } else {
-        c_ui.set_mcp_running(boolean(&z_value["mcp_status"], "running"));
-    }
     let z_prev = {
         let mut l_old = c_state.lock().unwrap_or_else(PoisonError::into_inner);
         let l_active_connected = array(&z_value, "sessions").iter().any(|c| string(c, "session_id") == c_ui.get_active_session().as_str() && string(c, "status") == "connected");
@@ -2224,13 +2356,34 @@ fn apply_polled_state(
             if let Some(l_session) = array(&z_value, "sessions").iter().find(|c| string(c, "session_id") == l_active.as_str())
                 && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
             {
-                c_ui.set_active_reconnect_text(format_reconnect_text(l_session).into());
+                let (l_text, l_waiting) = format_reconnect_status(l_session);
+                c_ui.set_active_reconnect_waiting(l_waiting);
+                c_ui.set_active_reconnect_text(l_text.into());
+            }
+            let l_now_ms = unix_now_ms();
+            if c_ui.get_monitor_expanded()
+                && mcp_relative_time_due(&z_value["mcp_status"], c_mcp_refresh_ms.load(Ordering::Acquire), l_now_ms)
+            {
+                c_mcp_refresh_ms.store(l_now_ms, Ordering::Release);
+                apply_mcp_status(c_ui, &z_value["mcp_status"]);
             }
             return;
         }
         // 在调用任何界面回调前更新快照并释放锁, 避免同步重入 (如 show_session) 时锁冲突.
         std::mem::replace(&mut *l_old, z_value.clone())
     };
+    let z_mcp_changed = z_prev.is_null() || z_prev.get("mcp_status") != z_value.get("mcp_status");
+    let z_now_ms = unix_now_ms();
+    if c_ui.get_monitor_expanded() {
+        if z_mcp_changed
+            || mcp_relative_time_due(&z_value["mcp_status"], c_mcp_refresh_ms.load(Ordering::Acquire), z_now_ms)
+        {
+            c_mcp_refresh_ms.store(z_now_ms, Ordering::Release);
+            apply_mcp_status(c_ui, &z_value["mcp_status"]);
+        }
+    } else if z_mcp_changed {
+        c_ui.set_mcp_running(boolean(&z_value["mcp_status"], "running"));
+    }
     let z_sessions_changed = z_prev.is_null() || z_prev.get("sessions") != z_value.get("sessions");
     let z_tasks_changed = z_prev.is_null() || z_prev.get("tasks") != z_value.get("tasks");
     let z_prev_sessions: HashMap<&str, &Value> = if z_sessions_changed {
@@ -2246,6 +2399,8 @@ fn apply_polled_state(
             .iter()
             .map(|c| string(c, "session_id"))
             .collect::<Vec<_>>();
+        let z_prev_ids = z_prev_sessions.keys().copied().collect::<Vec<_>>();
+        prune_closed_sessions(&z_prev_ids, &z_session_ids, c_input);
         MANUAL_BROWSE.with_borrow_mut(|c| c.retain(|l| z_session_ids.contains(&l.as_str())));
         SYNC_CWD_SESSIONS.with_borrow_mut(|c| c.retain(|l| z_session_ids.contains(&l.as_str())));
         let z_connected_ids = array(&z_value, "sessions").iter()
@@ -3933,9 +4088,23 @@ fn refresh_language_ui(c_ui: &AppWindow, c_state: &Value, c_answers: &Arc<Mutex<
     let z_status = c_ui.get_status();
     if matches!(z_status.as_str(), "就绪" | "Ready") {
         c_ui.set_status(t("就绪", "Ready").into());
-    } else if !z_status.is_empty() && is_en() {
+    } else if matches!(z_status.as_str(), "正在加载连接..." | "Loading hosts...") {
+        c_ui.set_status(t("正在加载连接...", "Loading hosts...").into());
+    } else if !z_status.is_empty() {
         c_ui.set_status(friendly_error(z_status.as_str()).into());
     }
+    let z_relocalize = |c_text: SharedString| {
+        if c_text.is_empty() {
+            c_text
+        } else {
+            friendly_error(c_text.as_str()).into()
+        }
+    };
+    c_ui.set_file_error(z_relocalize(c_ui.get_file_error()));
+    c_ui.set_file_operation_error(z_relocalize(c_ui.get_file_operation_error()));
+    c_ui.set_form_error(z_relocalize(c_ui.get_form_error()));
+    c_ui.set_proxy_form_error(z_relocalize(c_ui.get_proxy_form_error()));
+    c_ui.set_mcp_error(z_relocalize(c_ui.get_mcp_error()));
     c_ui.set_file_time_label(localize_file_time_label(c_ui.get_file_time_label().as_str()).into());
     let z_files = c_ui.get_files();
     if z_files.row_count() > 0 {
@@ -3962,12 +4131,11 @@ fn refresh_language_ui(c_ui: &AppWindow, c_state: &Value, c_answers: &Arc<Mutex<
     }
 }
 
-// 空闲早退上次已确认的终端元数据快照: (会话, 连接代次, 元数据序号, 目标行, 目标列).
-type TerminalLastSeen = (String, u64, u64, u16, u16);
+// 空闲早退上次已确认的终端元数据快照: (会话, 连接代次, 元数据序号, 目标行, 目标列, 滚动偏移).
+type TerminalLastSeen = (String, u64, u64, u16, u16, i32);
 
 fn can_skip_idle_terminal_poll(
     c_state_code: i32,
-    c_scroll: i32,
     c_resize: bool,
     c_resize_debouncing: bool,
     c_selection_dragging: bool,
@@ -3975,12 +4143,61 @@ fn can_skip_idle_terminal_poll(
     c_last_seen: Option<&TerminalLastSeen>,
 ) -> bool {
     c_state_code == 2
-        && c_scroll == 0
         && !c_resize
         && !c_resize_debouncing
         && !c_selection_dragging
         && c_seen_key.is_some()
         && c_seen_key == c_last_seen
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |c| c.as_millis() as u64)
+}
+
+// MCP 活动相对时间刷新节流: 存在 60 秒内新记录时按 1s 刷新, 全为较早记录时按 30s 刷新, 空列表不刷.
+fn mcp_relative_time_due(c_mcp: &Value, c_last_ms: u64, c_now_ms: u64) -> bool {
+    let z_activity = array(c_mcp, "activity");
+    if z_activity.is_empty() {
+        return false;
+    }
+    let z_has_recent = z_activity.iter().any(|c| {
+        let l_at = c.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
+        c_now_ms.saturating_sub(l_at) < 60_000
+    });
+    let z_interval = if z_has_recent { 1_000 } else { 30_000 };
+    c_now_ms.saturating_sub(c_last_ms) >= z_interval
+}
+
+// 清理已关闭会话 (含 MCP 侧 disconnect) 残留的输入发送任务与静态映射表, 防止长时运行泄漏任务与内存.
+fn prune_closed_sessions(c_prev_ids: &[&str], c_active_ids: &[&str], c_input: &InputQueue) {
+    LISTED_LINK.with_borrow_mut(|c| c.retain(|l_id, _| c_active_ids.contains(&l_id.as_str())));
+    TERMINAL_GEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|l_id, _| c_active_ids.contains(&l_id.as_str()));
+    let mut z_closed = HashSet::<String>::new();
+    for l_id in c_prev_ids {
+        if !c_active_ids.contains(l_id) {
+            z_closed.insert((*l_id).to_owned());
+        }
+    }
+    {
+        let mut l_epochs = c_input.1.lock().unwrap_or_else(PoisonError::into_inner);
+        let l_stale = l_epochs
+            .keys()
+            .filter(|c_id| !c_active_ids.contains(&c_id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for l_id in l_stale {
+            l_epochs.remove(&l_id);
+            z_closed.insert(l_id);
+        }
+    }
+    for l_id in z_closed {
+        let _ = c_input.0.try_send((l_id, TerminalInputMsg::Close, (0, 0)));
+    }
 }
 
 // 单次 O(T) 提取上轮快照中各 task_id 的状态, 供状态轮询 O(1) 判定任务完成/失败迁移.
@@ -4221,7 +4438,9 @@ fn apply_state(
             .find(|c| string(c, "session_id") == l_active.as_str())
             && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
         {
-            c_ui.set_active_reconnect_text(format_reconnect_text(l_session).into());
+            let (l_text, l_waiting) = format_reconnect_status(l_session);
+            c_ui.set_active_reconnect_waiting(l_waiting);
+            c_ui.set_active_reconnect_text(l_text.into());
         }
     }
     if z_sections.commands {
@@ -4482,14 +4701,13 @@ fn apply_active_session(c_ui: &AppWindow, c_state: &Value, c_active: &str) {
     c_ui.set_active_state(z_state_code);
     c_ui.set_active_dropped(z_raw_status.starts_with("error: 连接已断开:"));
     let z_reconnecting = z_session.is_some_and(|c| boolean(c, "reconnecting") || string(c, "status") == "reconnecting");
+    let (z_reconnect_text, z_reconnect_waiting) = z_session
+        .filter(|_| z_reconnecting)
+        .map(format_reconnect_status)
+        .unwrap_or_default();
     c_ui.set_active_reconnecting(z_reconnecting);
-    c_ui.set_active_reconnect_text(
-        z_session
-            .filter(|_| z_reconnecting)
-            .map(format_reconnect_text)
-            .unwrap_or_default()
-            .into(),
-    );
+    c_ui.set_active_reconnect_waiting(z_reconnect_waiting);
+    c_ui.set_active_reconnect_text(z_reconnect_text.into());
     c_ui.set_active_connection_id(z_session.map(|c| string(c, "connection_id")).unwrap_or_default().into());
     c_ui.set_active_latency_ms(
         z_session
@@ -4564,14 +4782,17 @@ fn set_font_state(c_ui: &AppWindow, c_name: &str, c_state: i32) {
 
 fn apply_mcp_status(c_ui: &AppWindow, c_mcp: &Value) {
     c_ui.set_mcp_running(boolean(c_mcp, "running"));
-    let z_now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |c| c.as_millis() as u64);
+    let z_now = unix_now_ms();
     let z_rows = array(c_mcp, "activity")
         .iter()
         .map(|c| {
-            let l_seconds = z_now.saturating_sub(c.get("at_ms").and_then(Value::as_u64).unwrap_or(0)) / 1000;
+            let l_at_ms = c.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
+            let l_method = string(c, "method");
+            let l_client = string(c, "client");
+            let l_detail = string(c, "detail");
+            let l_seconds = z_now.saturating_sub(l_at_ms) / 1000;
             McpActivityRow {
+                id: format!("{l_at_ms}:{l_method}:{l_client}:{l_detail}").into(),
                 time: match l_seconds {
                     0..5 => t("刚刚", "just now").into(),
                     5..60 => if is_en() { format!("{l_seconds}s ago") } else { format!("{l_seconds} 秒前") }.into(),
@@ -4581,14 +4802,14 @@ fn apply_mcp_status(c_ui: &AppWindow, c_mcp: &Value) {
                 // 第一行 "动作 · 客户端", 第二行对象; 动作名带出在主终端还是独立执行.
                 label: format!(
                     "{} · {}",
-                    mcp_action(string(c, "method")).0,
-                    match string(c, "client") { "" => "AI", l_client => i18n::display_client(client_name(l_client)) }
+                    mcp_action(l_method).0,
+                    match l_client { "" => "AI", l_name => i18n::display_client(client_name(l_name)) }
                 )
                 .into(),
-                detail: i18n::localize_mcp_detail(string(c, "detail")).into(),
-                info: i18n::localize_mcp_info(string(c, "method"), string(c, "info")).into(),
+                detail: i18n::localize_mcp_detail(l_detail).into(),
+                info: i18n::localize_mcp_info(l_method, string(c, "info")).into(),
                 error: friendly_error(string(c, "error")).into(),
-                risk: mcp_action(string(c, "method")).1,
+                risk: mcp_action(l_method).1,
                 ok: boolean(c, "ok"),
             }
         })
@@ -5194,7 +5415,8 @@ fn server_label(c_item: &Value) -> String {
     format!("[{}] {}", i18n::display_group(z_group), string(c_item, "name"))
 }
 
-fn format_reconnect_text(c_session: &Value) -> String {
+// 返回重连提示文字与是否处于退避等待期 (等待期间界面改用静态圆点, 避免软件渲染 60 FPS 空转).
+fn format_reconnect_status(c_session: &Value) -> (String, bool) {
     let z_attempt = c_session
         .get("reconnect_attempt")
         .and_then(Value::as_u64)
@@ -5209,21 +5431,20 @@ fn format_reconnect_text(c_session: &Value) -> String {
         .get("reconnect_next_ms")
         .and_then(Value::as_u64)
         .and_then(|c_next| {
-            let l_now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |c| c.as_millis() as u64);
+            let l_now = unix_now_ms();
             c_next.checked_sub(l_now).filter(|c| *c > 0).map(|c| c.div_ceil(1000))
         });
     if let Some(l_secs) = z_wait_secs {
-        if is_en() {
+        let l_text = if is_en() {
             format!("Connection lost; auto-reconnecting ({z_attempt}/{z_max}) in {l_secs}s…")
         } else {
             format!("连接已断开, {l_secs} 秒后自动重连 ({z_attempt}/{z_max})…")
-        }
+        };
+        (l_text, true)
     } else if is_en() {
-        format!("Connection lost; auto-reconnecting ({z_attempt}/{z_max})…")
+        (format!("Connection lost; auto-reconnecting ({z_attempt}/{z_max})…"), false)
     } else {
-        format!("连接已断开, 正在自动重连 ({z_attempt}/{z_max})…")
+        (format!("连接已断开, 正在自动重连 ({z_attempt}/{z_max})…"), false)
     }
 }
 
@@ -5549,26 +5770,145 @@ fn reveal_local(c_ui: &AppWindow, c_path: &str, c_select: bool) {
     };
     #[cfg(not(any(target_os = "macos", windows)))]
     let z_result = std::process::Command::new("xdg-open").arg(if z_select { z_target.parent().unwrap_or(z_target) } else { z_target }).spawn();
-    if let Err(err) = z_result {
-        notify(
-            c_ui,
-            NOTE_ERROR,
-            if is_en() {
-                format!("Failed to open file manager: {err}")
-            } else {
-                format!("打开文件管理器失败: {err}")
-            },
-        );
+    match z_result {
+        #[cfg(unix)]
+        Ok(mut l_child) => {
+            // Unix 丢弃 Child 不会自动 waitpid, 在短命后台线程回收退出状态, 避免长时运行累积僵尸进程.
+            let _ = std::thread::Builder::new()
+                .name("hipshell-reap".into())
+                .spawn(move || {
+                    let _ = l_child.wait();
+                });
+        }
+        #[cfg(not(unix))]
+        Ok(_) => {}
+        Err(err) => {
+            notify(
+                c_ui,
+                NOTE_ERROR,
+                if is_en() {
+                    format!("Failed to open file manager: {err}")
+                } else {
+                    format!("打开文件管理器失败: {err}")
+                },
+            );
+        }
     }
 }
 
-fn terminal_key(
+fn strip_bracketed_paste_end(c_text: &str) -> String {
+    let mut z_clean = c_text.to_owned();
+    while z_clean.contains("\u{1b}[201~") {
+        z_clean = z_clean.replace("\u{1b}[201~", "");
+    }
+    z_clean
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalKeyAction {
+    Pass,
+    Send(String),
+    Swallow,
+}
+
+fn legacy_ctrl_byte(c_char: char) -> Option<u8> {
+    let l_ascii = c_char.to_ascii_uppercase() as u32;
+    if (64..=95).contains(&l_ascii) {
+        Some((l_ascii & 31) as u8)
+    } else {
+        match c_char {
+            ' ' | '2' => Some(0x00),
+            '3' => Some(0x1b),
+            '4' => Some(0x1c),
+            '5' => Some(0x1d),
+            '6' => Some(0x1e),
+            '7' | '/' => Some(0x1f),
+            '8' => Some(0x7f),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_terminal_key_action(
+    c_text: &SharedString,
+    c_control: bool,
+    c_alt: bool,
+    c_shift: bool,
+    c_meta: bool,
+    c_application_cursor: bool,
+    c_modified_keys: i32,
+    c_is_macos: bool,
+) -> TerminalKeyAction {
+    // Slint 在 macOS 中把 Command 映射为 control, 真正的 Control 映射为 meta.
+    let z_control = if c_is_macos { c_meta } else { c_control };
+    let z_command = if c_is_macos { c_control } else { c_meta };
+    if z_command {
+        use slint::platform::Key;
+        let z_key = |c_key: Key| *c_text == SharedString::from(c_key);
+        if c_is_macos {
+            // macOS 终端习惯: ⌘←/→ 行首行尾, ⌘⌫ 删除到行首, ⌘K 清屏; 其余 Command 组合留给系统/界面快捷键.
+            if c_alt || z_control {
+                return TerminalKeyAction::Pass;
+            }
+            if z_key(Key::LeftArrow) {
+                return TerminalKeyAction::Send("\u{1}".to_owned());
+            }
+            if z_key(Key::RightArrow) {
+                return TerminalKeyAction::Send("\u{5}".to_owned());
+            }
+            if z_key(Key::Backspace) {
+                return TerminalKeyAction::Send("\u{15}".to_owned());
+            }
+            if c_text.eq_ignore_ascii_case("k") {
+                return TerminalKeyAction::Send("\u{c}".to_owned());
+            }
+            return TerminalKeyAction::Pass;
+        }
+        // Windows / Linux 下 Win+<字符> 透传给 TextInput 会直接落字, 必须吞掉且不回底.
+        return TerminalKeyAction::Swallow;
+    }
+    if let Some(l_data) = terminal_key_for_platform(
+        c_text,
+        z_control,
+        c_alt,
+        c_shift,
+        c_application_cursor,
+        c_modified_keys,
+        c_is_macos,
+    ) {
+        return TerminalKeyAction::Send(l_data);
+    }
+    // 拦截未映射的 Ctrl 组合 (如 macOS ⌃- / ⌃= / ⌃0..9 / ⌃; / ⌃⇧V 或 Windows 未映射 Ctrl+符号), 避免透传给 TextInput 漏发明文;
+    // Windows / Linux AltGr (Ctrl+Alt+非字母数字且非空格) 例外放行以支持欧洲键盘输入 @ { € 等符号, Ctrl+Alt+Space 仍按快捷键编码.
+    if z_control {
+        let mut z_chars = c_text.chars();
+        let z_altgr_char = !c_is_macos
+            && c_alt
+            && z_chars
+                .next()
+                .filter(|_| z_chars.next().is_none())
+                .is_some_and(|c| {
+                    !c.is_control()
+                        && !('\u{e000}'..='\u{f8ff}').contains(&c)
+                        && !c.is_ascii_alphanumeric()
+                        && c != ' '
+                });
+        if !z_altgr_char {
+            return TerminalKeyAction::Swallow;
+        }
+    }
+    TerminalKeyAction::Pass
+}
+
+fn terminal_key_for_platform(
     c_text: &SharedString,
     c_control: bool,
     c_alt: bool,
     c_shift: bool,
     c_application_cursor: bool,
     c_modified_keys: i32,
+    c_is_macos: bool,
 ) -> Option<String> {
     use slint::platform::Key;
     let mut z_chars = c_text.chars();
@@ -5578,10 +5918,10 @@ fn terminal_key(
     // 第 3 位为 Kitty 键盘协议 (Pi、Codex 等开启), 带修饰的按键统一编码为 CSI 码 u, 可区分 Shift+Enter 等组合.
     let z_kitty = c_modified_keys & 4 != 0;
     let z_kitty_code = |c_code: u32| Some(if z_modifier == 1 { format!("\u{1b}[{c_code}u") } else { format!("\u{1b}[{c_code};{z_modifier}u") });
-    // xterm modifyOtherKeys: 模式1保留普通Ctrl快捷键; 模式2才编码Ctrl, 避免打断tmux前缀与编辑器操作.
-    let z_extended = !z_kitty && (c_modified_keys == 2 && z_modifier > 1 || c_modified_keys == 1 && c_alt);
+    // xterm modifyOtherKeys (模式 1/2): 纯 Shift 可打印字符绝不发 CSI 27;2;...~, 由输入框发送真实大写/标点.
+    let z_mok = if z_kitty { 0 } else { c_modified_keys & 3 };
     // macOS 习惯 Option+←/→ 按单词移动, 发送 readline 通用的 ESC b / ESC f.
-    if cfg!(target_os = "macos") && c_alt && !c_control && !c_shift && c_modified_keys == 0 {
+    if c_is_macos && c_alt && !c_control && !c_shift && c_modified_keys == 0 {
         if z_key(Key::LeftArrow) {
             return Some("\u{1b}b".into());
         }
@@ -5589,14 +5929,14 @@ fn terminal_key(
             return Some("\u{1b}f".into());
         }
     }
-    // 组合键产生的普通字符按文字输入: Windows 的 AltGr 即 Ctrl+Alt (如 @ { €), macOS 的 Option 用于输入特殊字符.
-    // Slint 的方向键、功能键位于私用区, 不受影响.
+    // Windows / Linux AltGr (Ctrl+Alt+非字母数字且非空格) 在传统、Kitty 与 modifyOtherKeys 下均按文字放行, 保障欧洲键盘输入 @ { € 等符号;
+    // macOS Option 仅在传统模式下放行特殊字符, 开启 Kitty 或 modifyOtherKeys 后进入协议编码分支以支持 Option+<char> 快捷键.
     let z_printable = !z_char.is_control() && !('\u{e000}'..='\u{f8ff}').contains(&z_char);
-    if z_printable && c_alt && !z_extended {
-        if cfg!(windows) && c_control && !z_char.is_ascii_alphanumeric() {
+    if z_printable && c_alt {
+        if !c_is_macos && c_control && !z_char.is_ascii_alphanumeric() && z_char != ' ' {
             return None;
         }
-        if cfg!(target_os = "macos") && !c_control {
+        if c_is_macos && !c_control && !z_kitty && z_mok == 0 {
             return None;
         }
     }
@@ -5665,7 +6005,7 @@ fn terminal_key(
         if z_kitty && z_modifier > 1 {
             return z_kitty_code(127);
         }
-        return Some(if z_extended {
+        return Some(if z_mok > 0 && z_modifier > 1 {
             format!("\u{1b}[27;{z_modifier};127~")
         } else if c_alt && c_control {
             "\u{1b}\u{8}".into()
@@ -5676,21 +6016,33 @@ fn terminal_key(
         } else { "\u{7f}".into() });
     }
     if z_key(Key::Escape) {
-        return if z_kitty { z_kitty_code(27) } else { Some("\u{1b}".into()) };
+        return if z_kitty {
+            z_kitty_code(27)
+        } else if z_mok == 2 && z_modifier > 1 {
+            Some(format!("\u{1b}[27;{z_modifier};27~"))
+        } else {
+            Some("\u{1b}".into())
+        };
     }
     if z_key(Key::Tab) {
         if z_kitty && z_modifier > 1 {
             return z_kitty_code(9);
         }
-        return Some(if z_extended { format!("\u{1b}[27;{z_modifier};9~") }
-            else { if c_shift { "\u{1b}[Z" } else { "\t" }.into() });
+        return Some(if z_mok > 0 && (c_control || c_alt) {
+            format!("\u{1b}[27;{z_modifier};9~")
+        } else if c_shift {
+            "\u{1b}[Z".into()
+        } else {
+            "\t".into()
+        });
     }
     if z_key(Key::Return) || matches!(z_char, '\r' | '\n') {
         if z_kitty && z_modifier > 1 {
             return z_kitty_code(13);
         }
-        // Ctrl+Enter 发送换行符 (同 Ctrl+J): Shell 中等同回车, Claude Code、Pi 等用作输入框换行; 叠加 Alt 时保留 ESC 前缀.
-        return Some(if z_extended {
+        // modifyOtherKeys 1/2 下修饰回车统一发 CSI 27;mod;13~ (含 Shift+Enter / Ctrl+Enter);
+        // 传统模式 Ctrl+Enter 发换行符 (同 Ctrl+J), 叠加 Alt 保留 ESC 前缀.
+        return Some(if z_mok > 0 && z_modifier > 1 {
             format!("\u{1b}[27;{z_modifier};13~")
         } else if c_alt && c_control {
             "\u{1b}\n".into()
@@ -5703,30 +6055,29 @@ fn terminal_key(
         } else { z_char };
         return z_kitty_code(l_base.to_ascii_lowercase() as u32);
     }
-    if z_extended {
-        return Some(format!("\u{1b}[27;{z_modifier};{}~", z_char as u32));
+    if z_mok > 0 {
+        if !c_control && !c_alt {
+            // 纯 Shift 仅在模式 2 编码 Shift+Space, 其余字母与标点留给 TextInput 直接输出真实字符.
+            if z_mok == 2 && c_shift && z_char == ' ' {
+                return Some(format!("\u{1b}[27;{z_modifier};32~"));
+            }
+            return None;
+        }
+        if z_mok == 2 || c_alt {
+            return Some(format!("\u{1b}[27;{z_modifier};{}~", z_char as u32));
+        }
+        // 模式 1 下普通 Ctrl+字母/传统控制符保留 C0 以兼容 tmux 与编辑器; 无 C0 映射的 Ctrl+符号/数字及 Ctrl+Shift+字母走 CSI 27.
+        let l_legacy = legacy_ctrl_byte(z_char).is_some() && !(c_shift && z_char.is_ascii_alphabetic());
+        if !l_legacy {
+            return Some(format!("\u{1b}[27;{z_modifier};{}~", z_char as u32));
+        }
     }
     if c_control {
         if c_shift && c_text.eq_ignore_ascii_case("v") {
             return None;
         }
-        let l_ascii = z_char.to_ascii_uppercase() as u32;
         // xterm 对控制字符与数字、/ 的传统映射: 叠加 Alt 时补 ESC 前缀, 避免 Ctrl+Alt+字母 丢失 Alt.
-        let l_code = if (64..=95).contains(&l_ascii) {
-            Some((l_ascii & 31) as u8)
-        } else {
-            match z_char {
-                ' ' | '2' => Some(0x00),
-                '3' => Some(0x1b),
-                '4' => Some(0x1c),
-                '5' => Some(0x1d),
-                '6' => Some(0x1e),
-                '7' | '/' => Some(0x1f),
-                '8' => Some(0x7f),
-                _ => None,
-            }
-        };
-        if let Some(l_code) = l_code {
+        if let Some(l_code) = legacy_ctrl_byte(z_char) {
             let l_ch = char::from(l_code);
             return Some(if c_alt { format!("\u{1b}{l_ch}") } else { l_ch.to_string() });
         }
@@ -5735,26 +6086,62 @@ fn terminal_key(
 }
 
 // 滚轮: 远端开启鼠标上报时发送滚轮事件 (tmux、vim mouse=a 等), 否则在全屏程序中按方向键滚动 (less、man 等).
-fn terminal_wheel(c_lines: i32, c_row: i32, c_col: i32, c_modifiers: i32, c_mouse_mode: i32, c_application_cursor: bool) -> String {
+fn terminal_wheel_payload(
+    c_lines: i32,
+    c_row: i32,
+    c_col: i32,
+    c_modifiers: i32,
+    c_mouse_mode: i32,
+    c_application_cursor: bool,
+) -> TerminalInputMsg {
     let z_up = c_lines > 0;
     let z_count = c_lines.unsigned_abs().min(10) as usize;
-    let z_event = if c_mouse_mode != 0 {
-        terminal_mouse(if z_up { 64 } else { 65 } | c_modifiers, c_row, c_col, false, c_mouse_mode)
+    if c_mouse_mode != 0 {
+        match terminal_mouse_payload(if z_up { 64 } else { 65 } | c_modifiers, c_row, c_col, false, c_mouse_mode) {
+            TerminalInputMsg::Text(l_text) => TerminalInputMsg::Text(l_text.repeat(z_count)),
+            TerminalInputMsg::RawBytes(l_bytes) => {
+                let mut z_out = Vec::with_capacity(l_bytes.len() * z_count);
+                for _ in 0..z_count {
+                    z_out.extend_from_slice(&l_bytes);
+                }
+                TerminalInputMsg::RawBytes(z_out)
+            }
+            TerminalInputMsg::Close => TerminalInputMsg::Close,
+        }
     } else {
-        format!("\u{1b}{}{}", if c_application_cursor { 'O' } else { '[' }, if z_up { 'A' } else { 'B' })
-    };
-    z_event.repeat(z_count)
+        let z_event = format!("\u{1b}{}{}", if c_application_cursor { 'O' } else { '[' }, if z_up { 'A' } else { 'B' });
+        TerminalInputMsg::Text(z_event.repeat(z_count))
+    }
 }
 
-fn terminal_mouse(c_code: i32, c_row: i32, c_col: i32, c_release: bool, c_mode: i32) -> String {
+fn terminal_mouse_payload(c_code: i32, c_row: i32, c_col: i32, c_release: bool, c_mode: i32) -> TerminalInputMsg {
     if c_mode == 2 {
-        return format!("\u{1b}[<{c_code};{};{}{}", c_col + 1, c_row + 1, if c_release { 'm' } else { 'M' });
+        return TerminalInputMsg::Text(format!(
+            "\u{1b}[<{c_code};{};{}{}",
+            c_col + 1,
+            c_row + 1,
+            if c_release { 'm' } else { 'M' }
+        ));
     }
-    // 传统格式用按钮 3 表示释放; ASCII 输入队列以 95 格为界. UTF-8 扩展允许更长的坐标.
+    // 传统格式用按钮 3 表示释放; X10/X11 模式按单字节坐标 (33..=255, 覆盖 1..=223 列/行) 直发 raw_bytes, 避免 UTF-8 编码截断 95 列.
     let z_code = if c_release { c_code | 3 } else { c_code };
-    let z_limit = if c_mode == 3 { 2014 } else { 94 };
-    let z_coord = |c_value: i32| char::from_u32(33 + c_value.clamp(0, z_limit) as u32).unwrap();
-    format!("\u{1b}[M{}{}{}", char::from(32 + z_code as u8), z_coord(c_col), z_coord(c_row))
+    if c_mode == 3 {
+        let z_coord = |c_value: i32| char::from_u32(33 + c_value.clamp(0, 2014) as u32).unwrap();
+        return TerminalInputMsg::Text(format!(
+            "\u{1b}[M{}{}{}",
+            char::from(32 + z_code as u8),
+            z_coord(c_col),
+            z_coord(c_row)
+        ));
+    }
+    TerminalInputMsg::RawBytes(vec![
+        0x1b,
+        b'[',
+        b'M',
+        32u8.saturating_add(z_code.clamp(0, 223) as u8),
+        (33 + c_col.clamp(0, 222)) as u8,
+        (33 + c_row.clamp(0, 222)) as u8,
+    ])
 }
 
 fn apply_monitor_history(c_ui: &AppWindow, c_session: Option<&Value>) {
@@ -5771,7 +6158,8 @@ fn apply_monitor_history(c_ui: &AppWindow, c_session: Option<&Value>) {
     // 复用原模型逐行比较, 数据未变时不标脏, 避免软件渲染整窗重画.
     c_ui.set_network_interfaces(update_rows(c_ui.get_network_interfaces(), z_names));
     c_ui.set_network_interface_index(z_index.map(|c| c as i32 + 1).unwrap_or(0));
-    if z_index.is_none() {
+    // 仅当远端已返回非空网卡列表且原选网卡确不存在时才清空, 避免重连或首帧空列表抹掉用户记忆网卡.
+    if !z_interfaces.is_empty() && z_index.is_none() && !z_selected.is_empty() {
         c_ui.set_network_interface_name("".into());
     }
     let z_source = z_index.map(|c| &z_interfaces[c]).unwrap_or(z_monitor);
@@ -5831,6 +6219,7 @@ fn apply_monitor_processes(c_ui: &AppWindow, c_session: Option<&Value>) {
     let z_monitor = c_session
         .and_then(|c| c.get("monitor"))
         .unwrap_or(&Value::Null);
+    c_ui.set_processes_truncated(boolean(z_monitor, "processes_truncated"));
     let mut z_processes = array(z_monitor, "processes").iter().collect::<Vec<_>>();
     let (z_key, z_secondary) = if c_ui.get_process_sort() == 1 {
         ("memory_bytes", "cpu_percent")
@@ -5860,6 +6249,23 @@ fn apply_monitor_processes(c_ui: &AppWindow, c_session: Option<&Value>) {
 }
 
 fn monitor_text(c_session: &Value) -> String {
+    if boolean(c_session, "empty") {
+        return t("尚未连接", "Not connected").into();
+    }
+    let z_status = string(c_session, "status");
+    if z_status != "connected" {
+        return if matches!(
+            z_status,
+            "connecting" | "reconnecting" | "host_key_confirmation" | "auth_required" | "authenticating"
+        ) {
+            t("正在连接…", "Connecting…").into()
+        } else {
+            t("连接已断开", "Disconnected").into()
+        };
+    }
+    if !boolean(c_session, "shell") {
+        return t("仅文件模式, 未开启监控", "Files-only mode; monitor inactive").into();
+    }
     let Some(z_monitor) = c_session.get("monitor").filter(|c_item| c_item.is_object()) else {
         return t("等待监控数据", "Waiting for monitor data").into();
     };
@@ -6803,72 +7209,120 @@ fn finish_transfer_batch(
     };
     show_notice(c_weak, NOTE_OK, z_msg);
 }
-// 单个标签的输入发送任务: 连续键入与粘贴合并为不超过 16 KiB 的块按序发送; 标签关闭后发送失败即结束.
+// 单个标签的输入发送任务: 连续文本或原始字节合并为不超过 16 KiB 的块按序发送; 标签关闭后发送失败即结束.
 async fn terminal_input_worker(
     c_backend: Arc<Backend>,
     c_weak: slint::Weak<AppWindow>,
     c_session: String,
     c_epochs: InputEpochs,
-    mut c_rx: tokio::sync::mpsc::Receiver<(String, (u64, u64))>,
+    mut c_rx: tokio::sync::mpsc::Receiver<(TerminalInputMsg, (u64, u64))>,
 ) {
     let mut z_next = None;
     loop {
-        let (mut z_data, z_epoch) = match z_next.take() {
+        let (z_msg, z_epoch) = match z_next.take() {
             Some(l_item) => l_item,
             None => match c_rx.recv().await {
                 Some(l_item) => l_item,
                 None => break,
             },
         };
-        // 只合并同一代次的连续输入; 新代次的留到下一轮.
-        while z_data.len() < 16384 {
-            match c_rx.try_recv() {
-                Ok((mut l_data, l_epoch)) if l_epoch == z_epoch => {
-                    z_data.push_str(&l_data);
-                    l_data.zeroize();
+        match z_msg {
+            TerminalInputMsg::Close => break,
+            TerminalInputMsg::Text(mut z_data) => {
+                // 只合并同一代次的连续文本输入; 新代次或原始字节留到下一轮.
+                while z_data.len() < 16384 {
+                    match c_rx.try_recv() {
+                        Ok((TerminalInputMsg::Text(mut l_data), l_epoch)) if l_epoch == z_epoch => {
+                            z_data.push_str(&l_data);
+                            l_data.zeroize();
+                        }
+                        Ok(l_item) => {
+                            z_next = Some(l_item);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                Ok(l_item) => {
-                    z_next = Some(l_item);
-                    break;
+                let mut z_offset = 0;
+                while z_offset < z_data.len() {
+                    if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
+                        break;
+                    }
+                    let mut z_end = (z_offset + 16384).min(z_data.len());
+                    while !z_data.is_char_boundary(z_end) {
+                        z_end -= 1;
+                    }
+                    let mut l_args = json!({"session_id":c_session,"data":&z_data[z_offset..z_end]});
+                    // 带终端代次的输入 (确认后的粘贴) 由后台核对, 终端期间重开过就拒绝.
+                    if z_epoch.1 != 0 {
+                        l_args["terminal"] = json!(z_epoch.1);
+                    }
+                    let z_result = c_backend.call("write_terminal", l_args, Actor::User).await;
+                    if let Err(err) = z_result {
+                        let l_err = friendly_error(&format!("{err}"));
+                        show_notice(
+                            c_weak.clone(),
+                            NOTE_ERROR,
+                            if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
+                        );
+                        // 带终端代次的输入 (确认后的粘贴) 被拒多因终端已重开: 只丢弃这一段, 继续发送之后排队的按键;
+                        // 若实为标签已关闭, 下一条输入同样失败后再结束.
+                        if z_epoch.1 != 0 {
+                            break;
+                        }
+                        // 其他错误 (如标签已关闭) 即结束本任务, 分发处随后清理; 再有输入时重新创建.
+                        z_data.zeroize();
+                        return;
+                    }
+                    z_offset = z_end;
+                    tokio::task::yield_now().await;
                 }
-                Err(_) => break,
-            }
-        }
-        let mut z_offset = 0;
-        while z_offset < z_data.len() {
-            if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
-                break;
-            }
-            let mut z_end = (z_offset + 16384).min(z_data.len());
-            while !z_data.is_char_boundary(z_end) {
-                z_end -= 1;
-            }
-            let mut l_args = json!({"session_id":c_session,"data":&z_data[z_offset..z_end]});
-            // 带终端代次的输入 (确认后的粘贴) 由后台核对, 终端期间重开过就拒绝.
-            if z_epoch.1 != 0 {
-                l_args["terminal"] = json!(z_epoch.1);
-            }
-            let z_result = c_backend.call("write_terminal", l_args, Actor::User).await;
-            if let Err(err) = z_result {
-                let l_err = friendly_error(&format!("{err}"));
-                show_notice(
-                    c_weak.clone(),
-                    NOTE_ERROR,
-                    if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
-                );
-                // 带终端代次的输入 (确认后的粘贴) 被拒多因终端已重开: 只丢弃这一段, 继续发送之后排队的按键;
-                // 若实为标签已关闭, 下一条输入同样失败后再结束.
-                if z_epoch.1 != 0 {
-                    break;
-                }
-                // 其他错误 (如标签已关闭) 即结束本任务, 分发处随后清理; 再有输入时重新创建.
                 z_data.zeroize();
-                return;
             }
-            z_offset = z_end;
-            tokio::task::yield_now().await;
+            TerminalInputMsg::RawBytes(mut z_bytes) => {
+                while z_bytes.len() < 16384 {
+                    match c_rx.try_recv() {
+                        Ok((TerminalInputMsg::RawBytes(mut l_bytes), l_epoch)) if l_epoch == z_epoch => {
+                            z_bytes.extend_from_slice(&l_bytes);
+                            l_bytes.zeroize();
+                        }
+                        Ok(l_item) => {
+                            z_next = Some(l_item);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let mut z_offset = 0;
+                while z_offset < z_bytes.len() {
+                    if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
+                        break;
+                    }
+                    let z_end = (z_offset + 16384).min(z_bytes.len());
+                    let mut l_args = json!({"session_id":c_session,"raw_bytes":&z_bytes[z_offset..z_end]});
+                    if z_epoch.1 != 0 {
+                        l_args["terminal"] = json!(z_epoch.1);
+                    }
+                    let z_result = c_backend.call("write_terminal", l_args, Actor::User).await;
+                    if let Err(err) = z_result {
+                        let l_err = friendly_error(&format!("{err}"));
+                        show_notice(
+                            c_weak.clone(),
+                            NOTE_ERROR,
+                            if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
+                        );
+                        if z_epoch.1 != 0 {
+                            break;
+                        }
+                        z_bytes.zeroize();
+                        return;
+                    }
+                    z_offset = z_end;
+                    tokio::task::yield_now().await;
+                }
+                z_bytes.zeroize();
+            }
         }
-        z_data.zeroize();
     }
 }
 fn build_mcp_prompt(c_url: &str, c_config: &str) -> String {
@@ -6933,20 +7387,30 @@ fn apply_mcp_settings(c_ui: &AppWindow, c_enabled: bool, c_port: u64, c_status: 
     c_ui.set_mcp_prompt(z_prompt.into());
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalInputMsg {
+    Text(String),
+    RawBytes(Vec<u8>),
+    Close,
+}
+
 // 标签 ID → 输入代次, 见终端输入分发处.
 type InputEpochs = Arc<Mutex<HashMap<String, u64>>>;
-// 终端输入总队列 (标签, 数据, (入队时的输入代次, 要求的终端代次)) 与代次表.
-type InputQueue = (tokio::sync::mpsc::Sender<(String, String, (u64, u64))>, InputEpochs);
+// 终端输入总队列 (标签, 消息, (入队时的输入代次, 要求的终端代次)) 与代次表.
+type InputQueue = (tokio::sync::mpsc::Sender<(String, TerminalInputMsg, (u64, u64))>, InputEpochs);
 
-// 入队时记下该标签当前的输入代次; 空数据表示标签已关闭. 队列满时返回 false.
+// 入队时记下该标签当前的输入代次; Close 表示标签已关闭. 队列满时返回 false.
 // c_terminal: 非 0 时只写入该代次的终端 (后台核对), 0 为不限.
 // 不限代次的输入 (普通按键、粘贴、常用命令) 按最近一次状态轮询看到的后台终端代次绑定: MCP 或后台重开终端时,
 // 界面自己的输入代次不会变化, 靠它让按旧终端编码、排队中的输入不进入新终端.
 static TERMINAL_GEN: std::sync::LazyLock<Mutex<HashMap<String, u64>>> = std::sync::LazyLock::new(Default::default);
-fn enqueue_input(c_queue: &InputQueue, c_session: String, c_data: String, c_terminal: u64) -> bool {
+fn enqueue_input_msg(c_queue: &InputQueue, c_session: String, c_msg: TerminalInputMsg, c_terminal: u64) -> bool {
     let z_epoch = c_queue.1.lock().unwrap().get(&c_session).copied().unwrap_or(0);
     let c_terminal = if c_terminal == 0 { TERMINAL_GEN.lock().unwrap().get(&c_session).copied().unwrap_or(0) } else { c_terminal };
-    c_queue.0.try_send((c_session, c_data, (z_epoch, c_terminal))).is_ok()
+    c_queue.0.try_send((c_session, c_msg, (z_epoch, c_terminal))).is_ok()
+}
+fn enqueue_input(c_queue: &InputQueue, c_session: String, c_data: String, c_terminal: u64) -> bool {
+    enqueue_input_msg(c_queue, c_session, TerminalInputMsg::Text(c_data), c_terminal)
 }
 
 fn show_notice(c_weak: slint::Weak<AppWindow>, c_kind: i32, c_message: String) {
@@ -7564,16 +8028,20 @@ pub(crate) mod tests {
 
     #[test]
     fn idle_poll_early_return_and_selection_baseline_contract() {
-        let z_key = ("s1".to_owned(), 1u64, 42u64, 24u16, 80u16);
-        assert!(can_skip_idle_terminal_poll(2, 0, false, false, false, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(3, 0, false, false, false, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(2, 1, false, false, false, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(2, 0, true, false, false, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(2, 0, false, true, false, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(2, 0, false, false, true, Some(&z_key), Some(&z_key)));
-        assert!(!can_skip_idle_terminal_poll(2, 0, false, false, false, None, Some(&z_key)));
-        let z_reconnected = ("s1".to_owned(), 2u64, 42u64, 24u16, 80u16);
-        assert!(!can_skip_idle_terminal_poll(2, 0, false, false, false, Some(&z_reconnected), Some(&z_key)));
+        let z_key = ("s1".to_owned(), 1u64, 42u64, 24u16, 80u16, 0i32);
+        let z_scrolled = ("s1".to_owned(), 1u64, 42u64, 24u16, 80u16, 25i32);
+        let z_scrolled_other = ("s1".to_owned(), 1u64, 42u64, 24u16, 80u16, 26i32);
+        assert!(can_skip_idle_terminal_poll(2, false, false, false, Some(&z_key), Some(&z_key)));
+        assert!(can_skip_idle_terminal_poll(2, false, false, false, Some(&z_scrolled), Some(&z_scrolled)));
+        assert!(!can_skip_idle_terminal_poll(2, false, false, false, Some(&z_scrolled_other), Some(&z_scrolled)));
+        assert!(!can_skip_idle_terminal_poll(2, false, false, false, Some(&z_scrolled), Some(&z_key)));
+        assert!(!can_skip_idle_terminal_poll(3, false, false, false, Some(&z_key), Some(&z_key)));
+        assert!(!can_skip_idle_terminal_poll(2, true, false, false, Some(&z_key), Some(&z_key)));
+        assert!(!can_skip_idle_terminal_poll(2, false, true, false, Some(&z_key), Some(&z_key)));
+        assert!(!can_skip_idle_terminal_poll(2, false, false, true, Some(&z_key), Some(&z_key)));
+        assert!(!can_skip_idle_terminal_poll(2, false, false, false, None, Some(&z_key)));
+        let z_reconnected = ("s1".to_owned(), 2u64, 42u64, 24u16, 80u16, 0i32);
+        assert!(!can_skip_idle_terminal_poll(2, false, false, false, Some(&z_reconnected), Some(&z_key)));
 
         let (z_ui, _z_win) = init_test_window(1200, 760);
         z_ui.set_active_session("s1".into());
@@ -7741,5 +8209,365 @@ pub(crate) mod tests {
             "文件列表未即时滚动到位: {}",
             z_ui.get_file_scroll_y()
         );
+    }
+
+    #[test]
+    fn modify_other_keys_mode1_and_mode2_rules() {
+        use slint::platform::Key;
+        let z_ret = SharedString::from(Key::Return);
+        let z_tab = SharedString::from(Key::Tab);
+        let z_bs = SharedString::from(Key::Backspace);
+
+        // 纯 Shift 可打印字符 (大写、英文/中文标点) 在模式 1 与模式 2 均交回 TextInput 正常输入, 不得发 CSI 27;2;...~.
+        for l_mok in [1, 2] {
+            for l_ch in ["A", "Z", ":", "?", "|", "(", "（"] {
+                assert_eq!(
+                    terminal_key_for_platform(&l_ch.into(), false, false, true, false, l_mok, false),
+                    None,
+                    "mode {l_mok} 不应拦截纯 Shift 字符 {l_ch}"
+                );
+            }
+            // Shift+Enter / Ctrl+Enter / Ctrl+Shift+Enter 在模式 1 与模式 2 均发 CSI 27.
+            assert_eq!(
+                terminal_key_for_platform(&z_ret, false, false, true, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;2;13~")
+            );
+            assert_eq!(
+                terminal_key_for_platform(&z_ret, true, false, false, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;5;13~")
+            );
+            assert_eq!(
+                terminal_key_for_platform(&z_ret, true, false, true, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;6;13~")
+            );
+            // Ctrl+Tab 发 CSI 27; 纯 Shift+Tab 保持标准 BackTab.
+            assert_eq!(
+                terminal_key_for_platform(&z_tab, true, false, false, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;5;9~")
+            );
+            assert_eq!(
+                terminal_key_for_platform(&z_tab, false, false, true, false, l_mok, false).as_deref(),
+                Some("\u{1b}[Z")
+            );
+            assert_eq!(
+                terminal_key_for_platform(&z_bs, true, false, false, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;5;127~")
+            );
+            assert_eq!(
+                terminal_key_for_platform(&"x".into(), false, true, false, false, l_mok, false).as_deref(),
+                Some("\u{1b}[27;3;120~")
+            );
+        }
+
+        // Shift+Space: 模式 1 不编码, 模式 2 编码为 CSI 27;2;32~.
+        assert_eq!(terminal_key_for_platform(&" ".into(), false, false, true, false, 1, false), None);
+        assert_eq!(
+            terminal_key_for_platform(&" ".into(), false, false, true, false, 2, false).as_deref(),
+            Some("\u{1b}[27;2;32~")
+        );
+
+        // 模式 1 保留传统 Ctrl+b (tmux 前缀) 为 C0, 无 C0 映射的 Ctrl+; / Ctrl+1 / Ctrl+Shift+A 走 CSI 27;
+        // 模式 2 将 Ctrl+b 编码为 CSI 27;5;98~.
+        assert_eq!(
+            terminal_key_for_platform(&"b".into(), true, false, false, false, 1, false).as_deref(),
+            Some("\u{2}")
+        );
+        assert_eq!(
+            terminal_key_for_platform(&";".into(), true, false, false, false, 1, false).as_deref(),
+            Some("\u{1b}[27;5;59~")
+        );
+        assert_eq!(
+            terminal_key_for_platform(&"1".into(), true, false, false, false, 1, false).as_deref(),
+            Some("\u{1b}[27;5;49~")
+        );
+        assert_eq!(
+            terminal_key_for_platform(&"A".into(), true, false, true, false, 1, false).as_deref(),
+            Some("\u{1b}[27;6;65~")
+        );
+        assert_eq!(
+            terminal_key_for_platform(&"b".into(), true, false, false, false, 2, false).as_deref(),
+            Some("\u{1b}[27;5;98~")
+        );
+    }
+
+    #[test]
+    fn shortcut_swallow_and_macos_option_under_kitty() {
+        // macOS 未映射 Control 组合 (Slint 中 meta=true) 须吞掉, 防止向 TextInput 漏发明文.
+        for l_ch in ["-", "=", "0", "9", ";"] {
+            assert_eq!(
+                resolve_terminal_key_action(&l_ch.into(), false, false, false, true, false, 0, true),
+                TerminalKeyAction::Swallow,
+                "macOS ⌃{l_ch} 应被吞掉"
+            );
+        }
+        assert_eq!(
+            resolve_terminal_key_action(&"V".into(), false, false, true, true, false, 0, true),
+            TerminalKeyAction::Swallow
+        );
+        // Windows Win+<字符> (meta=true) 须吞掉; 未映射 Ctrl+; 须吞掉; AltGr (Ctrl+Alt+@) 保持放行.
+        assert_eq!(
+            resolve_terminal_key_action(&"r".into(), false, false, false, true, false, 0, false),
+            TerminalKeyAction::Swallow
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&";".into(), true, false, false, false, false, 0, false),
+            TerminalKeyAction::Swallow
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&"@".into(), true, true, false, false, false, 0, false),
+            TerminalKeyAction::Pass
+        );
+        // macOS Option+b: 传统模式放行输入特殊字符, 开启 Kitty 协议 (bit 2 = 4) 后发 CSI 98;3u.
+        assert_eq!(
+            resolve_terminal_key_action(&"b".into(), false, true, false, false, false, 0, true),
+            TerminalKeyAction::Pass
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&"b".into(), false, true, false, false, false, 4, true),
+            TerminalKeyAction::Send("\u{1b}[98;3u".into())
+        );
+        // macOS ⌘K 发清屏, 其余未映射 ⌘ 组合交回系统/界面.
+        assert_eq!(
+            resolve_terminal_key_action(&"k".into(), true, false, false, false, false, 0, true),
+            TerminalKeyAction::Send("\u{c}".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&"t".into(), true, false, false, false, false, 0, true),
+            TerminalKeyAction::Pass
+        );
+    }
+
+    #[test]
+    fn altgr_passes_through_under_kitty_and_mok_while_ctrl_alt_space_encodes() {
+        // Windows / Linux AltGr (Ctrl+Alt+@ / { / €) 在传统、MOK 1/2 与 Kitty 下均须放行给输入框.
+        for l_mode in [0, 1, 2, 4] {
+            for l_ch in ["@", "{", "€"] {
+                assert_eq!(
+                    resolve_terminal_key_action(&l_ch.into(), true, true, false, false, false, l_mode, false),
+                    TerminalKeyAction::Pass,
+                    "mode {l_mode} 不应拦截 AltGr 字符 {l_ch}"
+                );
+            }
+        }
+        // Ctrl+Alt+Space 不属于 AltGr, 传统/MOK/Kitty 均继续按快捷键编码.
+        assert_eq!(
+            resolve_terminal_key_action(&" ".into(), true, true, false, false, false, 0, false),
+            TerminalKeyAction::Send("\u{1b}\u{0}".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&" ".into(), true, true, false, false, false, 1, false),
+            TerminalKeyAction::Send("\u{1b}[27;7;32~".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&" ".into(), true, true, false, false, false, 2, false),
+            TerminalKeyAction::Send("\u{1b}[27;7;32~".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&" ".into(), true, true, false, false, false, 4, false),
+            TerminalKeyAction::Send("\u{1b}[32;7u".into())
+        );
+        // macOS Option+b 在 MOK 1/2 与 Kitty 下仍正常协议编码, 不受 AltGr 规则影响.
+        assert_eq!(
+            resolve_terminal_key_action(&"b".into(), false, true, false, false, false, 1, true),
+            TerminalKeyAction::Send("\u{1b}[27;3;98~".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&"b".into(), false, true, false, false, false, 2, true),
+            TerminalKeyAction::Send("\u{1b}[27;3;98~".into())
+        );
+        assert_eq!(
+            resolve_terminal_key_action(&"b".into(), false, true, false, false, false, 4, true),
+            TerminalKeyAction::Send("\u{1b}[98;3u".into())
+        );
+    }
+
+    #[test]
+    fn legacy_x10_mouse_encoding_supports_cols_up_to_223_via_raw_bytes() {
+        // 第 96 列 (0-based = 95) -> 坐标字节 33 + 95 = 128 (0x80), 必须为单字节 RawBytes 而非 UTF-8 双字节.
+        assert_eq!(
+            terminal_mouse_payload(0, 10, 95, false, 1),
+            TerminalInputMsg::RawBytes(vec![0x1b, b'[', b'M', 32, 128, 43])
+        );
+        // 第 223 列/行 (0-based = 222) 释放 -> 坐标字节 255 (0xFF), 按钮字节 35 (32 + 3).
+        assert_eq!(
+            terminal_mouse_payload(0, 222, 222, true, 1),
+            TerminalInputMsg::RawBytes(vec![0x1b, b'[', b'M', 35, 255, 255])
+        );
+        // 超出 223 列安全钳位至 255.
+        assert_eq!(
+            terminal_mouse_payload(0, 300, 300, false, 1),
+            TerminalInputMsg::RawBytes(vec![0x1b, b'[', b'M', 32, 255, 255])
+        );
+        // SGR 模式继续走文本编码.
+        assert_eq!(
+            terminal_mouse_payload(0, 10, 95, false, 2),
+            TerminalInputMsg::Text("\u{1b}[<0;96;11M".into())
+        );
+        // 滚轮在 X10 模式下按原始字节重复打包.
+        assert_eq!(
+            terminal_wheel_payload(2, 5, 120, 0, 1, false),
+            TerminalInputMsg::RawBytes(vec![
+                0x1b, b'[', b'M', 96, 153, 38,
+                0x1b, b'[', b'M', 96, 153, 38,
+            ])
+        );
+    }
+
+    #[test]
+    fn monitor_history_preserves_selected_nic_on_empty_snapshot_and_sets_truncated() {
+        let (z_ui, _z_win) = init_test_window(1200, 760);
+        z_ui.set_network_interface_name("eth0".into());
+        // 断连或首帧空白快照不得抹掉已选网卡名.
+        apply_monitor_history(&z_ui, None);
+        assert_eq!(z_ui.get_network_interface_name().as_str(), "eth0");
+        assert_eq!(z_ui.get_network_interface_index(), 0);
+
+        // 重连恢复后返回包含 eth0 的列表, 自动恢复选中下标.
+        let z_with_eth0 = json!({
+            "monitor": {
+                "memory_total_bytes": 1024,
+                "interfaces": [
+                    {"name": "eth0", "rx_bytes_per_sec": 100.0, "tx_bytes_per_sec": 50.0, "history": {"rx_bytes_per_sec": [], "tx_bytes_per_sec": []}}
+                ],
+                "processes": [],
+                "processes_truncated": true
+            }
+        });
+        apply_monitor_history(&z_ui, Some(&z_with_eth0));
+        assert_eq!(z_ui.get_network_interface_name().as_str(), "eth0");
+        assert_eq!(z_ui.get_network_interface_index(), 1);
+        apply_monitor_processes(&z_ui, Some(&z_with_eth0));
+        assert!(z_ui.get_processes_truncated());
+
+        // 远端返回非空网卡列表但 eth0 已移除时, 回退至全部网卡并清空名称.
+        let z_without_eth0 = json!({
+            "monitor": {
+                "memory_total_bytes": 1024,
+                "interfaces": [
+                    {"name": "ens3", "rx_bytes_per_sec": 10.0, "tx_bytes_per_sec": 10.0, "history": {"rx_bytes_per_sec": [], "tx_bytes_per_sec": []}}
+                ],
+                "processes": [],
+                "processes_truncated": false
+            }
+        });
+        apply_monitor_history(&z_ui, Some(&z_without_eth0));
+        assert_eq!(z_ui.get_network_interface_name().as_str(), "");
+        assert_eq!(z_ui.get_network_interface_index(), 0);
+        apply_monitor_processes(&z_ui, Some(&z_without_eth0));
+        assert!(!z_ui.get_processes_truncated());
+    }
+
+    #[test]
+    fn monitor_text_distinguishes_session_states() {
+        assert_eq!(monitor_text(&json!({"empty": true, "status": "empty"})), t("尚未连接", "Not connected"));
+        assert_eq!(monitor_text(&json!({"empty": false, "status": "connecting", "shell": true})), t("正在连接…", "Connecting…"));
+        assert_eq!(monitor_text(&json!({"empty": false, "status": "reconnecting", "shell": true})), t("正在连接…", "Connecting…"));
+        assert_eq!(monitor_text(&json!({"empty": false, "status": "disconnected", "shell": true})), t("连接已断开", "Disconnected"));
+        assert_eq!(monitor_text(&json!({"empty": false, "status": "error: timeout", "shell": true})), t("连接已断开", "Disconnected"));
+        assert_eq!(
+            monitor_text(&json!({"empty": false, "status": "connected", "shell": false})),
+            t("仅文件模式, 未开启监控", "Files-only mode; monitor inactive")
+        );
+        assert_eq!(
+            monitor_text(&json!({"empty": false, "status": "connected", "shell": true})),
+            t("等待监控数据", "Waiting for monitor data")
+        );
+        assert_eq!(
+            monitor_text(&json!({"empty": false, "status": "connected", "shell": true, "monitor": {}})),
+            ""
+        );
+        let z_err = monitor_text(&json!({
+            "empty": false,
+            "status": "connected",
+            "shell": true,
+            "monitor": {"error": "远端 /proc/stat 不可用"}
+        }));
+        assert!(z_err.contains(t("监控暂不可用", "Monitor unavailable")));
+    }
+
+    #[test]
+    fn prune_closed_sessions_cleans_maps_and_notifies_workers() {
+        let (z_tx, mut z_rx) = tokio::sync::mpsc::channel::<(String, TerminalInputMsg, (u64, u64))>(16);
+        let z_epochs: InputEpochs = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut l_ep = z_epochs.lock().unwrap();
+            l_ep.insert("__test_prune_s1".into(), 1);
+            l_ep.insert("__test_prune_s2".into(), 2);
+        }
+        LISTED_LINK.with_borrow_mut(|c| {
+            c.insert("__test_prune_s1".into(), 10);
+            c.insert("__test_prune_s2".into(), 20);
+        });
+        {
+            let mut l_gen = TERMINAL_GEN.lock().unwrap();
+            l_gen.insert("__test_prune_s1".into(), 100);
+            l_gen.insert("__test_prune_s2".into(), 200);
+        }
+        let z_queue: InputQueue = (z_tx, z_epochs.clone());
+        prune_closed_sessions(
+            &["__test_prune_s1", "__test_prune_s2", "__test_prune_s3"],
+            &["__test_prune_s1"],
+            &z_queue,
+        );
+        // 清理测试残留键.
+        let z_ep_has_s1 = z_epochs.lock().unwrap().contains_key("__test_prune_s1");
+        let z_ep_has_s2 = z_epochs.lock().unwrap().contains_key("__test_prune_s2");
+        assert!(z_ep_has_s1 && !z_ep_has_s2);
+        LISTED_LINK.with_borrow_mut(|c| {
+            assert!(c.contains_key("__test_prune_s1"));
+            assert!(!c.contains_key("__test_prune_s2"));
+            c.remove("__test_prune_s1");
+        });
+        {
+            let mut l_gen = TERMINAL_GEN.lock().unwrap();
+            assert!(l_gen.contains_key("__test_prune_s1"));
+            assert!(!l_gen.contains_key("__test_prune_s2"));
+            l_gen.remove("__test_prune_s1");
+        }
+        let mut z_closed = HashSet::new();
+        while let Ok((l_id, l_msg, _)) = z_rx.try_recv() {
+            assert_eq!(l_msg, TerminalInputMsg::Close);
+            z_closed.insert(l_id);
+        }
+        assert!(z_closed.contains("__test_prune_s2"));
+        assert!(z_closed.contains("__test_prune_s3"));
+        assert!(!z_closed.contains("__test_prune_s1"));
+    }
+
+    #[test]
+    fn mcp_relative_time_throttling_and_reconnect_waiting_state() {
+        let z_empty = json!({"running": true, "activity": []});
+        assert!(!mcp_relative_time_due(&z_empty, 0, 100_000));
+
+        let z_recent = json!({"running": true, "activity": [{"at_ms": 95_000}]});
+        assert!(!mcp_relative_time_due(&z_recent, 99_500, 100_000));
+        assert!(mcp_relative_time_due(&z_recent, 99_000, 100_000));
+
+        let z_old = json!({"running": true, "activity": [{"at_ms": 10_000}]});
+        assert!(!mcp_relative_time_due(&z_old, 85_000, 100_000));
+        assert!(mcp_relative_time_due(&z_old, 70_000, 100_000));
+
+        let z_future = unix_now_ms() + 10_000;
+        let (z_wait_text, z_waiting) = format_reconnect_status(&json!({
+            "reconnect_attempt": 2,
+            "reconnect_max": 5,
+            "reconnect_next_ms": z_future
+        }));
+        assert!(z_waiting);
+        assert!(z_wait_text.contains("2/5"));
+
+        let (_z_dial_text, z_dial_waiting) = format_reconnect_status(&json!({
+            "reconnect_attempt": 2,
+            "reconnect_max": 5
+        }));
+        assert!(!z_dial_waiting);
+    }
+
+    #[test]
+    fn strip_bracketed_paste_end_removes_nested_markers() {
+        assert_eq!(strip_bracketed_paste_end("hello"), "hello");
+        assert_eq!(strip_bracketed_paste_end("a\u{1b}[201~b"), "ab");
+        assert_eq!(strip_bracketed_paste_end("a\u{1b}[\u{1b}[201~201~b"), "ab");
+        assert_eq!(strip_bracketed_paste_end("a\u{1b}[\u{1b}[\u{1b}[201~201~201~b"), "ab");
     }
 }

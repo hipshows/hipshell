@@ -40,6 +40,10 @@ pub const TRANSFER_IDLE_CHANNEL_TTL: Duration = Duration::from_secs(60);
 pub const TRANSFER_IDLE_CHANNELS_PER_LINK: usize = 4;
 /// 单条专连默认并发 SFTP 通道配额上限 (低于 OpenSSH 默认 MaxSessions=10).
 pub const LINK_DEFAULT_MAX_CHANNELS: usize = 8;
+/// 主连接兜底通道并发上限 (允许 1 路上传 + 1 路下载并发且遇限额自动收紧至 1, 保护主终端带宽与 MaxSessions).
+pub const FALLBACK_PRIMARY_MAX_CHANNELS: usize = 2;
+/// 主连接兜底空闲 SFTP 通道短缓存有效期 (降低小文件逐个 open_sftp 开销, 结束后快速归还远端会话名额).
+pub const FALLBACK_IDLE_CHANNEL_TTL: Duration = Duration::from_secs(15);
 /// 单连退化双向共连时建议下载流压低的在途字节预算上限 (512 KiB), 保护上传 40 B `STATUS` ACK.
 pub const SHARED_BIDIR_DOWNLOAD_INFLIGHT_CAP: usize = 512 * 1024;
 /// 空池建立首条专连的建连超时上限.
@@ -561,6 +565,17 @@ struct CooldownState {
     fails: u32,
 }
 
+/// 连接池内跨独立连接并行上传门控 3 的会话级实测结论.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParallelUploadSupport {
+    /// 尚未执行门控 3 实测探针.
+    Unknown,
+    /// 门控 3 已证实服务端支持跨连接并发写同一远端临时文件.
+    Verified,
+    /// 门控 3 已证实服务端为隔离写句柄或明确不支持并发写, 本连接池后续直接走单流.
+    Disabled(String),
+}
+
 struct PoolInner {
     slots: Vec<LinkSlot>,
     // 已从活跃池摘除 (优雅退役 / 失效替换) 但仍有在途租约的槽位, 待占用归零后自动调用 graceful_close().
@@ -575,13 +590,18 @@ struct PoolInner {
     degrade_until: Option<Instant>,
     degrade_attempts: u32,
     cooldown: Option<CooldownState>,
+    // 会话级并行上传门控 3 结论缓存.
+    parallel_upload_support: ParallelUploadSupport,
     // 生命周期标记.
     retired: bool,
     force_closed: bool,
-    // 主连接兜底通道的双向活跃计数 (仅用于 is_link_shared_bidirectional 实时感知, 绝不回收进空闲池或关闭主连).
+    // 主连接兜底通道的双向活跃计数、并发限额与单通道短缓存 (绝不关闭主 SSH 连接).
     fallback_link_id: Option<u64>,
     fallback_upload_busy: usize,
     fallback_download_busy: usize,
+    fallback_opening: usize,
+    fallback_max_channels: usize,
+    fallback_idle_channel: Option<IdleChannel>,
 }
 
 impl PoolInner {
@@ -597,11 +617,45 @@ impl PoolInner {
             degrade_until: None,
             degrade_attempts: 0,
             cooldown: None,
+            parallel_upload_support: ParallelUploadSupport::Unknown,
             retired: false,
             force_closed: false,
             fallback_link_id: None,
             fallback_upload_busy: 0,
             fallback_download_busy: 0,
+            fallback_opening: 0,
+            fallback_max_channels: FALLBACK_PRIMARY_MAX_CHANNELS,
+            fallback_idle_channel: None,
+        }
+    }
+
+    fn fallback_in_use(&self) -> usize {
+        self.fallback_upload_busy
+            .saturating_add(self.fallback_download_busy)
+            .saturating_add(self.fallback_opening)
+    }
+
+    fn drain_fallback_idle(&mut self, to_abort: &mut Vec<Arc<dyn SftpClient>>) -> usize {
+        if let Some(idle) = self.fallback_idle_channel.take() {
+            to_abort.push(idle.sftp);
+            1
+        } else {
+            0
+        }
+    }
+
+    fn prune_fallback_idle(
+        &mut self,
+        now: Instant,
+        idle_ttl: Duration,
+        to_abort: &mut Vec<Arc<dyn SftpClient>>,
+    ) {
+        let ttl = idle_ttl.min(FALLBACK_IDLE_CHANNEL_TTL);
+        let expired = self.fallback_idle_channel.as_ref().is_some_and(|idle| {
+            idle.sftp.is_closed() || now.saturating_duration_since(idle.returned_at) >= ttl
+        });
+        if expired && let Some(stale) = self.fallback_idle_channel.take() {
+            to_abort.push(stale.sftp);
         }
     }
 
@@ -683,6 +737,7 @@ impl PoolInner {
                 idx += 1;
             }
         }
+        self.prune_fallback_idle(now, idle_ttl, to_abort);
     }
 
     fn pick_best_clean(
@@ -854,7 +909,10 @@ impl PoolInner {
     }
 
     // 统一判定在无干净非排斥槽位时是否允许退化共连:
-    // 红线: 只要 max_allowed > 1, 下载严禁借用任何 upload_busy > 0 || reserved_upload > 0 的槽位!
+    // - 只要池内仍有可用干净槽位或仍有扩容空间, 严禁借用对向忙碌槽位;
+    // - 当池容量受限/降级至 slots.len() >= effective_max 且池内已无任何对向空闲槽位时,
+    //   双向对称允许首路退化共连 (下载流自动实时感知 is_shared_bidirectional 压窗 <= 512 KiB 保护上传 ACK),
+    //   避免 max_allowed 降级为 2/3/4 且上传占满槽位时下载被永久饿死.
     fn allow_degraded_dirty(
         &self,
         lane: TransferLane,
@@ -862,21 +920,16 @@ impl PoolInner {
         require_distinct: bool,
         exclude_link_ids: &[u64],
     ) -> bool {
-        match lane {
-            TransferLane::Download => effective_max <= 1,
-            TransferLane::Upload => {
-                let no_clean_anywhere = !self.slots.iter().any(|s| {
-                    !s.retired
-                        && !s.lemon
-                        && s.link.is_alive()
-                        && s.opposite_lane_load(TransferLane::Upload) == 0
-                });
-                effective_max <= 1
-                    || (no_clean_anywhere
-                        && self.slots.len() >= effective_max
-                        && (!require_distinct || exclude_link_ids.is_empty()))
-            }
-        }
+        let no_clean_anywhere = !self.slots.iter().any(|s| {
+            !s.retired
+                && !s.lemon
+                && s.link.is_alive()
+                && s.opposite_lane_load(lane) == 0
+        });
+        effective_max <= 1
+            || (no_clean_anywhere
+                && self.slots.len() >= effective_max
+                && (!require_distinct || exclude_link_ids.is_empty()))
     }
 }
 
@@ -1109,7 +1162,7 @@ impl TransferPool {
         inner.is_link_shared_bidirectional(link_id)
     }
 
-    /// 结合当前池内通道限额状态计算建议的小文件并发数 (低 `MaxSessions` 单连下自动收敛至 1).
+    /// 结合当前池内通道限额与主连接兜底状态计算建议的小文件并发数 (主连兜底或低 `MaxSessions` 单连下自动收敛至 1).
     pub fn recommended_small_file_concurrency(&self, default_concurrency: usize) -> usize {
         let inner = self
             .shared
@@ -1117,6 +1170,15 @@ impl TransferPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
+        let has_live_dedicated = inner.slots.iter().any(|s| s.link.is_alive());
+        let in_fallback_primary = !has_live_dedicated
+            && (!self.shared.dialer.can_dial_dedicated()
+                || inner.cooldown.as_ref().is_some_and(|c| now < c.until)
+                || inner.fallback_in_use() > 0
+                || inner.fallback_idle_channel.is_some());
+        if in_fallback_primary {
+            return 1;
+        }
         let effective_max = inner.effective_max_conns(&self.shared.config, now);
         if effective_max <= 1
             && inner
@@ -1334,6 +1396,7 @@ impl TransferPool {
                     inner.draining_slots.push(slot);
                 }
             }
+            inner.drain_fallback_idle(&mut to_abort);
         }
         let _ = self.shared.retired_tx.send(true);
         abort_all(to_abort);
@@ -1365,6 +1428,7 @@ impl TransferPool {
                 slot.drain_idle_into(&mut to_abort);
                 to_force_close.push(slot.link);
             }
+            inner.drain_fallback_idle(&mut to_abort);
         }
         let _ = self.shared.retired_tx.send(true);
         abort_all(to_abort);
@@ -1472,6 +1536,43 @@ impl TransferPool {
         abort_all(to_abort);
         if changed {
             self.shared.state_notify.notify_waiters();
+        }
+    }
+
+    /// 查询当前连接池的并行上传门控 3 实测结论缓存.
+    pub fn parallel_upload_support(&self) -> ParallelUploadSupport {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .parallel_upload_support
+            .clone()
+    }
+
+    /// 门控 3 通过后记录本连接池支持并行上传 (若已被显式禁用则保持禁用).
+    pub fn mark_parallel_upload_verified(&self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(inner.parallel_upload_support, ParallelUploadSupport::Unknown) {
+            inner.parallel_upload_support = ParallelUploadSupport::Verified;
+        }
+    }
+
+    /// 门控 3 证实服务端存在隔离写句柄或拒绝并发写后, 会话内禁用并行上传防止重复探针重置.
+    pub fn disable_parallel_upload(&self, reason: impl Into<String>) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(
+            inner.parallel_upload_support,
+            ParallelUploadSupport::Disabled(_)
+        ) {
+            inner.parallel_upload_support = ParallelUploadSupport::Disabled(reason.into());
         }
     }
 
@@ -1893,7 +1994,7 @@ impl TransferPool {
                 }
 
                 AcquirePlan::FallbackPrimary { reason } => {
-                    return self
+                    if let Some(lease) = self
                         .acquire_on_fallback_primary(
                             lane,
                             exclude_link_ids,
@@ -1902,7 +2003,10 @@ impl TransferPool {
                             &mut cancel_rx,
                             &mut retired_rx,
                         )
-                        .await;
+                        .await?
+                    {
+                        return Ok(lease);
+                    }
                 }
             }
         }
@@ -2411,66 +2515,267 @@ impl TransferPool {
         reason: String,
         cancel_rx: &mut watch::Receiver<bool>,
         retired_rx: &mut watch::Receiver<bool>,
-    ) -> Result<ChannelLease> {
-        let Some(primary) = self.shared.dialer.fallback_primary_link() else {
-            return Err(PoolError::DialFailed(reason).into());
-        };
-        if !primary.is_alive() {
-            return Err(PoolError::DialFailed(reason).into());
+    ) -> Result<Option<ChannelLease>> {
+        enum FallbackStep {
+            Reused {
+                sftp: Arc<dyn SftpClient>,
+                degraded_shared: bool,
+            },
+            Open(FallbackReserveGuard),
+            Wait(Duration),
+            RetryDedicated,
+            Err(PoolError),
         }
-        let meta = primary.meta().clone();
-        if require_distinct && exclude_link_ids.contains(&meta.link_id) {
-            return Err(PoolError::NoDistinctLink.into());
+
+        let mut channel_refusals = 0u32;
+        let mut zero_in_use_refusals = 0u32;
+        loop {
+            if is_cancelled(cancel_rx) {
+                return Err(PoolError::Cancelled.into());
+            }
+            if is_cancelled(retired_rx) {
+                return Err(self.retired_error().into());
+            }
+
+            let Some(primary) = self.shared.dialer.fallback_primary_link() else {
+                return Err(PoolError::DialFailed(reason).into());
+            };
+            if !primary.is_alive() {
+                return Err(PoolError::DialFailed(reason).into());
+            }
+            let meta = primary.meta().clone();
+            if require_distinct && exclude_link_ids.contains(&meta.link_id) {
+                return Err(PoolError::NoDistinctLink.into());
+            }
+
+            let state_notified = self.shared.state_notify.notified();
+            tokio::pin!(state_notified);
+            state_notified.as_mut().enable();
+
+            let mut to_abort = Vec::new();
+            let step = {
+                let mut inner = self
+                    .shared
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if inner.force_closed {
+                    FallbackStep::Err(PoolError::ForceClosed)
+                } else if inner.retired {
+                    FallbackStep::Err(PoolError::Retired)
+                } else {
+                    let now = Instant::now();
+                    inner.prune_fallback_idle(
+                        now,
+                        self.shared.config.idle_channel_ttl,
+                        &mut to_abort,
+                    );
+                    let can_dial_dedicated = self.shared.dialer.can_dial_dedicated();
+                    let can_retry_dedicated = can_dial_dedicated
+                        && (inner.slots.iter().any(|s| s.link.is_alive())
+                            || inner.cooldown.as_ref().is_none_or(|c| now >= c.until));
+                    if can_retry_dedicated {
+                        // 专连池已有存活槽位或建连冷却已到期, 退回外层重新规划专连扩容或复用.
+                        FallbackStep::RetryDedicated
+                    } else {
+                        if inner.fallback_link_id != Some(meta.link_id) {
+                            inner.drain_fallback_idle(&mut to_abort);
+                            inner.fallback_link_id = Some(meta.link_id);
+                            let cap = if meta.max_channels == 0 {
+                                FALLBACK_PRIMARY_MAX_CHANNELS
+                            } else {
+                                meta.max_channels
+                                    .min(FALLBACK_PRIMARY_MAX_CHANNELS)
+                                    .max(1)
+                            };
+                            inner.fallback_max_channels = cap;
+                        }
+                        let cap = inner.fallback_max_channels.max(1);
+                        if inner.fallback_in_use() < cap {
+                            if let Some(idle) = inner.fallback_idle_channel.take() {
+                                match lane {
+                                    TransferLane::Upload => {
+                                        inner.fallback_upload_busy =
+                                            inner.fallback_upload_busy.saturating_add(1);
+                                    }
+                                    TransferLane::Download => {
+                                        inner.fallback_download_busy =
+                                            inner.fallback_download_busy.saturating_add(1);
+                                    }
+                                }
+                                let degraded_shared = inner.fallback_upload_busy > 0
+                                    && inner.fallback_download_busy > 0;
+                                FallbackStep::Reused {
+                                    sftp: idle.sftp,
+                                    degraded_shared,
+                                }
+                            } else {
+                                inner.fallback_opening = inner.fallback_opening.saturating_add(1);
+                                FallbackStep::Open(FallbackReserveGuard::new(self.shared.clone()))
+                            }
+                        } else {
+                            // 等待时长受剩余冷却时间封顶, 避免冷却结束后仍多睡一整轮重试间隔.
+                            let retry_interval = self.shared.config.channel_wait_retry_interval;
+                            let wait_for = if can_dial_dedicated {
+                                inner.cooldown.as_ref().map_or(retry_interval, |c| {
+                                    c.until
+                                        .saturating_duration_since(now)
+                                        .min(retry_interval)
+                                })
+                            } else {
+                                retry_interval
+                            };
+                            FallbackStep::Wait(wait_for)
+                        }
+                    }
+                }
+            };
+            abort_all(to_abort);
+
+            match step {
+                FallbackStep::Err(err) => return Err(err.into()),
+                FallbackStep::RetryDedicated => return Ok(None),
+                FallbackStep::Reused {
+                    sftp,
+                    degraded_shared,
+                } => {
+                    return Ok(Some(ChannelLease {
+                        shared: self.shared.clone(),
+                        sftp,
+                        meta,
+                        lane,
+                        degraded_shared,
+                        reused_idle: true,
+                        fallback_primary: true,
+                        healthy: AtomicBool::new(true),
+                        released: AtomicBool::new(false),
+                    }));
+                }
+                FallbackStep::Wait(wait_for) => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_watch_true(cancel_rx) => return Err(PoolError::Cancelled.into()),
+                        _ = wait_watch_true(retired_rx) => return Err(self.retired_error().into()),
+                        _ = &mut state_notified => {}
+                        _ = tokio::time::sleep(wait_for) => {}
+                    }
+                }
+                FallbackStep::Open(reserve) => {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(cancel_rx) => return Err(PoolError::Cancelled.into()),
+                        _ = wait_watch_true(retired_rx) => return Err(self.retired_error().into()),
+                        res = tokio::time::timeout(self.shared.config.channel_open_timeout, primary.open_sftp()) => res,
+                    };
+                    let sftp = match open_res {
+                        Ok(Ok(sftp)) => sftp,
+                        Ok(Err(err)) => {
+                            drop(reserve);
+                            if !primary.is_alive() {
+                                return Err(err);
+                            }
+                            if is_channel_open_limit_error(&err) {
+                                let mut to_abort = Vec::new();
+                                let (drained_idle, other_in_use) = {
+                                    let mut inner = self
+                                        .shared
+                                        .inner
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let drained = inner.drain_fallback_idle(&mut to_abort);
+                                    let in_use = inner.fallback_in_use();
+                                    inner.fallback_max_channels =
+                                        inner.fallback_max_channels.min(in_use.max(1));
+                                    (drained, in_use)
+                                };
+                                abort_all(to_abort);
+                                self.shared.state_notify.notify_waiters();
+
+                                channel_refusals = channel_refusals.saturating_add(1);
+                                if channel_refusals > MAX_CHANNEL_LIMIT_RETRIES {
+                                    return Err(err);
+                                }
+                                if other_in_use == 0 {
+                                    zero_in_use_refusals = zero_in_use_refusals.saturating_add(1);
+                                }
+                                if drained_idle > 0
+                                    || (other_in_use == 0 && zero_in_use_refusals == 1)
+                                {
+                                    let backoff = self.shared.config.channel_refusal_backoff;
+                                    if !backoff.is_zero() {
+                                        tokio::select! {
+                                            biased;
+                                            _ = wait_watch_true(cancel_rx) => return Err(PoolError::Cancelled.into()),
+                                            _ = wait_watch_true(retired_rx) => return Err(self.retired_error().into()),
+                                            _ = tokio::time::sleep(backoff) => {}
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if other_in_use > 0 {
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            drop(reserve);
+                            return Err(PoolError::ChannelOpenTimeout.into());
+                        }
+                    };
+
+                    let commit_res = {
+                        let mut inner = self
+                            .shared
+                            .inner
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if inner.force_closed {
+                            Err(PoolError::ForceClosed)
+                        } else if inner.retired {
+                            Err(PoolError::Retired)
+                        } else {
+                            reserve.disarm();
+                            inner.fallback_opening = inner.fallback_opening.saturating_sub(1);
+                            inner.fallback_link_id = Some(meta.link_id);
+                            match lane {
+                                TransferLane::Upload => {
+                                    inner.fallback_upload_busy =
+                                        inner.fallback_upload_busy.saturating_add(1);
+                                }
+                                TransferLane::Download => {
+                                    inner.fallback_download_busy =
+                                        inner.fallback_download_busy.saturating_add(1);
+                                }
+                            }
+                            Ok(inner.fallback_upload_busy > 0 && inner.fallback_download_busy > 0)
+                        }
+                    };
+
+                    match commit_res {
+                        Ok(degraded_shared) => {
+                            self.shared.state_notify.notify_waiters();
+                            return Ok(Some(ChannelLease {
+                                shared: self.shared.clone(),
+                                sftp,
+                                meta,
+                                lane,
+                                degraded_shared,
+                                reused_idle: false,
+                                fallback_primary: true,
+                                healthy: AtomicBool::new(true),
+                                released: AtomicBool::new(false),
+                            }));
+                        }
+                        Err(err) => {
+                            sftp.abort();
+                            drop(reserve);
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
         }
-
-        let sftp = tokio::select! {
-            biased;
-            _ = wait_watch_true(cancel_rx) => return Err(PoolError::Cancelled.into()),
-            _ = wait_watch_true(retired_rx) => return Err(self.retired_error().into()),
-            res = tokio::time::timeout(self.shared.config.channel_open_timeout, primary.open_sftp()) => {
-                res.map_err(|_| Error::from(PoolError::ChannelOpenTimeout))??
-            }
-        };
-
-        let degraded_shared = {
-            let mut inner = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if inner.force_closed {
-                drop(inner);
-                sftp.abort();
-                return Err(PoolError::ForceClosed.into());
-            }
-            if inner.retired {
-                drop(inner);
-                sftp.abort();
-                return Err(PoolError::Retired.into());
-            }
-            inner.fallback_link_id = Some(meta.link_id);
-            match lane {
-                TransferLane::Upload => {
-                    inner.fallback_upload_busy = inner.fallback_upload_busy.saturating_add(1);
-                }
-                TransferLane::Download => {
-                    inner.fallback_download_busy = inner.fallback_download_busy.saturating_add(1);
-                }
-            }
-            inner.fallback_upload_busy > 0 && inner.fallback_download_busy > 0
-        };
-
-        Ok(ChannelLease {
-            shared: self.shared.clone(),
-            sftp,
-            meta,
-            lane,
-            degraded_shared,
-            reused_idle: false,
-            fallback_primary: true,
-            healthy: AtomicBool::new(true),
-            released: AtomicBool::new(false),
-        })
     }
 
     fn remove_dead_link(&self, link_id: u64) {
@@ -2641,9 +2946,6 @@ impl ChannelLease {
     /// 标记通道不健康并将底层连接标为可疑 (清空该连空闲通道, 下次复用前先探活).
     pub fn mark_link_suspect(&self) {
         self.mark_unhealthy();
-        if self.fallback_primary {
-            return;
-        }
         let mut to_abort = Vec::new();
         {
             let mut inner = self
@@ -2651,7 +2953,11 @@ impl ChannelLease {
                 .inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(slot) = inner
+            if self.fallback_primary {
+                if inner.fallback_link_id == Some(self.meta.link_id) {
+                    inner.drain_fallback_idle(&mut to_abort);
+                }
+            } else if let Some(slot) = inner
                 .slots
                 .iter_mut()
                 .find(|s| s.meta.link_id == self.meta.link_id)
@@ -2677,6 +2983,15 @@ impl ChannelLease {
 
         let healthy = self.healthy.load(Ordering::Acquire) && !self.sftp.is_closed();
         if self.fallback_primary {
+            let primary_matches = healthy
+                && self
+                    .shared
+                    .dialer
+                    .fallback_primary_link()
+                    .is_some_and(|p| p.is_alive() && p.meta().link_id == self.meta.link_id);
+            let now = Instant::now();
+            let mut to_abort = Vec::new();
+            let mut recycled = false;
             {
                 let mut inner = self
                     .shared
@@ -2692,9 +3007,30 @@ impl ChannelLease {
                             inner.fallback_download_busy.saturating_sub(1);
                     }
                 }
+                inner.prune_fallback_idle(
+                    now,
+                    self.shared.config.idle_channel_ttl,
+                    &mut to_abort,
+                );
+                let pool_stopped = inner.retired || inner.force_closed;
+                if primary_matches
+                    && !pool_stopped
+                    && inner.fallback_link_id == Some(self.meta.link_id)
+                    && inner.fallback_idle_channel.is_none()
+                    && inner.fallback_in_use() < inner.fallback_max_channels.max(1)
+                {
+                    inner.fallback_idle_channel = Some(IdleChannel {
+                        sftp: self.sftp.clone(),
+                        returned_at: now,
+                    });
+                    recycled = true;
+                }
             }
-            // 主连接兜底通道不缓存空闲会话, 直接中止通道但绝不关闭主 SSH 连接.
-            self.sftp.abort();
+            abort_all(to_abort);
+            // 未复用进短缓存的兜底通道立即中止释放远端会话名额, 但绝不关闭主 SSH 连接.
+            if !recycled {
+                self.sftp.abort();
+            }
             self.shared.state_notify.notify_waiters();
             return;
         }
@@ -2837,6 +3173,42 @@ impl Drop for ReserveGuard {
             }
         }
         graceful_close_all(to_graceful_close);
+        self.shared.state_notify.notify_waiters();
+    }
+}
+
+// 主连接兜底通道打开预留 RAII 守卫: open_sftp 失败或被取消时自动归还 fallback_opening 计数并唤醒等待者.
+struct FallbackReserveGuard {
+    shared: Arc<PoolShared>,
+    active: AtomicBool,
+}
+
+impl FallbackReserveGuard {
+    fn new(shared: Arc<PoolShared>) -> Self {
+        Self {
+            shared,
+            active: AtomicBool::new(true),
+        }
+    }
+
+    fn disarm(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for FallbackReserveGuard {
+    fn drop(&mut self) {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.fallback_opening = inner.fallback_opening.saturating_sub(1);
+        }
         self.shared.state_notify.notify_waiters();
     }
 }
@@ -3126,6 +3498,7 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         links: Mutex<Vec<Arc<FakeLink>>>,
+        fail_first: AtomicUsize,
         fail_after: Option<usize>,
         fail_kind: DialErrorKind,
         server_channel_cap: Option<usize>,
@@ -3144,6 +3517,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 links: Mutex::new(Vec::new()),
+                fail_first: AtomicUsize::new(0),
                 fail_after: None,
                 fail_kind: DialErrorKind::Transient,
                 server_channel_cap: None,
@@ -3162,6 +3536,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 links: Mutex::new(Vec::new()),
+                fail_first: AtomicUsize::new(0),
                 fail_after: Some(limit),
                 fail_kind: kind,
                 server_channel_cap: None,
@@ -3180,6 +3555,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 links: Mutex::new(Vec::new()),
+                fail_first: AtomicUsize::new(0),
                 fail_after: None,
                 fail_kind: DialErrorKind::Transient,
                 server_channel_cap: Some(cap),
@@ -3198,6 +3574,7 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 links: Mutex::new(Vec::new()),
+                fail_first: AtomicUsize::new(0),
                 fail_after: None,
                 fail_kind: DialErrorKind::Transient,
                 server_channel_cap: None,
@@ -3206,6 +3583,10 @@ mod tests {
                 fallback_primary: Mutex::new(None),
                 can_dial: AtomicBool::new(true),
             })
+        }
+
+        fn set_fail_first(&self, count: usize) {
+            self.fail_first.store(count, Ordering::Release);
         }
 
         fn set_gate(&self, gate: Option<Arc<DialGate>>) {
@@ -3257,6 +3638,13 @@ mod tests {
                     if !gate.released.load(Ordering::Acquire) {
                         fut.await;
                     }
+                }
+
+                if attempt < self.fail_first.load(Ordering::Acquire) {
+                    return Err(Error::new(PoolDialError {
+                        kind: self.fail_kind,
+                        message: format!("transient dial failure at attempt {attempt}"),
+                    }));
                 }
 
                 if let Some(limit) = self.fail_after
@@ -4522,5 +4910,308 @@ mod tests {
             .expect("连接池退役必须立即唤醒 wait_for_pool_change")
             .unwrap();
         assert!(!retire_res);
+    }
+
+    #[tokio::test]
+    async fn degraded_pool_2_to_4_links_never_starves_download_under_active_uploads() {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        for cap in [2usize, 3, 4] {
+            let dialer = FakeDialer::with_fail_after(cap, DialErrorKind::ConnectionLimit);
+            let pool = TransferPool::with_config(dialer, test_config());
+
+            // 上传先占满全部 cap 条专连; 随后下载首路尝试扩第 cap+1 条触发 ConnectionLimit 降级至 max_allowed = cap,
+            // 绝不能在 WaitState 中永久饿死, 必须对称退化为 degraded_shared = true 并立即返回.
+            let mut ups = Vec::new();
+            let mut up_ids = Vec::new();
+            for _ in 0..cap {
+                let u = pool
+                    .acquire_distinct_channel(TransferLane::Upload, &up_ids, &cancel_rx)
+                    .await
+                    .unwrap();
+                up_ids.push(u.link_id());
+                ups.push(u);
+            }
+
+            let dl1 = tokio::time::timeout(
+                Duration::from_secs(1),
+                pool.acquire_channel(TransferLane::Download, &cancel_rx),
+            )
+            .await
+            .expect("降级池满载上传时下载首路绝不能饿死")
+            .unwrap();
+            assert_eq!(pool.snapshot().max_allowed_conns, cap);
+            assert!(dl1.degraded_shared);
+            assert!(dl1.is_shared_bidirectional());
+
+            // 额外多路独立下载 (exclude 非空) 仍不得继续侵入其余上传槽位.
+            let dl2 = pool
+                .acquire_distinct_channel(TransferLane::Download, &[dl1.link_id()], &cancel_rx)
+                .await;
+            assert!(is_no_distinct_link(&dl2.unwrap_err()));
+
+            drop(dl1);
+            drop(ups);
+        }
+    }
+
+    #[test]
+    fn parallel_upload_support_state_transitions() {
+        let pool = TransferPool::with_config(FakeDialer::new(), test_config());
+        assert_eq!(pool.parallel_upload_support(), ParallelUploadSupport::Unknown);
+
+        pool.mark_parallel_upload_verified();
+        assert_eq!(
+            pool.parallel_upload_support(),
+            ParallelUploadSupport::Verified
+        );
+
+        pool.disable_parallel_upload("fstat probe mismatch");
+        assert_eq!(
+            pool.parallel_upload_support(),
+            ParallelUploadSupport::Disabled("fstat probe mismatch".into())
+        );
+
+        // 禁用后不得被后续 verified 覆盖.
+        pool.mark_parallel_upload_verified();
+        assert_eq!(
+            pool.parallel_upload_support(),
+            ParallelUploadSupport::Disabled("fstat probe mismatch".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_primary_caps_concurrency_reuses_idle_and_handles_channel_limit() {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        // 1) 无法拨专连 (如非可复用认证) 时, 建议小文件并发必须直接收敛至 1, 且顺序租约 0-RTT 复用单条兜底通道.
+        let dialer = FakeDialer::new();
+        dialer.can_dial.store(false, Ordering::Release);
+        let primary = FakeLink::new(700, MockFs::shared(), 8);
+        dialer.set_fallback_primary(primary.clone());
+        let pool = TransferPool::with_config(dialer, test_config());
+
+        assert_eq!(pool.recommended_small_file_concurrency(6), 1);
+
+        let l1 = pool
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(l1.is_fallback_primary());
+        assert!(!l1.reused_idle());
+        assert_eq!(primary.opens(), 1);
+        drop(l1);
+
+        let l2 = pool
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(l2.is_fallback_primary());
+        assert!(l2.reused_idle(), "健康主连兜底通道应被下一次顺序请求 0-RTT 复用");
+        assert_eq!(primary.opens(), 1);
+
+        // 2) 并发租约严格受 FALLBACK_PRIMARY_MAX_CHANNELS (2) 限制, 第 3 个请求须等待直至前序释放并复用.
+        let l3 = pool
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(primary.opens(), 2);
+
+        let pool_c = pool.clone();
+        let cancel_c = cancel_rx.clone();
+        let waiter = tokio::spawn(async move {
+            pool_c
+                .acquire_channel(TransferLane::Upload, &cancel_c)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished(), "达到主连兜底并发上限后第 3 路必须排队等待");
+
+        drop(l2);
+        let l4 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("释放兜底通道后等待方应立即唤醒")
+            .unwrap()
+            .unwrap();
+        assert!(l4.reused_idle(), "前序健康通道归还后等待方应直接复用");
+        assert_eq!(primary.opens(), 2);
+        drop(l3);
+        drop(l4);
+
+        // 池优雅退役必须清理缓存的兜底空闲通道, 且绝不关闭主 SSH 连接.
+        pool.retire_graceful();
+        assert!(primary.is_alive());
+        assert_eq!(primary.force_closed(), 0);
+        assert_eq!(primary.graceful_closed(), 0);
+
+        // 3) 服务端主连仅允许 1 条 SFTP 通道 (MaxSessions 紧张) 时, 遇 ChannelOpenFailure 须收紧至 1 并在前序释放后无损复用.
+        let dialer_cap1 = FakeDialer::with_fail_after(0, DialErrorKind::AuthRejected);
+        let primary_cap1 = FakeLink::with_server_cap(701, MockFs::shared(), 8, 1);
+        dialer_cap1.set_fallback_primary(primary_cap1.clone());
+        let pool_cap1 = TransferPool::with_config(dialer_cap1, test_config());
+
+        let first = pool_cap1
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(primary_cap1.opens(), 1);
+        // 首次建专连失败进入退避冷却期后, 建议小文件并发也必须降为 1.
+        assert_eq!(pool_cap1.recommended_small_file_concurrency(6), 1);
+
+        let pool_cap1_c = pool_cap1.clone();
+        let cancel_cap1_c = cancel_rx.clone();
+        let second_task = tokio::spawn(async move {
+            pool_cap1_c
+                .acquire_channel(TransferLane::Upload, &cancel_cap1_c)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !second_task.is_finished(),
+            "主连仅剩 1 条 SFTP 名额时并发第 2 路遇 ChannelOpenFailure 应收紧并等待复用"
+        );
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(1), second_task)
+            .await
+            .expect("释放唯一主连通道后第 2 路应复用成功")
+            .unwrap()
+            .unwrap();
+        assert!(second.is_fallback_primary());
+        assert!(second.reused_idle());
+        assert_eq!(primary_cap1.opens(), 1);
+        drop(second);
+        assert!(primary_cap1.is_alive());
+        assert_eq!(primary_cap1.force_closed(), 0);
+    }
+
+    #[tokio::test]
+    async fn fallback_waiter_exits_to_dedicated_link_when_cooldown_expires_or_slot_appears() {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        // 1) 瞬态建专连失败进入冷却期并占满主连兜底通道后, 排队等待方在冷却到期时应及时退出兜底循环并建立专连,
+        //    且不会在冷却结束后额外多睡一整轮 channel_wait_retry_interval.
+        let dialer = FakeDialer::new();
+        dialer.set_fail_first(1);
+        let primary = FakeLink::new(800, MockFs::shared(), 8);
+        dialer.set_fallback_primary(primary.clone());
+        let cfg = PoolConfig {
+            channel_wait_retry_interval: Duration::from_secs(5),
+            ..test_config()
+        };
+        let pool = TransferPool::with_config(dialer.clone(), cfg.clone());
+
+        let l1 = pool
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .unwrap();
+        let l2 = pool
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(l1.is_fallback_primary());
+        assert!(l2.is_fallback_primary());
+        assert_eq!(dialer.dial_attempts.load(Ordering::Acquire), 1);
+
+        // 将冷却截止点缩短至 120ms (远小于 5s 重试间隔), 验证等待方在两路兜底租约全程未释放时仍能准时退出并切回专连.
+        {
+            let mut inner = pool
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cool = inner.cooldown.as_mut().expect("瞬态拨号失败后应处于冷却期");
+            cool.until = Instant::now() + Duration::from_millis(120);
+        }
+
+        let pool_c = pool.clone();
+        let cancel_c = cancel_rx.clone();
+        let waiter = tokio::spawn(async move {
+            pool_c
+                .acquire_channel(TransferLane::Upload, &cancel_c)
+                .await
+        });
+
+        let l3 = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("冷却到期后等待方应退出主连兜底并迅速建立专连, 而非空等 5s 或长任务结束")
+            .unwrap()
+            .unwrap();
+        assert!(!l3.is_fallback_primary(), "冷却到期后应切回独立专连而非继续走主连兜底");
+        assert_ne!(l3.link_id(), primary.meta.link_id);
+        assert_eq!(dialer.dial_attempts.load(Ordering::Acquire), 2);
+        // 确认前两路主连兜底租约全程保持占用.
+        assert!(l1.is_fallback_primary());
+        assert!(l2.is_fallback_primary());
+        drop(l3);
+        drop(l2);
+        drop(l1);
+
+        // 2) 排队任务已停在主连兜底等待中时, 若专连池出现新存活槽位并广播状态变化, 应立即唤醒并改用该专连.
+        let dialer2 = FakeDialer::new();
+        dialer2.set_fail_first(1);
+        let primary2 = FakeLink::new(801, MockFs::shared(), 8);
+        dialer2.set_fallback_primary(primary2.clone());
+        let pool2 = TransferPool::with_config(dialer2, cfg);
+
+        let f1 = pool2
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .unwrap();
+        let f2 = pool2
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(f1.is_fallback_primary());
+        assert!(f2.is_fallback_primary());
+
+        let pool2_c = pool2.clone();
+        let cancel2_c = cancel_rx.clone();
+        let waiter2 = tokio::spawn(async move {
+            pool2_c
+                .acquire_channel(TransferLane::Upload, &cancel2_c)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !waiter2.is_finished(),
+            "冷却期内且主连兜底通道占满时第 3 路必须处于等待状态"
+        );
+
+        let dedicated = FakeLink::new(802, MockFs::shared(), 8);
+        {
+            let mut inner = pool2
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut to_abort = Vec::new();
+            let mut to_close = Vec::new();
+            inner.publish_slot(
+                LinkSlot::new(dedicated.clone() as Arc<dyn PoolLinkHandle>, Instant::now()),
+                &pool2.shared.config,
+                Instant::now(),
+                &mut to_abort,
+                &mut to_close,
+            );
+            assert!(to_abort.is_empty());
+            assert!(to_close.is_empty());
+        }
+        pool2.shared.state_notify.notify_waiters();
+
+        let l_ded = tokio::time::timeout(Duration::from_secs(1), waiter2)
+            .await
+            .expect("新专连发布并唤醒后等待方应立即退出主连兜底")
+            .unwrap()
+            .unwrap();
+        assert!(!l_ded.is_fallback_primary());
+        assert_eq!(l_ded.link_id(), 802);
+        assert_eq!(dedicated.opens(), 1);
+        // 确认主连兜底的两路长租约仍未被释放.
+        assert!(f1.is_fallback_primary());
+        assert!(f2.is_fallback_primary());
+        drop(l_ded);
+        drop(f2);
+        drop(f1);
     }
 }

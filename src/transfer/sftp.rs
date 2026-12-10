@@ -4,7 +4,8 @@
 //! - 定义跨模块共享的数据类型 (`SftpHandle`/`SftpOpenFlags`/`SftpAttrs`/`SftpDirEntry`/`SftpLimits`/`SftpError`)
 //!   与对象安全的 `SftpClient` trait, 供文件传输引擎、目录浏览面板与 `MockSftp` 单元测试统一使用.
 //! - 基于 `russh 0.65.4` `Channel::split()` 实现精简零拷贝 `RusshSftpV3`:
-//!   每条通道仅 1 个后台读分发任务, 写路径串行化保护帧边界并直连 `ChannelWriteHalf::data_bytes` 复用原生有界背压.
+//!   每条通道配备 1 个后台读分发任务与 1 个后台串行写任务, 保障调用方丢弃 Future 不破坏帧边界,
+//!   并以有界队列串联 `ChannelWriteHalf::data_bytes` 保持自然背压.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, client};
@@ -16,12 +17,12 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -96,6 +97,10 @@ const EXT_LIMITS: &str = "limits@openssh.com";
 
 // 发送 SSH ChannelMsg::Close 的超时上限, 避免对端假死拖慢通道清理.
 const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+// 后台写协程的常规请求有界队列容量, 保持与上游窗口匹配的背压.
+const SFTP_WRITE_QUEUE_CAP: usize = 64;
+// 迟到孤儿句柄自动补发 SSH_FXP_CLOSE 的高优先级有界队列容量.
+const SFTP_ORPHAN_CLOSE_QUEUE_CAP: usize = 32;
 
 /// 对象安全 `SftpClient` trait 统一返回的装箱异步 Future 类型.
 pub type SftpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, SftpError>> + Send + 'a>>;
@@ -277,9 +282,11 @@ impl SftpAttrs {
         })
     }
 
-    /// 兼容不返回 Unix 权限位的对象存储/非标 SFTP 网关: 普通文件或无权限位但带 size 视为可下载文件.
+    /// 兼容不返回 Unix 权限位或仅返回权限位不含 S_IFMT 类型位的对象存储/Go/非标 SFTP 网关:
+    /// 普通文件, 或未携带文件类型位 (permissions 为 None 或 mode & S_IFMT == 0) 且带 size 视为可下载普通文件.
     pub fn is_regular_or_unknown(&self) -> bool {
-        self.is_file() || (self.permissions.is_none() && self.size.is_some())
+        self.is_file()
+            || (self.size.is_some() && self.permissions.is_none_or(|m| (m & S_IFMT) == 0))
     }
 
     /// 返回低 9 位 `rwxrwxrwx` 权限掩码.
@@ -1042,6 +1049,7 @@ struct SharedState {
     close_sent: AtomicBool,
     close_tx: watch::Sender<bool>,
     pending: Mutex<HashMap<u32, oneshot::Sender<Result<RawReply, SftpError>>>>,
+    pending_writes: AtomicUsize,
     next_id: AtomicU32,
 }
 
@@ -1053,6 +1061,7 @@ impl SharedState {
             close_sent: AtomicBool::new(false),
             close_tx,
             pending: Mutex::new(HashMap::new()),
+            pending_writes: AtomicUsize::new(0),
             next_id: AtomicU32::new(1),
         }
     }
@@ -1074,6 +1083,10 @@ impl SharedState {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn has_pending_writes(&self) -> bool {
+        self.pending_writes.load(Ordering::Acquire) > 0
+    }
+
     async fn send_channel_close_once(&self, writer: &FrameWriter) {
         if !self.close_sent.swap(true, Ordering::AcqRel) {
             let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, writer.close()).await;
@@ -1081,10 +1094,14 @@ impl SharedState {
     }
 }
 
-/// 请求取消/超时清理守卫: 若调用方在收到回包前丢弃 Future, 立刻摘除 `pending` 条目杜绝内存泄漏.
+/// 请求取消/超时清理守卫:
+/// 若调用方在消费回包前丢弃 Future, 立即摘除 `pending` 条目并检查 `oneshot` 缓冲中是否已有已落地但未消费的
+/// `SSH_FXP_HANDLE`; 若存在则补发 `SSH_FXP_CLOSE` (队列满或已关闭时关闭通道兜底), 彻底消除 `tx.send` 与取消竞态.
 struct PendingRequestGuard {
     id: u32,
     shared: Arc<SharedState>,
+    orphan_close_tx: mpsc::Sender<Bytes>,
+    rx: oneshot::Receiver<Result<RawReply, SftpError>>,
     active: bool,
 }
 
@@ -1096,7 +1113,10 @@ impl PendingRequestGuard {
 
 impl Drop for PendingRequestGuard {
     fn drop(&mut self) {
-        if self.active {
+        if !self.active {
+            return;
+        }
+        {
             let mut guard = self
                 .shared
                 .pending
@@ -1104,26 +1124,47 @@ impl Drop for PendingRequestGuard {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.remove(&self.id);
         }
+        self.rx.close();
+        if let Ok(Ok(reply)) = self.rx.try_recv()
+            && let Err(err) = enqueue_orphan_handle_close(&self.shared, &self.orphan_close_tx, reply)
+        {
+            self.shared.shutdown(err);
+        }
     }
 }
 
-/// 帧写入原子性守卫: 若调用方在多包帧 (`> 32 KiB`) 写到一半时取消 Future,
-/// 立即关闭通道, 防止半截 SFTP 帧污染后续复用请求.
-struct WriteFrameGuard {
+/// 跟踪已发起但尚未由写协程刷入底层通道的常规请求计数:
+/// 调用方入队前递增, 入队成功后由写协程接管并在写完后递减, 入队前取消时自动回退.
+struct PendingWriteGuard {
     shared: Arc<SharedState>,
-    armed: bool,
+    active: bool,
 }
 
-impl WriteFrameGuard {
+impl PendingWriteGuard {
+    fn new(shared: Arc<SharedState>) -> Self {
+        shared.pending_writes.fetch_add(1, Ordering::AcqRel);
+        Self {
+            shared,
+            active: true,
+        }
+    }
+
+    fn adopt(shared: Arc<SharedState>) -> Self {
+        Self {
+            shared,
+            active: true,
+        }
+    }
+
     fn disarm(&mut self) {
-        self.armed = false;
+        self.active = false;
     }
 }
 
-impl Drop for WriteFrameGuard {
+impl Drop for PendingWriteGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.shared.shutdown(SftpError::Closed);
+        if self.active {
+            self.shared.pending_writes.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -1142,12 +1183,14 @@ async fn wait_closed(rx: &mut watch::Receiver<bool>) {
 /// 基于 `russh 0.65.4` `Channel::split()` 的高性能零拷贝 SFTP v3 客户端.
 ///
 /// 并发与背压设计:
-/// - 每条通道仅 1 个后台读分发任务, 直接从 `ChannelReadHalf::wait()` 增量重组并按 `request_id` 投递 `oneshot`.
-/// - 写路径使用 `tokio::sync::Mutex<()>` 保证单个 SFTP 帧 (含 `> 32 KiB` 大写块) 原子写入 `ChannelWriteHalf::data_bytes`,
-///   杜绝并发大帧跨 SSH 包交错, 同时直接复用 `russh` 有界通道实现自然背压 (无 `UnboundedSender`).
+/// - 每条通道配备 1 个后台读分发任务, 直接从 `ChannelReadHalf::wait()` 增量重组并按 `request_id` 投递 `oneshot`;
+///   若 `open`/`opendir` 的调用方已超时或取消, 读任务收到迟到 `SSH_FXP_HANDLE` 时会自动补发 `SSH_FXP_CLOSE`.
+/// - 写路径由独立后台写协程通过有界通道串行刷入 `ChannelWriteHalf::data_bytes`:
+///   调用方取消或丢弃 Future 仅从有界队列/等待表中退出, 永不撕裂正在发送的多包 SFTP 帧, 也不误杀健康会话.
 pub struct RusshSftpV3 {
     writer: Arc<FrameWriter>,
-    write_serialize: tokio::sync::Mutex<()>,
+    write_tx: mpsc::Sender<Bytes>,
+    orphan_close_tx: mpsc::Sender<Bytes>,
     shared: Arc<SharedState>,
     server_version: u32,
     extensions: HashMap<String, String>,
@@ -1155,6 +1198,7 @@ pub struct RusshSftpV3 {
     has_posix_rename: bool,
     has_limits_extension: bool,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RusshSftpV3 {
@@ -1273,18 +1317,23 @@ impl RusshSftpV3 {
 
         let writer = Arc::new(writer);
         let shared = Arc::new(SharedState::new());
+        let (write_tx, write_rx) = mpsc::channel(SFTP_WRITE_QUEUE_CAP);
+        let (orphan_close_tx, orphan_close_rx) = mpsc::channel(SFTP_ORPHAN_CLOSE_QUEUE_CAP);
 
         let reader_task = spawn_reader_task(
             reader,
             writer.clone(),
             shared.clone(),
+            orphan_close_tx.clone(),
             decoder,
             initial_frames,
         );
+        let writer_task = spawn_writer_task(write_rx, orphan_close_rx, writer.clone(), shared.clone());
 
         let mut client = Self {
             writer,
-            write_serialize: tokio::sync::Mutex::new(()),
+            write_tx,
+            orphan_close_tx,
             shared,
             server_version,
             extensions,
@@ -1292,11 +1341,12 @@ impl RusshSftpV3 {
             has_posix_rename,
             has_limits_extension,
             reader_task: Mutex::new(Some(reader_task)),
+            writer_task: Mutex::new(Some(writer_task)),
         };
 
         // 服务端通告 limits@openssh.com 时在初始化内顺带探测一次:
-        // 仅当服务端明确业务状态拒绝或探针超时且底层通道仍健康时静默回落保守默认值;
-        // 遇通道断连、协议错包或写中途超时导致通道关闭时立即清理并向上报错, 避免向缓存返回死客户端.
+        // 仅当服务端明确业务状态拒绝或探针发包已完成、仅等回包超时且底层通道仍健康时静默回落保守默认值;
+        // 遇通道断连、协议错包或写帧本身卡死阻塞至超时时立即清理并向上报错, 避免向缓存返回死客户端.
         if has_limits_extension {
             let probe_timeout = handshake_timeout.min(DEFAULT_LIMITS_TIMEOUT);
             match tokio::time::timeout(probe_timeout, client.query_limits()).await {
@@ -1310,7 +1360,7 @@ impl RusshSftpV3 {
                     }
                 }
                 Err(_) => {
-                    if client.is_closed() {
+                    if client.is_closed() || client.shared.has_pending_writes() {
                         let _ = client.close().await;
                         return Err(SftpError::Closed);
                     }
@@ -1386,37 +1436,31 @@ impl RusshSftpV3 {
         let mut pending_guard = PendingRequestGuard {
             id,
             shared: self.shared.clone(),
+            orphan_close_tx: self.orphan_close_tx.clone(),
+            rx,
             active: true,
         };
 
         let mut close_rx = self.shared.close_tx.subscribe();
-        let write_guard = tokio::select! {
+        let mut write_guard = PendingWriteGuard::new(self.shared.clone());
+        let enqueue_res = tokio::select! {
             biased;
-            _ = wait_closed(&mut close_rx) => return Err(SftpError::Closed),
-            guard = self.write_serialize.lock() => guard,
+            _ = wait_closed(&mut close_rx) => Err(()),
+            res = self.write_tx.send(frame) => res.map_err(|_| ()),
         };
-        if self.shared.is_closed() {
-            return Err(SftpError::Closed);
+        if enqueue_res.is_err() {
+            // 若通道已由读/写协程因具体错误关闭, 优先透出原始错误而非笼统的 Closed.
+            return match pending_guard.rx.try_recv() {
+                Ok(Err(err)) => {
+                    pending_guard.disarm();
+                    Err(err)
+                }
+                _ => Err(SftpError::Closed),
+            };
         }
+        write_guard.disarm();
 
-        let mut frame_guard = WriteFrameGuard {
-            shared: self.shared.clone(),
-            armed: true,
-        };
-        let write_res = tokio::select! {
-            biased;
-            _ = wait_closed(&mut close_rx) => Err(SftpError::Closed),
-            res = self.writer.write_frame(frame) => res,
-        };
-        frame_guard.disarm();
-        drop(write_guard);
-
-        if let Err(err) = write_res {
-            self.shared.shutdown(err.clone());
-            return Err(err);
-        }
-
-        match rx.await {
+        match (&mut pending_guard.rx).await {
             Ok(Ok(reply)) => {
                 pending_guard.disarm();
                 Ok(reply)
@@ -1536,7 +1580,33 @@ fn unexpected_status_error(payload: Bytes, expected: &str) -> SftpError {
     }
 }
 
-fn dispatch_reply_frame(shared: &SharedState, mut frame: Bytes) -> Result<(), SftpError> {
+fn enqueue_orphan_handle_close(
+    shared: &SharedState,
+    orphan_close_tx: &mpsc::Sender<Bytes>,
+    mut reply: RawReply,
+) -> Result<(), SftpError> {
+    if reply.packet_type != SSH_FXP_HANDLE {
+        return Ok(());
+    }
+    // open/opendir 调用方已超时或取消, 但服务端返回了有效句柄:
+    // 通过高优先级队列补发 SSH_FXP_CLOSE 归还远端 FD; 队列满或已关闭时主动关通道兜底.
+    let raw_handle = read_bytes(&mut reply.payload)?;
+    let close_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let close_frame =
+        encode_frame(SSH_FXP_CLOSE, Some(close_id), 4 + raw_handle.len(), |buf| {
+            put_bytes_string(buf, raw_handle.as_ref())
+        })?;
+    if orphan_close_tx.try_send(close_frame).is_err() {
+        return Err(SftpError::Closed);
+    }
+    Ok(())
+}
+
+fn dispatch_reply_frame(
+    shared: &SharedState,
+    orphan_close_tx: &mpsc::Sender<Bytes>,
+    mut frame: Bytes,
+) -> Result<(), SftpError> {
     if frame.remaining() < 5 {
         return Err(SftpError::Protocol(format!(
             "SFTP 响应帧过短 ({} B < 5 B)",
@@ -1552,19 +1622,82 @@ fn dispatch_reply_frame(shared: &SharedState, mut frame: Bytes) -> Result<(), Sf
             .unwrap_or_else(PoisonError::into_inner);
         pending.remove(&request_id)
     };
-    if let Some(tx) = waiter {
-        let _ = tx.send(Ok(RawReply {
-            packet_type,
-            payload: frame,
-        }));
+    let reply = RawReply {
+        packet_type,
+        payload: frame,
+    };
+    let orphaned = match waiter {
+        Some(tx) => match tx.send(Ok(reply)) {
+            Ok(()) => None,
+            Err(Ok(unclaimed)) => Some(unclaimed),
+            Err(Err(_)) => None,
+        },
+        None => Some(reply),
+    };
+    if let Some(unclaimed) = orphaned {
+        enqueue_orphan_handle_close(shared, orphan_close_tx, unclaimed)?;
     }
     Ok(())
+}
+
+fn spawn_writer_task(
+    mut write_rx: mpsc::Receiver<Bytes>,
+    mut orphan_close_rx: mpsc::Receiver<Bytes>,
+    writer: Arc<FrameWriter>,
+    shared: Arc<SharedState>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut close_rx = shared.close_tx.subscribe();
+        let mut orphan_open = true;
+        loop {
+            if shared.is_closed() {
+                break;
+            }
+            enum OutboundFrame {
+                OrphanClose(Bytes),
+                Request(Bytes),
+            }
+            let next = tokio::select! {
+                biased;
+                _ = wait_closed(&mut close_rx) => break,
+                maybe = orphan_close_rx.recv(), if orphan_open => match maybe {
+                    Some(frame) => OutboundFrame::OrphanClose(frame),
+                    None => {
+                        orphan_open = false;
+                        continue;
+                    }
+                },
+                maybe = write_rx.recv() => match maybe {
+                    Some(frame) => OutboundFrame::Request(frame),
+                    None => break,
+                },
+            };
+            let (frame, pending_guard) = match next {
+                OutboundFrame::OrphanClose(frame) => (frame, None),
+                OutboundFrame::Request(frame) => {
+                    (frame, Some(PendingWriteGuard::adopt(shared.clone())))
+                }
+            };
+            let write_res = tokio::select! {
+                biased;
+                _ = wait_closed(&mut close_rx) => Err(SftpError::Closed),
+                res = writer.write_frame(frame) => res,
+            };
+            drop(pending_guard);
+            if let Err(err) = write_res {
+                shared.shutdown(err);
+                break;
+            }
+        }
+        shared.send_channel_close_once(&writer).await;
+    })
 }
 
 fn spawn_reader_task(
     mut reader: FrameReader,
     writer: Arc<FrameWriter>,
     shared: Arc<SharedState>,
+    orphan_close_tx: mpsc::Sender<Bytes>,
     mut decoder: FrameDecoder,
     initial_frames: Vec<Bytes>,
 ) -> JoinHandle<()> {
@@ -1575,7 +1708,7 @@ fn spawn_reader_task(
 
         // 优先派发握手阶段粘包附带的帧 (若存在).
         for frame in frames.drain(..) {
-            if let Err(err) = dispatch_reply_frame(&shared, frame) {
+            if let Err(err) = dispatch_reply_frame(&shared, &orphan_close_tx, frame) {
                 exit_error = err;
                 shared.shutdown(exit_error);
                 drop(reader);
@@ -1601,7 +1734,7 @@ fn spawn_reader_task(
                     }
                     let mut proto_err = None;
                     for frame in frames.drain(..) {
-                        if let Err(err) = dispatch_reply_frame(&shared, frame) {
+                        if let Err(err) = dispatch_reply_frame(&shared, &orphan_close_tx, frame) {
                             proto_err = Some(err);
                             break;
                         }
@@ -1626,10 +1759,15 @@ fn spawn_reader_task(
 
 impl Drop for RusshSftpV3 {
     fn drop(&mut self) {
-        // 触发读任务优雅退出并释放 ChannelReadHalf / 发送 ChannelMsg::Close; 不强行 abort 以保留关通道收尾.
+        // 触发读/写任务优雅退出并释放通道半部与发送 ChannelMsg::Close; 不强行 abort 以保留关通道收尾.
         self.shared.shutdown(SftpError::Closed);
         let _ = self
             .reader_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let _ = self
+            .writer_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -1912,14 +2050,25 @@ impl SftpClient for RusshSftpV3 {
         Box::pin(async move {
             self.shared.shutdown(SftpError::Closed);
             self.shared.send_channel_close_once(&self.writer).await;
-            let handle = self
+            let reader = self
                 .reader_task
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            if let Some(task) = handle {
-                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, task).await;
-            }
+            let writer = self
+                .writer_task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, async {
+                if let Some(task) = reader {
+                    let _ = task.await;
+                }
+                if let Some(task) = writer {
+                    let _ = task.await;
+                }
+            })
+            .await;
             Ok(())
         })
     }
@@ -4444,5 +4593,335 @@ mod tests {
         assert_eq!(decoder.buf.capacity(), 0);
         // 确认解码出的 frame 不与 decoder.buf 共享残留大分配 (frame 已独立切出, decoder.buf 已重置为新空缓冲).
         assert_ne!(decoder.buf.as_ptr(), out[0].as_ptr());
+    }
+
+    #[tokio::test]
+    async fn russh_sftp_v3_dropping_inflight_future_preserves_healthy_session() {
+        let (s2c_tx, s2c_rx) = mpsc::channel(8);
+        let (c2s_tx, mut c2s_rx) = mpsc::channel(1);
+        let c2s_blocker = c2s_tx.clone();
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let reader = FrameReader::Test(s2c_rx);
+        let writer = FrameWriter::Test {
+            tx: c2s_tx,
+            closed_flag: closed_flag.clone(),
+        };
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let _init = c2s_rx.recv().await.unwrap();
+            // 预先塞满容量为 1 的出站队列, 让后续请求在后台写协程的 write_frame 中阻塞.
+            c2s_blocker.send(Bytes::from_static(b"stall")).await.unwrap();
+            s2c_tx
+                .send(ChannelMsg::Data {
+                    data: make_version_frame(3, &[]),
+                })
+                .await
+                .unwrap();
+
+            // 等调用方取消并丢弃 Future 后再放行出站阻塞.
+            let _ = release_rx.await;
+            let marker = c2s_rx.recv().await.unwrap();
+            assert_eq!(marker.as_ref(), b"stall");
+
+            // 后台写协程仍完整交付被取消请求的帧, 通道未撕裂.
+            let cancelled_req = c2s_rx.recv().await.unwrap();
+            let (ptype1, id1, mut body1) = parse_client_request(cancelled_req);
+            assert_eq!(ptype1, SSH_FXP_STAT);
+            assert_eq!(read_string_lossy(&mut body1).unwrap(), "/cancelled");
+            let mut attr1 = BytesMut::new();
+            put_attrs(&mut attr1, &SftpAttrs::with_size(111));
+            s2c_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_ATTRS, id1, &attr1),
+                })
+                .await
+                .unwrap();
+
+            // 后续正常请求仍可在同一条健康通道上完成.
+            let ok_req = c2s_rx.recv().await.unwrap();
+            let (ptype2, id2, mut body2) = parse_client_request(ok_req);
+            assert_eq!(ptype2, SSH_FXP_STAT);
+            assert_eq!(read_string_lossy(&mut body2).unwrap(), "/after");
+            let mut attr2 = BytesMut::new();
+            put_attrs(&mut attr2, &SftpAttrs::with_size(999));
+            s2c_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_ATTRS, id2, &attr2),
+                })
+                .await
+                .unwrap();
+        });
+
+        let client = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // 写路径阻塞时主动超时丢弃 Future, 验证不会误杀底层通道.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), client.stat("/cancelled"))
+                .await
+                .is_err()
+        );
+        assert!(!client.is_closed());
+        assert!(!closed_flag.load(Ordering::Acquire));
+
+        let _ = release_tx.send(());
+        let attrs = tokio::time::timeout(Duration::from_secs(2), client.stat("/after"))
+            .await
+            .expect("放行后后续请求不应卡死")
+            .expect("丢弃在途 Future 后通道仍应保持健康");
+        assert_eq!(attrs.size, Some(999));
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn russh_sftp_v3_late_handle_reply_auto_sends_close() {
+        let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+        let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+        let (closed_seen_tx, closed_seen_rx) = oneshot::channel::<()>();
+        let raw_handle = Bytes::from_static(b"\x00\xfeleaked-handle");
+        let expected_handle = raw_handle.clone();
+
+        let server = tokio::spawn(async move {
+            let _init = server_rx.recv().await.unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_version_frame(3, &[]),
+                })
+                .await
+                .unwrap();
+
+            // 收到 OPEN 后等调用方超时丢弃 Future, 再迟到回复 SSH_FXP_HANDLE.
+            let open_req = server_rx.recv().await.unwrap();
+            let (ptype, open_id, _) = parse_client_request(open_req);
+            assert_eq!(ptype, SSH_FXP_OPEN);
+            let _ = dropped_rx.await;
+
+            let mut handle_body = BytesMut::new();
+            put_bytes_string(&mut handle_body, raw_handle.as_ref()).unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_HANDLE, open_id, &handle_body),
+                })
+                .await
+                .unwrap();
+
+            // 客户端必须自动补发 SSH_FXP_CLOSE 归还该句柄.
+            let close_req = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+                .await
+                .expect("迟到 HANDLE 后应在短时间内自动补发 CLOSE")
+                .expect("通道不应提前断开");
+            let (close_type, close_id, mut close_body) = parse_client_request(close_req);
+            assert_eq!(close_type, SSH_FXP_CLOSE);
+            assert_eq!(read_bytes(&mut close_body).unwrap(), expected_handle);
+
+            // 回复 CLOSE 后通知客户端继续发起正常 STAT, 验证会话未受影响.
+            let mut ok_status = BytesMut::new();
+            ok_status.put_u32(SftpStatusCode::Ok.as_u32());
+            put_bytes_string(&mut ok_status, b"").unwrap();
+            put_bytes_string(&mut ok_status, b"").unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_STATUS, close_id, &ok_status),
+                })
+                .await
+                .unwrap();
+            let _ = closed_seen_tx.send(());
+
+            let stat_req = server_rx.recv().await.unwrap();
+            let (stat_type, stat_id, _) = parse_client_request(stat_req);
+            assert_eq!(stat_type, SSH_FXP_STAT);
+            let mut abody = BytesMut::new();
+            put_attrs(&mut abody, &SftpAttrs::with_size(512));
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_ATTRS, stat_id, &abody),
+                })
+                .await
+                .unwrap();
+        });
+
+        let client = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(25),
+                client.open("/slow-open", SftpOpenFlags::READ, SftpAttrs::default()),
+            )
+            .await
+            .is_err()
+        );
+        let _ = dropped_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), closed_seen_rx)
+            .await
+            .expect("等待客户端自动补发 CLOSE 超时")
+            .unwrap();
+
+        let attrs = tokio::time::timeout(Duration::from_secs(2), client.stat("/healthy"))
+            .await
+            .expect("自动补发 CLOSE 后通道应保持健康")
+            .unwrap();
+        assert_eq!(attrs.size, Some(512));
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn russh_sftp_v3_dropped_after_oneshot_buffered_handle_still_sends_close() {
+        let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+        let (replied_tx, replied_rx) = oneshot::channel::<()>();
+        let (closed_seen_tx, closed_seen_rx) = oneshot::channel::<()>();
+        let raw_handle = Bytes::from_static(b"\x01\x02buffered-handle");
+        let expected_handle = raw_handle.clone();
+
+        let server = tokio::spawn(async move {
+            let _init = server_rx.recv().await.unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_version_frame(3, &[]),
+                })
+                .await
+                .unwrap();
+
+            // 收到 OPEN 后立即回复 SSH_FXP_HANDLE, 使 reader 协程在调用方再次 poll 前先将句柄送入 oneshot 缓冲.
+            let open_req = server_rx.recv().await.unwrap();
+            let (ptype, open_id, _) = parse_client_request(open_req);
+            assert_eq!(ptype, SSH_FXP_OPEN);
+            let mut handle_body = BytesMut::new();
+            put_bytes_string(&mut handle_body, raw_handle.as_ref()).unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_HANDLE, open_id, &handle_body),
+                })
+                .await
+                .unwrap();
+            let _ = replied_tx.send(());
+
+            // 调用方未再次 poll 即丢弃 open Future: PendingRequestGuard::drop 必须取出缓冲句柄并补发 CLOSE.
+            let close_req = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+                .await
+                .expect("drop 已落入 oneshot 的 HANDLE 后必须自动补发 CLOSE")
+                .expect("通道不应提前关闭");
+            let (close_type, close_id, mut close_body) = parse_client_request(close_req);
+            assert_eq!(close_type, SSH_FXP_CLOSE);
+            assert_eq!(read_bytes(&mut close_body).unwrap(), expected_handle);
+
+            let mut ok_status = BytesMut::new();
+            ok_status.put_u32(SftpStatusCode::Ok.as_u32());
+            put_bytes_string(&mut ok_status, b"").unwrap();
+            put_bytes_string(&mut ok_status, b"").unwrap();
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_STATUS, close_id, &ok_status),
+                })
+                .await
+                .unwrap();
+            let _ = closed_seen_tx.send(());
+
+            // 保持服务端存活并继续响应后续 STAT, 验证 Drop 补发 CLOSE 后会话仍健康可用.
+            let stat_req = server_rx.recv().await.unwrap();
+            let (stat_type, stat_id, _) = parse_client_request(stat_req);
+            assert_eq!(stat_type, SSH_FXP_STAT);
+            let mut abody = BytesMut::new();
+            put_attrs(&mut abody, &SftpAttrs::with_size(640));
+            server_tx
+                .send(ChannelMsg::Data {
+                    data: make_reply_frame(SSH_FXP_ATTRS, stat_id, &abody),
+                })
+                .await
+                .unwrap();
+        });
+
+        let client = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+            .await
+            .unwrap();
+        {
+            let mut open_fut = client.open("/race-open", SftpOpenFlags::READ, SftpAttrs::default());
+            // 仅驱动一次 poll 把请求入队并挂起在 rx.await, 不再继续 poll.
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(open_fut.as_mut().poll(&mut cx).is_pending());
+
+            // 等服务端发回 HANDLE 且后台读协程将其写入 oneshot.
+            replied_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // 直接 drop open_fut (模拟外层 select!/timeout 在未再次 poll rx 时取消).
+            drop(open_fut);
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), closed_seen_rx)
+            .await
+            .expect("等待 Drop 补发 CLOSE 超时")
+            .unwrap();
+        assert!(!client.is_closed());
+        let attrs = tokio::time::timeout(Duration::from_secs(2), client.stat("/still-ok"))
+            .await
+            .expect("Drop 补发 CLOSE 后后续请求不应超时")
+            .unwrap();
+        assert_eq!(attrs.size, Some(640));
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn attrs_is_regular_or_unknown_accepts_mode_without_s_ifmt() {
+        // 标准 POSIX 普通文件 (带 S_IFREG).
+        let posix_file = SftpAttrs {
+            size: Some(128),
+            permissions: Some(S_IFREG | 0o644),
+            ..SftpAttrs::default()
+        };
+        assert!(posix_file.is_regular_or_unknown());
+
+        // Go io/fs 或对象存储网关仅返回低位权限 (0o644, 不含 S_IFMT) 且带 size.
+        let gateway_file = SftpAttrs {
+            size: Some(0),
+            permissions: Some(0o644),
+            ..SftpAttrs::default()
+        };
+        assert!(gateway_file.is_regular_or_unknown());
+        assert!(!gateway_file.is_dir());
+        assert!(!gateway_file.is_symlink());
+        assert!(!gateway_file.is_other());
+
+        // 完全无 permissions 但带 size.
+        let no_perm_file = SftpAttrs {
+            size: Some(4096),
+            permissions: None,
+            ..SftpAttrs::default()
+        };
+        assert!(no_perm_file.is_regular_or_unknown());
+
+        // 无 S_IFMT 且缺少 size 时不误判为可下载文件.
+        let no_size = SftpAttrs {
+            size: None,
+            permissions: Some(0o644),
+            ..SftpAttrs::default()
+        };
+        assert!(!no_size.is_regular_or_unknown());
+
+        // 目录、符号链接与 FIFO 等显式非普通文件必须严格拒绝.
+        let dir = SftpAttrs {
+            size: Some(4096),
+            permissions: Some(S_IFDIR | 0o755),
+            ..SftpAttrs::default()
+        };
+        assert!(!dir.is_regular_or_unknown());
+
+        let symlink = SftpAttrs {
+            size: Some(16),
+            permissions: Some(S_IFLNK | 0o777),
+            ..SftpAttrs::default()
+        };
+        assert!(!symlink.is_regular_or_unknown());
+
+        let fifo = SftpAttrs {
+            size: Some(0),
+            permissions: Some(0o010644),
+            ..SftpAttrs::default()
+        };
+        assert!(!fifo.is_regular_or_unknown());
     }
 }

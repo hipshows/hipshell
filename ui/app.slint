@@ -106,8 +106,8 @@ export struct QuickCommandRow { id: string, label: string, group: string, comman
 export struct ProcessRow { pid: int, name: string, cpu-text: string, memory-text: string }
 // state: 0 未安装 / 1 下载中 / 2 已安装.
 export struct FontDownloadRow { name: string, state: int }
-// MCP 操作记录: label 为 "动作 · 客户端", detail 为对象, info 为执行内容, risk 为风险等级 (0 只读, 1 连接, 2 传输, 3 执行).
-export struct McpActivityRow { time: string, label: string, detail: string, ok: bool, info: string, error: string, risk: int }
+// MCP 操作记录: id 为稳定去重标识, label 为 "动作 · 客户端", detail 为对象, info 为执行内容, risk 为风险等级 (0 只读, 1 连接, 2 传输, 3 执行).
+export struct McpActivityRow { id: string, time: string, label: string, detail: string, ok: bool, info: string, error: string, risk: int }
 
 component Icon inherits Image {
     in property <int> index;
@@ -130,8 +130,9 @@ component Icon inherits Image {
     colorize: Theme.secondary;
 }
 
-// 加载转圈: 软件渲染器不支持图片旋转 (transform-rotation), 用矢量圆弧按帧推进起止角, 只在读取挂载时重绘.
+// 加载转圈: 软件渲染器不支持图片旋转 (transform-rotation), 用矢量圆弧按帧推进起止角; active 为 false 时卸载动画路径以停用帧循环.
 component LoadSpinner inherits Rectangle {
+    in property <bool> active: true;
     // 淡色底环衬托轮廓.
     Path {
         width: 100%; height: 100%;
@@ -143,7 +144,7 @@ component LoadSpinner inherits Rectangle {
         ArcTo { radius-x: 38; radius-y: 38; x: 12; y: 50; sweep: true; large-arc: false; }
         ArcTo { radius-x: 38; radius-y: 38; x: 88; y: 50; sweep: true; large-arc: false; }
     }
-    arc := Path {
+    if root.active: arc := Path {
         private property <angle> turn: mod(animation-tick(), 850ms) / 850ms * 360deg;
         private property <angle> span: 250deg;
         width: 100%; height: 100%;
@@ -164,6 +165,16 @@ component LoadSpinner inherits Rectangle {
             sweep: true;
             large-arc: true;
         }
+    }
+    if !root.active: Path {
+        width: 100%; height: 100%;
+        viewbox-width: 100; viewbox-height: 100;
+        stroke: Theme.accent;
+        stroke-width: root.width > 16px ? 2.2px : 1.8px;
+        stroke-line-cap: round;
+        fill: transparent;
+        MoveTo { x: 88; y: 50; }
+        ArcTo { radius-x: 38; radius-y: 38; x: 37; y: 14.3; sweep: true; large-arc: true; }
     }
 }
 
@@ -886,7 +897,7 @@ component UsageBar inherits Rectangle {
         Rectangle {
             x: 0px; height: 100%; border-radius: 3.5px; background: root.fill;
             width: max(0, min(1, root.ratio)) * parent.width;
-            animate width { duration: 300ms; easing: ease-out; }
+            animate width { duration: 120ms; easing: ease-out; }
         }
     }
 }
@@ -925,7 +936,7 @@ component McpCard inherits Rectangle {
     in property <[McpActivityRow]> activity;
     property <McpActivityRow> pop-item;
     property <length> pop-row-y;
-    property <int> pop-index;
+    property <length> list-scroll-y;
     property <bool> pop-open;
     property <length> list-x0;
     property <length> list-x1;
@@ -969,8 +980,8 @@ component McpCard inherits Rectangle {
             for item[i] in root.activity: row := Rectangle {
                 width: activity-list.visible-width; height: 42px;
                 border-radius: 5px;
-                // 详情浮层打开时所属记录显示选中色.
-                background: root.pop-open && root.pop-index == i ? Theme.selected : row-touch.has-hover ? Theme.hover : transparent;
+                // 详情浮层打开时所属记录按稳定 ID 显示选中色, 避免新记录插入后高亮错位.
+                background: root.pop-open && root.pop-item.id != "" && root.pop-item.id == item.id ? Theme.selected : row-touch.has-hover ? Theme.hover : transparent;
                 Rectangle { x: 0px; y: 7px; width: 3px; height: parent.height - 14px; border-radius: 1.5px; background: root.risk-color(item); }
                 Text { x: 10px; y: item.detail == "" ? 13px : 5px; width: parent.width - 68px; height: 16px; text: item.label; color: item.ok ? Theme.text : Theme.warning; font-size: 12px; overflow: elide; vertical-alignment: center; }
                 Text { x: parent.width - 56px; y: item.detail == "" ? 13px : 5px; width: 52px; height: 16px; text: item.time; color: Theme.muted; font-size: 10px; horizontal-alignment: right; vertical-alignment: center; }
@@ -980,9 +991,9 @@ component McpCard inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => {
                         root.pop-item = item;
-                        root.pop-index = i;
                         root.pop-row-y = row.absolute-position.y - root.absolute-position.y;
-                        // 记下列表可见区域 (卡片坐标): 浮层打开期间点到其他记录时据此换成该条.
+                        // 记下列表可见区域与滚动偏移 (卡片坐标): 浮层打开期间点到其他记录时据此换成该条.
+                        root.list-scroll-y = activity-list.content-y;
                         root.list-x0 = activity-list.absolute-position.x - root.absolute-position.x;
                         root.list-x1 = root.list-x0 + activity-list.width;
                         root.list-y0 = activity-list.absolute-position.y - root.absolute-position.y;
@@ -1014,16 +1025,14 @@ component McpCard inherits Rectangle {
         close-policy: no-auto-close;
         TouchArea {
             clicked => {
-                // 换算为卡片坐标; 列表在浮层打开期间不会滚动, 按行高推算点中的记录.
+                // 换算为卡片坐标; 列表在浮层打开期间不滚动, 按列表顶部坐标与滚动偏移直接算出点中的记录下标.
                 let l_x = self.mouse-x - root.absolute-position.x;
                 let l_y = self.mouse-y - root.absolute-position.y;
                 if l_x >= root.list-x0 && l_x < root.list-x1 && l_y >= root.list-y0 && l_y < root.list-y1 {
-                    let l_delta = floor((l_y - root.pop-row-y) / 42px);
-                    let l_index = root.pop-index + l_delta;
-                    if l_delta != 0 && l_index >= 0 && l_index < root.activity.length {
-                        root.pop-index = l_index;
+                    let l_index = floor((l_y - root.list-y0 - root.list-scroll-y) / 42px);
+                    if l_index >= 0 && l_index < root.activity.length && root.activity[l_index].id != root.pop-item.id {
                         root.pop-item = root.activity[l_index];
-                        root.pop-row-y += l_delta * 42px;
+                        root.pop-row-y = root.list-y0 + root.list-scroll-y + l_index * 42px;
                         return;
                     }
                 }
@@ -1380,6 +1389,7 @@ component PanelToggle inherits Rectangle {
 // 目录读取遮罩: 文件列表和目录树共用, 显式铺满父元素并脱离父布局尺寸推导; 挡住下层操作, 让慢网络下也能看到点击已生效.
 component LoadingMask inherits Rectangle {
     in property <string> text;
+    in property <bool> active: true;
     x: 0px; y: 0px; width: 100%; height: 100%;
     background: Theme.surface.with-alpha(0.72); border-radius: 6px;
     TouchArea {}
@@ -1389,7 +1399,7 @@ component LoadingMask inherits Rectangle {
         alignment: center; spacing: 10px;
         VerticalLayout {
             alignment: center;
-            LoadSpinner { width: 20px; height: 20px; }
+            LoadSpinner { width: 20px; height: 20px; active: root.active; }
         }
         Text { text: root.text; color: Theme.secondary; font-size: 12px; vertical-alignment: center; overflow: elide; }
     }
@@ -1728,6 +1738,7 @@ export component AppWindow inherits Window {
     in property <string> active-error-detail;
     in property <bool> active-dropped;
     in property <bool> active-reconnecting;
+    in property <bool> active-reconnect-waiting;
     in property <string> active-reconnect-text;
     property <bool> active-offline: root.has-active-session && (root.active-state == 0 || root.active-state == 4);
     // 文件区未就绪时的居中提示.
@@ -1770,6 +1781,7 @@ export component AppWindow inherits Window {
     in property <string> network-tx-line;
     in property <string> network-tx-area;
     in property <[ProcessRow]> processes;
+    in property <bool> processes-truncated;
     in-out property <int> process-sort;
     in property <[string]> network-interfaces;
     in-out property <int> network-interface-index;
@@ -1864,6 +1876,7 @@ export component AppWindow inherits Window {
     in-out property <bool> native-modifiers-valid;
     // 翻转即整窗标记为需重绘 (Windows 最小化恢复后补画, 见 native_drop).
     in-out property <bool> repaint-flip;
+    in-out property <bool> window-minimized: false;
     in-out property <bool> native-control;
     in-out property <bool> native-meta;
     in-out property <bool> native-alt;
@@ -1932,6 +1945,10 @@ export component AppWindow inherits Window {
     // 拖动边缘调整的侧栏宽度与底部面板高度 (关闭窗口时连同窗口位置大小保存, 下次启动恢复).
     in-out property <length> monitor-width: 260px;
     in-out property <length> bottom-height: 232px;
+    // 窗口缩小时动态夹紧显示尺寸, 不改写用户偏好值, 放大窗口后自动恢复.
+    private property <length> effective-monitor-width: root.monitor-expanded ? max(220px, min(root.monitor-width, min(520px, max(220px, root.width - 480px)))) : 40px;
+    private property <length> effective-bottom-height: root.bottom-collapsed ? 41px : max(150px, min(root.bottom-height, max(150px, root.height - 320px)));
+    private property <length> bottom-inner-width: max(280px, root.width - root.effective-monitor-width - 52px);
     // 快速连接与代理列表的选中项 (单击选中, 双击执行).
     private property <string> quick-selected;
     private property <string> proxy-selected;
@@ -1980,7 +1997,8 @@ export component AppWindow inherits Window {
     // 全屏程序或开启鼠标上报时把滚轮交给远端; 返回 false 表示仍由界面滚动历史.
     callback terminal-wheel(int, int, int, int) -> bool;
     callback terminal-pointer(int, int, int, bool) -> bool;
-    callback terminal-key(string, bool, bool, bool, bool) -> bool;
+    // 返回 0 交回输入框继续处理; 1 已发送远端输入并回到底部; 2 吞掉未映射快捷键避免漏字且不打断当前历史浏览.
+    callback terminal-key(string, bool, bool, bool, bool) -> int;
     callback terminal-selection(int, int, int, int, bool);
     callback choose-path(string);
     callback auth-edit(int, string);
@@ -2054,9 +2072,13 @@ export component AppWindow inherits Window {
             terminal-scroll.content-x = min(0px, 8px - z_x);
         }
         if z_y + root.cell-height + terminal-scroll.content-y > terminal-scroll.visible-height - 22px {
-            terminal-scroll.content-y = max(min(0px, terminal-scroll.visible-height - terminal-scroll.content-height), min(0px, terminal-scroll.visible-height - 22px - z_y - root.cell-height));
+            let z_target = max(min(0px, terminal-scroll.visible-height - terminal-scroll.content-height), min(0px, terminal-scroll.visible-height - 22px - z_y - root.cell-height));
+            root.synced-content-y = z_target;
+            terminal-scroll.content-y = z_target;
         } else if z_y + terminal-scroll.content-y < 8px {
-            terminal-scroll.content-y = min(0px, 8px - z_y);
+            let z_target = min(0px, 8px - z_y);
+            root.synced-content-y = z_target;
+            terminal-scroll.content-y = z_target;
         }
     }
     changed cursor-col => { root.reveal-cursor(); }
@@ -2096,21 +2118,29 @@ export component AppWindow inherits Window {
     changed modal-open => {
         if !root.modal-open && root.active-terminal-ready { terminal-input.focus(); }
     }
+    changed selection-dragging => {
+        if !self.selection-dragging { root.terminal-refresh(); }
+    }
+    // Slint 的 changed 回调延迟到事件末尾执行, 用目标值比对替代瞬时布尔锁, 避免跨微任务回声拉扯触控板平滑滚动.
+    private property <int> scroll-from-viewport: -1;
+    private property <length> synced-content-y: 1px;
     changed terminal-scroll-offset => {
-        // 用户滚动驱动的偏移变化保留触控板平滑像素位置不拉扯; 程序写入的偏移变化 (回底、历史锚定、重连) 始终精确对齐视口.
-        if !root.user-scrolling-terminal {
+        if root.terminal-scroll-offset == root.scroll-from-viewport {
+            root.scroll-from-viewport = -1;
+        } else {
+            root.scroll-from-viewport = -1;
             root.sync-terminal-scroll();
         }
         root.terminal-refresh();
     }
-    private property <bool> syncing-terminal-scroll: false;
-    private property <bool> user-scrolling-terminal: false;
     function sync-terminal-scroll() {
-        root.syncing-terminal-scroll = true;
         terminal-scroll.last-visible-h = terminal-scroll.visible-height;
         terminal-scroll.last-content-h = terminal-scroll.content-height;
-        terminal-scroll.content-y = min(0px, min(0px, terminal-scroll.visible-height - terminal-scroll.content-height) + root.terminal-scroll-offset * root.cell-height);
-        root.syncing-terminal-scroll = false;
+        let z_target = min(0px, min(0px, terminal-scroll.visible-height - terminal-scroll.content-height) + root.terminal-scroll-offset * root.cell-height);
+        if terminal-scroll.content-y != z_target {
+            root.synced-content-y = z_target;
+            terminal-scroll.content-y = z_target;
+        }
     }
     restore-terminal-view => {
         root.sync-terminal-scroll(); root.reveal-cursor();
@@ -2169,6 +2199,7 @@ export component AppWindow inherits Window {
         root.clear-terminal-selection();
         let z_was-scrolled = root.terminal-scroll-offset != 0
             || terminal-scroll.content-y != min(0px, terminal-scroll.visible-height - terminal-scroll.content-height);
+        root.scroll-from-viewport = -1;
         root.terminal-scroll-offset = 0;
         if z_was-scrolled {
             root.sync-terminal-scroll();
@@ -2234,7 +2265,9 @@ export component AppWindow inherits Window {
     // 铺满窗口的近乎透明层 (透明度 1/255, 肉眼不可见): 颜色变化使整窗进入重绘区域.
     Rectangle { x: 0; y: 0; width: 100%; height: 100%; background: root.repaint-flip ? #00000001 : #00000000; }
 
+    // 显式铺满窗口以脱离 AppWindow 根布局尺寸推导, 避免内部面板按 root.width/height 动态夹紧时形成 Slint 布局绑定环.
     VerticalBox {
+        x: 0px; y: 0px; width: 100%; height: 100%;
         padding: 12px; spacing: 10px;
         HorizontalBox {
             height: 32px; spacing: 8px; padding: 0px;
@@ -2390,11 +2423,11 @@ export component AppWindow inherits Window {
                 // 底边进度条按方向分开: 上传暖铜橙在上、下载印刷青在下, 只有一种时只显示一条 (在最底).
                 if root.transfer-up-progress >= 0: Rectangle {
                     x: 6px; y: parent.height - (transfer-button.two-bars ? 8px : 5px); width: parent.width - 12px; height: 2px; border-radius: 1px; background: Theme.border;
-                    Rectangle { x: 0px; width: parent.width * root.transfer-up-progress; height: 100%; border-radius: 1px; background: Theme.cpu; animate width { duration: 300ms; } }
+                    Rectangle { x: 0px; width: parent.width * root.transfer-up-progress; height: 100%; border-radius: 1px; background: Theme.cpu; }
                 }
                 if root.transfer-down-progress >= 0: Rectangle {
                     x: 6px; y: parent.height - 5px; width: parent.width - 12px; height: 2px; border-radius: 1px; background: Theme.border;
-                    Rectangle { x: 0px; width: parent.width * root.transfer-down-progress; height: 100%; border-radius: 1px; background: Theme.memory; animate width { duration: 300ms; } }
+                    Rectangle { x: 0px; width: parent.width * root.transfer-down-progress; height: 100%; border-radius: 1px; background: Theme.memory; }
                 }
                 // 数量角标: 个位数为正圆, 两位数及以上顺滑微扩为圆润胶囊, 外圈窗口底色描边加微阴影与按钮分明.
                 if transfer-button.active > 0: Rectangle {
@@ -2447,18 +2480,26 @@ export component AppWindow inherits Window {
                         horizontal-scrollbar-policy: root.terminal-cols <= 20 ? as-needed : always-off;
                         vertical-scrollbar-policy: always-on;
                         content-width: max(self.visible-width, max(0, root.terminal-display-cols) * root.cell-width + 16px);
-                        content-height: max(self.visible-height, (root.terminal-history-lines + (root.terminal-rows > 0 ? root.terminal-rows : max(0, root.terminal-display-rows))) * root.cell-height + 30px);
+                        // 保证可滚出行程精确等于 history-lines * cell-height, 消除视口高度非整行余数导致顶行不可达.
+                        content-height: max(self.visible-height + root.terminal-history-lines * root.cell-height, (root.terminal-history-lines + max(0, root.terminal-display-rows)) * root.cell-height + 30px);
                         changed visible-height => { root.sync-terminal-scroll(); }
                         changed content-height => { root.sync-terminal-scroll(); }
                         scrolled => {
                             root.clear-terminal-selection();
+                            root.synced-content-y = 1px;
                             let z_bottom = min(0px, self.visible-height - self.content-height);
-                            root.user-scrolling-terminal = true;
-                            root.terminal-scroll-offset = min(root.terminal-history-lines, max(0, round((self.content-y - z_bottom) / root.cell-height)));
-                            root.user-scrolling-terminal = false;
+                            let z_offset = min(root.terminal-history-lines, max(0, round((self.content-y - z_bottom) / root.cell-height)));
+                            if z_offset != root.terminal-scroll-offset {
+                                root.scroll-from-viewport = z_offset;
+                                root.terminal-scroll-offset = z_offset;
+                            }
                         }
                         changed content-y => {
-                            if root.syncing-terminal-scroll { return; }
+                            if self.content-y == root.synced-content-y {
+                                root.synced-content-y = 1px;
+                                return;
+                            }
+                            root.synced-content-y = 1px;
                             // 面板开合或历史行增长先触发布局裁剪时保持当前滚动偏移, 避免误判为历史冻结.
                             if self.visible-height != self.last-visible-h || self.content-height != self.last-content-h {
                                 root.sync-terminal-scroll();
@@ -2468,9 +2509,8 @@ export component AppWindow inherits Window {
                             let z_offset = min(root.terminal-history-lines, max(0, round((self.content-y - z_bottom) / root.cell-height)));
                             if z_offset != root.terminal-scroll-offset {
                                 root.clear-terminal-selection();
-                                root.user-scrolling-terminal = true;
+                                root.scroll-from-viewport = z_offset;
                                 root.terminal-scroll-offset = z_offset;
-                                root.user-scrolling-terminal = false;
                             }
                         }
                         Rectangle {
@@ -2567,7 +2607,9 @@ export component AppWindow inherits Window {
                             }
                             // 待提交文字先入队, 避免 Return 超过 IME 提交或粘贴内容.
                             if self.text != "" { let z_data = self.text; self.text = ""; root.return-to-live-terminal(); root.terminal-input(z_data, false); }
-                            if root.terminal-key(event.text, z_control, z_alt, z_shift, z_meta) { root.return-to-live-terminal(); return accept; }
+                            let z_key_result = root.terminal-key(event.text, z_control, z_alt, z_shift, z_meta);
+                            if z_key_result == 1 { root.return-to-live-terminal(); return accept; }
+                            if z_key_result == 2 { return accept; }
                             return reject;
                         }
                         accepted => { root.return-to-live-terminal(); root.action("terminal_enter", ""); }
@@ -2712,7 +2754,8 @@ export component AppWindow inherits Window {
                             padding-right: max(16px, (parent.width - 620px) / 2);
                             if root.active-connecting: HorizontalLayout {
                                 alignment: center; spacing: 8px;
-                                VerticalLayout { alignment: center; LoadSpinner { width: 18px; height: 18px; } }
+                                if !root.active-reconnect-waiting: VerticalLayout { alignment: center; LoadSpinner { width: 18px; height: 18px; active: !root.modal-open && !root.window-minimized; } }
+                                if root.active-reconnect-waiting: VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.caution; } }
                                 Text {
                                     text: root.active-reconnecting && root.active-reconnect-text != ""
                                         ? root.active-reconnect-text
@@ -2891,7 +2934,7 @@ export component AppWindow inherits Window {
                     }
                 }
                 files-panel := Rectangle {
-                    height: root.bottom-collapsed ? 41px : root.bottom-height; background: Theme.panel; border-radius: 8px; border-width: 1px; border-color: Theme.border; clip: true;
+                    height: root.effective-bottom-height; background: Theme.panel; border-radius: 8px; border-width: 1px; border-color: Theme.border; clip: true;
                     VerticalBox {
                         padding: 0px; spacing: 0px;
                         Rectangle {
@@ -2965,7 +3008,7 @@ export component AppWindow inherits Window {
                                         HorizontalBox {
                                             padding: 0px; spacing: 6px;
                                             Rectangle {
-                                                width: 240px; background: Theme.surface; border-radius: 5px; border-width: 1px; border-color: Theme.border; clip: true;
+                                                width: min(240px, max(140px, root.bottom-inner-width * 0.34)); background: Theme.surface; border-radius: 5px; border-width: 1px; border-color: Theme.border; clip: true;
                                                 if !root.remote-ready && root.file-hint != "": Text { x: 0px; y: 0px; width: 100%; height: 100%; text: root.file-hint; color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                                                 ContextMenuArea {
                                                     Menu {
@@ -2989,7 +3032,7 @@ export component AppWindow inherits Window {
                                                         width: tree-list.visible-width; height: 25px;
                                                         background: root.browse-path == directory.path ? Theme.selected : tree-touch.has-hover ? Theme.hover : transparent;
                                                         FileIcon { x: 20px + directory.depth * 12px; y: 5px; index: directory.expanded ? 1 : 0; }
-                                                        if root.file-loading-path == directory.path || root.tree-loading == directory.path: LoadSpinner { x: parent.width - 30px; y: 6px; width: 13px; height: 13px; }
+                                                        if root.file-loading-path == directory.path || root.tree-loading == directory.path: LoadSpinner { x: parent.width - 30px; y: 6px; width: 13px; height: 13px; active: !root.modal-open && !root.window-minimized; }
                                                         Text { x: 40px + directory.depth * 12px; width: max(0px, parent.width - self.x - 34px); height: 100%; text: directory.name; color: Theme.text; font-size: 11px; vertical-alignment: center; overflow: elide; }
                                                         tree-menu := ContextMenuArea {
                                                             Menu {
@@ -3038,7 +3081,7 @@ export component AppWindow inherits Window {
                                                 }
                                                 }
                                                 // 第一次读取时目录树还没有节点; 之后由读取中的行显示圆圈.
-                                                if root.file-loading-path != "" && root.directory-tree.length == 0: LoadingMask { text: I18n.t("正在读取", "Loading"); }
+                                                if root.file-loading-path != "" && root.directory-tree.length == 0: LoadingMask { text: I18n.t("正在读取", "Loading"); active: !root.modal-open && !root.window-minimized; }
                                             }
                                             file-menu := ContextMenuArea {
                                                 horizontal-stretch: 1;
@@ -3083,7 +3126,7 @@ export component AppWindow inherits Window {
                                                     blank-menu(c_x, c_y) => { file-menu.show({x: c_x, y: c_y}); }
                                                 }
                                                 // 有缓存时遮罩下透出上次内容, 读取完成后替换.
-                                                if root.file-loading-path != "": LoadingMask { text: root.file-loading-path == "." ? I18n.t("正在读取", "Loading") : I18n.t("正在读取 ", "Loading ") + root.file-loading-path; }
+                                                if root.file-loading-path != "": LoadingMask { text: root.file-loading-path == "." ? I18n.t("正在读取", "Loading") : I18n.t("正在读取 ", "Loading ") + root.file-loading-path; active: !root.modal-open && !root.window-minimized; }
                                                 if root.remote-ready && root.files.length == 0 && root.file-loading-path == "": Text { x: 0px; y: 28px; width: 100%; height: parent.height - 28px; text: I18n.t("此目录为空", "Empty directory"); color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                                                 // 读取失败: 原因留在文件区 (状态栏消息会淡出), 并给出返回上级与重试.
                                                 if root.show-file-error: Rectangle {
@@ -3115,7 +3158,7 @@ export component AppWindow inherits Window {
                                 if root.bottom-page == 1: HorizontalBox {
                                     spacing: 10px; padding: 0px;
                                     VerticalBox {
-                                        width: 180px; spacing: 6px; padding: 0px;
+                                        width: min(180px, max(110px, root.bottom-inner-width * 0.24)); spacing: 6px; padding: 0px;
                                         Text { text: I18n.t("分组", "Groups"); color: Theme.secondary; font-size: 11px; }
                                         Rectangle {
                                             vertical-stretch: 1; background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
@@ -3175,7 +3218,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     VerticalBox {
-                                        width: 260px; spacing: 6px; padding: 0px;
+                                        width: min(260px, max(140px, root.bottom-inner-width * 0.34)); spacing: 6px; padding: 0px;
                                         Text { text: I18n.t("常用命令", "Commands"); color: Theme.secondary; font-size: 11px; }
                                         Rectangle {
                                             vertical-stretch: 1; min-height: 54px; background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
@@ -3240,7 +3283,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     VerticalBox {
-                                        horizontal-stretch: 1; spacing: 6px; padding: 0px;
+                                        horizontal-stretch: 1; min-width: 120px; spacing: 6px; padding: 0px;
                                         Text { text: I18n.t("命令内容", "Script"); color: Theme.secondary; font-size: 11px; }
                                         TextEdit { text <=> root.command-text; accessible-label: I18n.t("命令详情", "Command script"); placeholder-text: I18n.t("选择左侧命令查看内容", "Select a command to view"); center-placeholder: true; font-family: root.effective-terminal-font; wrap: no-wrap; command-actions: true; command-connected: root.active-connected; command-terminal-ready: root.active-terminal-ready; execute-command(independent) => { root.action(independent ? "run_command" : "send_command", root.command-text); } }
                                     }
@@ -3295,7 +3338,7 @@ export component AppWindow inherits Window {
                                                         }
                                                         if task.ratio >= 0 && task.state == 0: Rectangle {
                                                             x: 50px; y: parent.height - 6px; width: task-row.text-width; height: 3px; border-radius: 1.5px; background: Theme.track;
-                                                            Rectangle { x: 0px; width: parent.width * task.ratio; height: 100%; border-radius: 1.5px; background: task-row.kind-color; animate width { duration: 300ms; } }
+                                                            Rectangle { x: 0px; width: parent.width * task.ratio; height: 100%; border-radius: 1.5px; background: task-row.kind-color; }
                                                         }
                                                         task-menu := ContextMenuArea {
                                                             Menu {
@@ -3342,7 +3385,7 @@ export component AppWindow inherits Window {
                             mouse-cursor: row-resize;
                             moved => {
                                 if self.pressed {
-                                    root.bottom-height = max(150px, min(root.height - 320px, root.bottom-height - (self.mouse-y - self.pressed-y)));
+                                    root.bottom-height = max(150px, min(max(150px, root.height - 320px), root.effective-bottom-height - (self.mouse-y - self.pressed-y)));
                                 }
                             }
                         }
@@ -3351,7 +3394,7 @@ export component AppWindow inherits Window {
             }
             // 侧栏常驻右侧容器, 切换展开/收起仅切换可见性, 不销毁重建整棵监控组件树.
             Rectangle {
-                width: root.monitor-expanded ? root.monitor-width : 40px;
+                width: root.effective-monitor-width;
                 background: !root.monitor-expanded && strip-touch.has-hover ? Theme.hover : Theme.panel;
                 border-radius: 8px; border-width: 1px; border-color: Theme.border; clip: true;
                 Rectangle {
@@ -3384,11 +3427,11 @@ export component AppWindow inherits Window {
                         SideCard {
                             HorizontalLayout {
                                 height: 20px; spacing: 4px;
-                                Text { text: I18n.t("网络", "Net"); color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                                Text { text: root.network-interface-name != "" ? root.network-interface-name : I18n.t("网络", "Net"); color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                                 VerticalLayout { alignment: center; TransferArrow { up: true; color: Theme.cpu; } }
-                                Text { text: root.network-upload-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; }
+                                Text { text: root.network-upload-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; min-width: 0px; overflow: elide; }
                                 VerticalLayout { alignment: center; TransferArrow { up: false; color: Theme.memory; } }
-                                Text { text: root.network-download-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; }
+                                Text { text: root.network-download-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; min-width: 0px; overflow: elide; }
                                 MiniDropdown { label: I18n.t("切换网卡", "Select interface"); model: root.network-interfaces; index <=> root.network-interface-index; changed => { root.monitor-selection-changed(); } }
                             }
                             NetChart { rx-line: root.network-rx-line; rx-area: root.network-rx-area; tx-line: root.network-tx-line; tx-area: root.network-tx-area; }
@@ -3398,6 +3441,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 height: 22px; spacing: 6px;
                                 Text { text: I18n.t("进程", "Processes"); color: Theme.text; font-size: 12px; font-weight: 600; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                if root.processes-truncated: Text { text: I18n.t("部分", "Partial"); color: Theme.muted; font-size: 10px; vertical-alignment: center; }
                                 SortSwitch { index <=> root.process-sort; changed => { root.monitor-selection-changed(); } }
                             }
                             process-box := Rectangle {
@@ -3497,7 +3541,7 @@ export component AppWindow inherits Window {
                             mouse-cursor: col-resize;
                             moved => {
                                 if self.pressed {
-                                    root.monitor-width = max(220px, min(520px, root.monitor-width - (self.mouse-x - self.pressed-x)));
+                                    root.monitor-width = max(220px, min(min(520px, max(220px, root.width - 480px)), root.effective-monitor-width - (self.mouse-x - self.pressed-x)));
                                 }
                             }
                         }
@@ -3593,7 +3637,7 @@ export component AppWindow inherits Window {
         }
         // 消息自动淡出: 提示与成功 5 秒, 警告 10 秒, 错误 20 秒; 每秒累计一次, 新消息到来时清零.
         Timer {
-            interval: 1s; running: !root.status-idle;
+            interval: 1s; running: !root.status-idle && !root.window-minimized;
             triggered => {
                 root.status-age += 1;
                 if root.status-age >= (root.status-kind == 3 ? 20 : root.status-kind == 2 ? 10 : 5) { root.status-idle = true; }
@@ -3737,7 +3781,7 @@ export component AppWindow inherits Window {
                             // 进行中多一条进度条; 末行左边仅保留必要状态信息, 右边为服务器名称 (最多占一半宽度以完整显示).
                             if transfer-row.progress: Rectangle {
                                 x: transfer-row.text-x; y: 30px; width: transfer-row.text-w; height: 3px; border-radius: 1.5px; background: Theme.track;
-                                Rectangle { x: 0px; width: parent.width * task.ratio; height: 100%; border-radius: 1.5px; background: transfer-row.kind-color; animate width { duration: 300ms; } }
+                                Rectangle { x: 0px; width: parent.width * task.ratio; height: 100%; border-radius: 1.5px; background: transfer-row.kind-color; }
                             }
                             meta-row := HorizontalLayout {
                                 x: transfer-row.text-x; y: transfer-row.progress ? 36px : 30px; width: transfer-row.text-w; height: 14px; spacing: 8px;
@@ -4261,93 +4305,117 @@ export component AppWindow inherits Window {
     // 两栏行 (分组/代理、用户/密码、sudo/密码) 左栏同宽、右栏标签同宽, 各卡片的列上下对齐. 密码一律保存在连接文件中.
     if root.editing: edit-dialog := Dialog {
         property <length> right-label-w: I18n.en ? 42px : 26px;
-        // 面板高度只随错误提示变化; 窗口较窄时收窄.
-        panel-width: min(I18n.en ? 556px : 520px, root.width - 32px); panel-height: edit-layout.preferred-height;
+        // 面板高度随窗口限高, 矮窗口 (如 540px) 下中间三张卡片可滚动, 标题与底部按钮始终可见.
+        panel-width: min(I18n.en ? 556px : 520px, root.width - 32px);
+        panel-height: min(root.height - 32px, 48px + 28px + edit-title.preferred-height + edit-cards.preferred-height + edit-footer.preferred-height);
         cancel => { root.edit-password = ""; root.edit-admin-password = ""; root.editing = false; }
         confirm => { root.save-connection(); }
         edit-layout := VerticalLayout {
             padding: 24px; spacing: 14px;
-            Text { text: root.edit-id == "" ? I18n.t("新建连接", "New Host") : I18n.t("编辑连接", "Edit Host"); color: Theme.text; font-size: 17px; font-weight: 700; }
-            FormCard {
-                title: I18n.t("服务器", "Server");
-                FormRow {
-                    label: I18n.t("名称", "Name");
-                    LineEdit { text <=> root.edit-name; placeholder-text: I18n.t("默认用主机地址", "Defaults to host"); init => { self.focus(); } accepted => { root.save-connection(); } }
+            edit-title := Text { text: root.edit-id == "" ? I18n.t("新建连接", "New Host") : I18n.t("编辑连接", "Edit Host"); color: Theme.text; font-size: 17px; font-weight: 700; }
+            Rectangle {
+                vertical-stretch: 1; clip: true;
+                edit-scroll := ScrollView {
+                    x: 0px; y: 0px; width: parent.width; height: parent.height;
+                    horizontal-scrollbar-policy: always-off;
+                    vertical-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    content-height: edit-cards.preferred-height;
+                    edit-cards := VerticalLayout {
+                        x: 0px; y: 0px; width: edit-scroll.visible-width; height: edit-scroll.content-height; spacing: 14px;
+                        FormCard {
+                            title: I18n.t("服务器", "Server");
+                            FormRow {
+                                label: I18n.t("名称", "Name");
+                                LineEdit { text <=> root.edit-name; placeholder-text: I18n.t("默认用主机地址", "Defaults to host"); init => { self.focus(); } accepted => { root.save-connection(); } }
+                            }
+                            FormRow {
+                                label: I18n.t("主机", "Host");
+                                LineEdit { text <=> root.edit-host; horizontal-stretch: 1; placeholder-text: I18n.t("IP 或域名", "IP or hostname"); accepted => { root.save-connection(); } }
+                                Text { text: I18n.t("端口", "Port"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
+                                LineEdit { text <=> root.edit-port; width: 72px; horizontal-stretch: 0; accepted => { root.save-connection(); } }
+                            }
+                            FormRow {
+                                label: I18n.t("分组", "Group");
+                                AppSelect { width: 150px; horizontal-stretch: 0; model: root.connection-groups; current-index <=> root.edit-group-index; translate-default: true; label: I18n.t("连接分组", "Host group"); selected(c_value) => { root.edit-group = c_value; } }
+                                Text { text: I18n.t("代理", "Proxy"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
+                                AppSelect { model: root.edit-proxy-choices; current-index <=> root.edit-proxy-index; label: I18n.t("代理", "Proxy"); selected => { root.edit-proxy-id = root.edit-proxy-ids[self.current-index]; } }
+                                AppButton { text: I18n.t("代理管理", "Manage Proxies"); icon: 13; width: 32px; horizontal-padding: 0px; clicked => { root.proxy-managing = true; } }
+                            }
+                        }
+                        // 登录: 第一行选认证方式, 选密钥时同一行接着选私钥文件; 第二行用户与密码, 密钥方式下密码即私钥密码.
+                        // 键盘交互认证 (验证码等) 少用, 只在已是该方式的连接上作为第三项出现, 保证旧连接仍可编辑; 此时密码在连接时输入.
+                        FormCard {
+                            title: I18n.t("登录", "Login");
+                            FormRow {
+                                label: I18n.t("认证", "Auth");
+                                Segmented {
+                                    items: I18n.en
+                                        ? (root.edit-auth == 2 ? ["Password", "Key", "Interactive"] : ["Password", "Key"])
+                                        : (root.edit-auth == 2 ? ["密码", "密钥", "键盘交互"] : ["密码", "密钥"]);
+                                    current: root.edit-auth; label: I18n.t("认证方式", "Auth method");
+                                    selected(c_index) => { root.edit-auth = c_index; }
+                                }
+                                if root.edit-auth == 1: LineEdit { horizontal-stretch: 1; text <=> root.edit-key-path; placeholder-text: I18n.t("选择本机私钥", "Select private key"); accepted => { root.save-connection(); } }
+                                if root.edit-auth == 1: AppButton { text: I18n.t("选择…", "Browse…"); horizontal-padding: 10px; clicked => { root.choose-path("key"); } }
+                                if root.edit-auth != 1: Rectangle { horizontal-stretch: 1; }
+                            }
+                            FormRow {
+                                label: I18n.t("用户", "User");
+                                LineEdit { width: 150px; horizontal-stretch: 0; text <=> root.edit-user; accepted => { root.save-connection(); } }
+                                Text { text: I18n.t("密码", "Pass"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
+                                PasswordEdit {
+                                    text <=> root.edit-password; enabled: root.edit-auth != 2;
+                                    placeholder-text: root.edit-auth == 2 ? I18n.t("连接时输入", "Prompt on connect") : root.edit-auth == 1 ? I18n.t("私钥无密码可留空", "Optional passphrase") : I18n.t("留空则连接时输入", "Blank to prompt");
+                                    accepted => { root.save-connection(); }
+                                }
+                            }
+                        }
+                        // AI 控制: MCP 授权与 sudo 密码 (终端右键或快捷键一键输入; 授权后 AI 也可在密码提示处代填).
+                        // sudo 行与登录的用户/密码行同样两栏: "单独设置"时右侧可输入; "同登录密码"时只读显示登录密码 (可用眼睛查看);
+                        // 密钥登录没有登录密码, 此时提示改用单独设置.
+                        FormCard {
+                            title: I18n.t("AI 控制", "AI Access");
+                            FormRow {
+                                label: "MCP";
+                                AppCheckBox { text: I18n.t("允许 AI 操作此服务器", "Allow AI (MCP) access to this host"); checked <=> root.edit-mcp; }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            FormRow {
+                                label: "sudo";
+                                AppSelect { width: 150px; horizontal-stretch: 0; model: I18n.en ? ["None", "Same as login", "Custom"] : ["不使用", "同登录密码", "单独设置"]; current-index <=> root.edit-admin; label: I18n.t("sudo 密码", "sudo password"); }
+                                Text { text: I18n.t("密码", "Pass"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
+                                if root.edit-admin == 2: PasswordEdit {
+                                    text <=> root.edit-admin-password;
+                                    placeholder-text: root.edit-admin-saved ? I18n.t("留空不修改", "Blank to keep") : I18n.t("输入 sudo 密码", "Enter sudo pass");
+                                    accepted => { root.save-connection(); }
+                                }
+                                if root.edit-admin != 2: PasswordEdit {
+                                    text: root.edit-admin == 1 && root.edit-auth == 0 ? root.edit-password : "";
+                                    enabled: root.edit-admin == 1 && root.edit-auth == 0; read-only: true;
+                                    placeholder-text: root.edit-admin == 0 ? "" : root.edit-auth != 0 ? I18n.t("请改用单独设置", "Use Custom") : I18n.t("先填登录密码", "Enter login pass");
+                                }
+                            }
+                        }
+                    }
                 }
-                FormRow {
-                    label: I18n.t("主机", "Host");
-                    LineEdit { text <=> root.edit-host; horizontal-stretch: 1; placeholder-text: I18n.t("IP 或域名", "IP or hostname"); accepted => { root.save-connection(); } }
-                    Text { text: I18n.t("端口", "Port"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
-                    LineEdit { text <=> root.edit-port; width: 72px; horizontal-stretch: 0; accepted => { root.save-connection(); } }
-                }
-                FormRow {
-                    label: I18n.t("分组", "Group");
-                    AppSelect { width: 150px; horizontal-stretch: 0; model: root.connection-groups; current-index <=> root.edit-group-index; translate-default: true; label: I18n.t("连接分组", "Host group"); selected(c_value) => { root.edit-group = c_value; } }
-                    Text { text: I18n.t("代理", "Proxy"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
-                    AppSelect { model: root.edit-proxy-choices; current-index <=> root.edit-proxy-index; label: I18n.t("代理", "Proxy"); selected => { root.edit-proxy-id = root.edit-proxy-ids[self.current-index]; } }
-                    AppButton { text: I18n.t("代理管理", "Manage Proxies"); icon: 13; width: 32px; horizontal-padding: 0px; clicked => { root.proxy-managing = true; } }
+                SlimScrollBar {
+                    x: parent.width - self.width; y: 0px; height: parent.height;
+                    auto-hide: true;
+                    viewport-y <=> edit-scroll.content-y;
+                    viewport-height: edit-scroll.content-height;
+                    visible-height: edit-scroll.visible-height;
                 }
             }
-            // 登录: 第一行选认证方式, 选密钥时同一行接着选私钥文件; 第二行用户与密码, 密钥方式下密码即私钥密码.
-            // 键盘交互认证 (验证码等) 少用, 只在已是该方式的连接上作为第三项出现, 保证旧连接仍可编辑; 此时密码在连接时输入.
-            FormCard {
-                title: I18n.t("登录", "Login");
-                FormRow {
-                    label: I18n.t("认证", "Auth");
-                    Segmented {
-                        items: I18n.en
-                            ? (root.edit-auth == 2 ? ["Password", "Key", "Interactive"] : ["Password", "Key"])
-                            : (root.edit-auth == 2 ? ["密码", "密钥", "键盘交互"] : ["密码", "密钥"]);
-                        current: root.edit-auth; label: I18n.t("认证方式", "Auth method");
-                        selected(c_index) => { root.edit-auth = c_index; }
-                    }
-                    if root.edit-auth == 1: LineEdit { horizontal-stretch: 1; text <=> root.edit-key-path; placeholder-text: I18n.t("选择本机私钥", "Select private key"); accepted => { root.save-connection(); } }
-                    if root.edit-auth == 1: AppButton { text: I18n.t("选择…", "Browse…"); horizontal-padding: 10px; clicked => { root.choose-path("key"); } }
-                    if root.edit-auth != 1: Rectangle { horizontal-stretch: 1; }
-                }
-                FormRow {
-                    label: I18n.t("用户", "User");
-                    LineEdit { width: 150px; horizontal-stretch: 0; text <=> root.edit-user; accepted => { root.save-connection(); } }
-                    Text { text: I18n.t("密码", "Pass"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
-                    PasswordEdit {
-                        text <=> root.edit-password; enabled: root.edit-auth != 2;
-                        placeholder-text: root.edit-auth == 2 ? I18n.t("连接时输入", "Prompt on connect") : root.edit-auth == 1 ? I18n.t("私钥无密码可留空", "Optional passphrase") : I18n.t("留空则连接时输入", "Blank to prompt");
-                        accepted => { root.save-connection(); }
-                    }
-                }
-            }
-            // AI 控制: MCP 授权与 sudo 密码 (终端右键或快捷键一键输入; 授权后 AI 也可在密码提示处代填).
-            // sudo 行与登录的用户/密码行同样两栏: "单独设置"时右侧可输入; "同登录密码"时只读显示登录密码 (可用眼睛查看);
-            // 密钥登录没有登录密码, 此时提示改用单独设置.
-            FormCard {
-                title: I18n.t("AI 控制", "AI Access");
-                FormRow {
-                    label: "MCP";
-                    AppCheckBox { text: I18n.t("允许 AI 操作此服务器", "Allow AI (MCP) access to this host"); checked <=> root.edit-mcp; }
+            edit-footer := VerticalLayout {
+                spacing: 14px;
+                if root.form-error != "": ErrorBanner { text: root.form-error; }
+                HorizontalLayout {
+                    height: 30px; spacing: 8px; padding-top: 4px;
                     Rectangle { horizontal-stretch: 1; }
+                    AppButton { text: I18n.t("取消", "Cancel"); clicked => { root.edit-password = ""; root.edit-admin-password = ""; root.editing = false; } }
+                    AppButton { text: I18n.t("保存", "Save"); primary: true; width: 90px; clicked => { root.save-connection(); } }
                 }
-                FormRow {
-                    label: "sudo";
-                    AppSelect { width: 150px; horizontal-stretch: 0; model: I18n.en ? ["None", "Same as login", "Custom"] : ["不使用", "同登录密码", "单独设置"]; current-index <=> root.edit-admin; label: I18n.t("sudo 密码", "sudo password"); }
-                    Text { text: I18n.t("密码", "Pass"); width: edit-dialog.right-label-w; color: Theme.secondary; font-size: 12px; vertical-alignment: center; }
-                    if root.edit-admin == 2: PasswordEdit {
-                        text <=> root.edit-admin-password;
-                        placeholder-text: root.edit-admin-saved ? I18n.t("留空不修改", "Blank to keep") : I18n.t("输入 sudo 密码", "Enter sudo pass");
-                        accepted => { root.save-connection(); }
-                    }
-                    if root.edit-admin != 2: PasswordEdit {
-                        text: root.edit-admin == 1 && root.edit-auth == 0 ? root.edit-password : "";
-                        enabled: root.edit-admin == 1 && root.edit-auth == 0; read-only: true;
-                        placeholder-text: root.edit-admin == 0 ? "" : root.edit-auth != 0 ? I18n.t("请改用单独设置", "Use Custom") : I18n.t("先填登录密码", "Enter login pass");
-                    }
-                }
-            }
-            if root.form-error != "": ErrorBanner { text: root.form-error; }
-            HorizontalLayout {
-                height: 30px; spacing: 8px; padding-top: 4px;
-                Rectangle { horizontal-stretch: 1; }
-                AppButton { text: I18n.t("取消", "Cancel"); clicked => { root.edit-password = ""; root.edit-admin-password = ""; root.editing = false; } }
-                AppButton { text: I18n.t("保存", "Save"); primary: true; width: 90px; clicked => { root.save-connection(); } }
             }
         }
     }

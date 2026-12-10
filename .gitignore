@@ -5,6 +5,7 @@
 
 # 打包与测试产物: dmg / zip 发布到 Release.
 dist/
+hipshell.exe
 hipssh.exe
 *.dmg
 

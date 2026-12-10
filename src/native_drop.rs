@@ -27,7 +27,7 @@ struct DropBatch {
     started: Instant,
 }
 
-pub(crate) fn install(c_ui: &AppWindow) {
+pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'static) {
     #[cfg(target_os = "macos")]
     disable_app_nap();
     #[cfg(windows)]
@@ -70,8 +70,9 @@ pub(crate) fn install(c_ui: &AppWindow) {
     let z_focus_synced = std::cell::Cell::new(false);
     let z_in_theme_sync = std::cell::Cell::new(false);
     let z_window = c_ui.window();
-    #[cfg(windows)]
     let z_minimized = std::cell::Cell::new(false);
+    #[cfg(not(windows))]
+    let z_occluded = std::cell::Cell::new(false);
     z_window.on_winit_window_event(move |c_window, c_event| {
         if let Some(l_ui) = z_weak.upgrade() {
             let l_light = l_ui.get_theme_index() == 1;
@@ -90,6 +91,21 @@ pub(crate) fn install(c_ui: &AppWindow) {
             if l_is_theme_changed {
                 return EventResult::PreventDefault;
             }
+        }
+        // macOS / Linux: 跟踪窗口最小化与完全遮挡状态 (置于鼠键提前返回前), 后台不可见时暂停界面定时轮询与监控采样, 恢复可见时立即追赶刷新.
+        #[cfg(not(windows))]
+        if let Some(l_vis_event) = classify_non_windows_visibility_event(c_event)
+            && let Some(l_min) = non_windows_minimized_transition(&z_minimized, &z_occluded, l_vis_event, || {
+                c_window
+                    .with_winit_window(|c| c.is_minimized())
+                    .flatten()
+                    .unwrap_or(false)
+            })
+        {
+            if let Some(l_ui) = z_weak.upgrade() {
+                l_ui.set_window_minimized(l_min);
+            }
+            c_on_active_changed(!l_min);
         }
         // 跟踪指针逻辑坐标, 供传输面板外部点击判断使用.
         match c_event {
@@ -111,7 +127,7 @@ pub(crate) fn install(c_ui: &AppWindow) {
                 return EventResult::Propagate;
             }
             // Windows: winit 忽略系统滚轮行数且 Slint 对无 phase 的 Moved 强套 180ms 减速动画, 导致全界面发黏并在终端翻历史时连续触发多帧重绘;
-            // 改为读取系统 SPI_GETWHEELSCROLLLINES 并以 PointerScrolled 即时单帧滚动, macOS 触控板原生平滑惯性不受影响.
+            // 改为读取系统 SPI_GETWHEELSCROLLLINES (纵向) / SPI_GETWHEELSCROLLCHARS (横向) 并以 PointerScrolled 即时单帧滚动, macOS 触控板原生平滑惯性不受影响.
             #[cfg(windows)]
             winit::event::WindowEvent::MouseWheel { delta: l_delta, .. } => {
                 let Some((l_x, l_y)) = z_cursor
@@ -120,13 +136,24 @@ pub(crate) fn install(c_ui: &AppWindow) {
                 else {
                     return EventResult::Propagate;
                 };
-                let l_notch_px = windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX;
+                let l_notch_y_px = windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX;
                 if let Some(l_ui) = z_weak.upgrade()
-                    && (l_ui.get_wheel_notch() - l_notch_px).abs() > 0.5
+                    && (l_ui.get_wheel_notch() - l_notch_y_px).abs() > 0.5
                 {
-                    l_ui.set_wheel_notch(l_notch_px);
+                    l_ui.set_wheel_notch(l_notch_y_px);
                 }
-                let (l_dx, l_dy) = windows_wheel_delta(*l_delta, c_window.scale_factor() as f64, l_notch_px);
+                let l_notch_x_px = match *l_delta {
+                    winit::event::MouseScrollDelta::LineDelta(lx, _) if lx != 0.0 => {
+                        windows_wheel_scroll_chars() as f32 * WINDOWS_WHEEL_LINE_PX
+                    }
+                    _ => l_notch_y_px,
+                };
+                let (l_dx, l_dy) = windows_wheel_delta(
+                    *l_delta,
+                    c_window.scale_factor() as f64,
+                    l_notch_x_px,
+                    l_notch_y_px,
+                );
                 if l_dx != 0.0 || l_dy != 0.0 {
                     c_window.dispatch_event(slint::platform::WindowEvent::PointerScrolled {
                         position: slint::LogicalPosition::new(l_x, l_y),
@@ -138,32 +165,28 @@ pub(crate) fn install(c_ui: &AppWindow) {
             }
             _ => {}
         }
-        // Windows: 最小化期间绘制的内容不会留在窗口上, 恢复后软件渲染器仍认为缓冲区有效, 只补画变化的部分,
-        // 窗口因此只显示一半或几块 (最大化时恢复动画更长, 更常见). 恢复、重新可见或获得焦点时让整窗重绘,
-        // 动画期间画的帧可能再丢, 0.3 秒和 1 秒后各补一次.
-        // 注: 当前 Slint 未公开无开销接口在运行时区分 Skia GPU 表面与 Skia/Winit 软件回退渲染
-        // (注册 set_rendering_notifier 会关闭局部渲染并在每帧触发额外 GPU flush), 因此保留补画逻辑以兜底软件渲染.
+        // Windows: 仅由 Resized(0 <-> non-0) 判定最小化/恢复, 停止后台高频轮询并在恢复时补画软件渲染缓冲区 (300ms 单次补画).
+        // 不再对 Focused(true) 或 Windows 不派发的 Occluded(false) 触发整窗重绘, 消除 Alt-Tab 额外整窗光栅化.
         #[cfg(windows)]
         {
-            let z_restore = match c_event {
-                winit::event::WindowEvent::Resized(l_size) => {
-                    let l_zero = l_size.width == 0 || l_size.height == 0;
-                    z_minimized.replace(l_zero) && !l_zero
+            let (l_min_changed, l_restore) = windows_repaint_transition(&z_minimized, c_event);
+            if let Some(l_min) = l_min_changed {
+                if let Some(l_ui) = z_weak.upgrade() {
+                    l_ui.set_window_minimized(l_min);
                 }
-                winit::event::WindowEvent::Occluded(false) | winit::event::WindowEvent::Focused(true) => true,
-                _ => false,
-            };
-            if z_restore {
+                c_on_active_changed(!l_min);
+            }
+            if l_restore {
                 if let Some(z_ui) = z_weak.upgrade() {
                     z_ui.set_repaint_flip(!z_ui.get_repaint_flip());
-                    for l_delay in [300, 1000] {
-                        let l_weak = z_ui.as_weak();
-                        slint::Timer::single_shot(Duration::from_millis(l_delay), move || {
-                            if let Some(l_ui) = l_weak.upgrade() {
-                                l_ui.set_repaint_flip(!l_ui.get_repaint_flip());
-                            }
-                        });
-                    }
+                    let l_weak = z_ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(300), move || {
+                        if let Some(l_ui) = l_weak.upgrade()
+                            && !l_ui.get_window_minimized()
+                        {
+                            l_ui.set_repaint_flip(!l_ui.get_repaint_flip());
+                        }
+                    });
                 }
             }
         }
@@ -200,12 +223,21 @@ pub(crate) fn install(c_ui: &AppWindow) {
         }
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = c_event {
             if event.state.is_pressed() {
-                // 未启用原生菜单栏, macOS 的 ⌘Q 需要自行处理; 放在窗口事件钩子里, 焦点在任何输入框都生效.
+                // 未启用原生菜单栏, macOS 的纯 ⌘Q 需要自行处理; 排除 ⇧⌘Q 等组合键并经 CloseRequested 复用确认弹窗与布局保存流程.
                 if cfg!(target_os = "macos")
-                    && matches!(&event.logical_key, winit::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("q"))
-                    && z_weak.upgrade().is_some_and(|c| c.get_native_control())
+                    && z_weak.upgrade().is_some_and(|c| {
+                        is_macos_quit_shortcut(
+                            &event.logical_key,
+                            c.get_native_control(),
+                            c.get_native_shift(),
+                            c.get_native_alt(),
+                            c.get_native_meta(),
+                        )
+                    })
                 {
-                    let _ = slint::quit_event_loop();
+                    if !event.repeat {
+                        c_window.dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                    }
                     return EventResult::PreventDefault;
                 }
                 if matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
@@ -435,6 +467,21 @@ fn drop_position(c_window: &winit::window::Window) -> Option<(f32, f32)> {
     }
 }
 
+// 仅匹配纯 Command+Q, 排除 Shift/Option/Control 组合键误触发退出.
+fn is_macos_quit_shortcut(
+    c_key: &winit::keyboard::Key,
+    c_command: bool,
+    c_shift: bool,
+    c_alt: bool,
+    c_ctrl: bool,
+) -> bool {
+    c_command
+        && !c_shift
+        && !c_alt
+        && !c_ctrl
+        && matches!(c_key, winit::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("q"))
+}
+
 #[cfg(target_os = "windows")]
 fn normalize_windows_wheel_lines(c_ok: bool, c_lines: u32) -> u32 {
     if !c_ok || c_lines == 0 {
@@ -448,9 +495,17 @@ fn normalize_windows_wheel_lines(c_ok: bool, c_lines: u32) -> u32 {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_wheel_scroll_lines() -> u32 {
+fn normalize_windows_wheel_chars(c_ok: bool, c_chars: u32) -> u32 {
+    if !c_ok || c_chars == 0 {
+        3
+    } else {
+        c_chars.clamp(1, 20)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_spi_u32(c_action: u32) -> (bool, u32) {
     use std::ffi::c_void;
-    const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SystemParametersInfoW(
@@ -460,21 +515,36 @@ fn windows_wheel_scroll_lines() -> u32 {
             c_flags: u32,
         ) -> i32;
     }
-    let mut z_lines = 3u32;
+    let mut z_value = 3u32;
     let z_ok = unsafe {
-        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut z_lines).cast(), 0) != 0
+        SystemParametersInfoW(c_action, 0, (&raw mut z_value).cast(), 0) != 0
     };
+    (z_ok, z_value)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wheel_scroll_lines() -> u32 {
+    const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+    let (z_ok, z_lines) = query_windows_spi_u32(SPI_GETWHEELSCROLLLINES);
     normalize_windows_wheel_lines(z_ok, z_lines)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wheel_scroll_chars() -> u32 {
+    const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
+    let (z_ok, z_chars) = query_windows_spi_u32(SPI_GETWHEELSCROLLCHARS);
+    normalize_windows_wheel_chars(z_ok, z_chars)
 }
 
 #[cfg(target_os = "windows")]
 fn windows_wheel_delta(
     c_delta: winit::event::MouseScrollDelta,
     c_scale_factor: f64,
-    c_notch_px: f32,
+    c_notch_x_px: f32,
+    c_notch_y_px: f32,
 ) -> (f32, f32) {
     match c_delta {
-        winit::event::MouseScrollDelta::LineDelta(lx, ly) => (lx * c_notch_px, ly * c_notch_px),
+        winit::event::MouseScrollDelta::LineDelta(lx, ly) => (lx * c_notch_x_px, ly * c_notch_y_px),
         winit::event::MouseScrollDelta::PixelDelta(l_d) => {
             let l_d = l_d.to_logical::<f32>(c_scale_factor);
             (l_d.x, l_d.y)
@@ -570,12 +640,247 @@ fn disable_app_nap() {
     });
 }
 
-#[cfg(all(test, target_os = "windows"))]
+// Windows 最小化与恢复判定: 仅 Resized(0 <-> non-0) 切换最小化并在 0 -> non-0 时触发恢复补画,
+// Focused(true) 与 Occluded(false) 均不触发整窗重绘.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_repaint_transition(
+    c_minimized: &std::cell::Cell<bool>,
+    c_event: &winit::event::WindowEvent,
+) -> (Option<bool>, bool) {
+    match c_event {
+        winit::event::WindowEvent::Resized(l_size) => {
+            let l_zero = l_size.width == 0 || l_size.height == 0;
+            let l_prev = c_minimized.replace(l_zero);
+            let l_changed = if l_prev != l_zero { Some(l_zero) } else { None };
+            (l_changed, l_prev && !l_zero)
+        }
+        _ => (None, false),
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonWindowsVisibilityEvent {
+    Occluded(bool),
+    Focused(bool),
+    GeometryChanged,
+    RedrawRequested,
+    UserInteraction,
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn classify_non_windows_visibility_event(
+    c_event: &winit::event::WindowEvent,
+) -> Option<NonWindowsVisibilityEvent> {
+    match c_event {
+        winit::event::WindowEvent::Occluded(l_occ) => Some(NonWindowsVisibilityEvent::Occluded(*l_occ)),
+        winit::event::WindowEvent::Focused(l_focused) => Some(NonWindowsVisibilityEvent::Focused(*l_focused)),
+        winit::event::WindowEvent::Resized(_) | winit::event::WindowEvent::Moved(_) => {
+            Some(NonWindowsVisibilityEvent::GeometryChanged)
+        }
+        winit::event::WindowEvent::RedrawRequested => Some(NonWindowsVisibilityEvent::RedrawRequested),
+        winit::event::WindowEvent::MouseInput { .. }
+        | winit::event::WindowEvent::KeyboardInput { .. } => {
+            Some(NonWindowsVisibilityEvent::UserInteraction)
+        }
+        _ => None,
+    }
+}
+
+// macOS / Linux 最小化与完全遮挡状态迁移:
+// - Occluded(false) 直接判可见, 避免 macOS 取消最小化动画期间滞后的 isMiniaturized() 否决恢复;
+// - 暂停态下 RedrawRequested 仅重查 is_minimized || z_occluded (不清 z_occluded, 防完全遮挡误唤醒);
+// - 暂停态下 MouseInput / KeyboardInput (明确可见交互) 清 z_occluded 并复查 is_minimized 以自愈.
+#[cfg_attr(windows, allow(dead_code))]
+fn non_windows_minimized_transition(
+    c_minimized: &std::cell::Cell<bool>,
+    c_occluded: &std::cell::Cell<bool>,
+    c_event: NonWindowsVisibilityEvent,
+    c_is_minimized: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let z_was_min = c_minimized.get();
+    let z_next = match c_event {
+        NonWindowsVisibilityEvent::Occluded(l_occ) => {
+            c_occluded.set(l_occ);
+            l_occ
+        }
+        NonWindowsVisibilityEvent::Focused(true) => {
+            c_occluded.set(false);
+            c_is_minimized()
+        }
+        NonWindowsVisibilityEvent::Focused(false) | NonWindowsVisibilityEvent::GeometryChanged => {
+            c_occluded.get() || c_is_minimized()
+        }
+        NonWindowsVisibilityEvent::RedrawRequested if z_was_min => {
+            c_occluded.get() || c_is_minimized()
+        }
+        NonWindowsVisibilityEvent::UserInteraction if z_was_min => {
+            c_occluded.set(false);
+            c_is_minimized()
+        }
+        _ => return None,
+    };
+    if c_minimized.replace(z_next) != z_next {
+        Some(z_next)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn windows_wheel_lines_and_delta_conversion() {
+    fn windows_repaint_transition_ignores_focus_and_occluded() {
+        let z_min = std::cell::Cell::new(false);
+        // 普通尺寸变化、切焦点、Occluded 均不触发最小化切换或补画.
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(1280, 800))),
+            (None, false)
+        );
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Focused(true)),
+            (None, false)
+        );
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Focused(false)),
+            (None, false)
+        );
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Occluded(false)),
+            (None, false)
+        );
+        // 最小化 (尺寸归零) 仅上报进入最小化, 不触发恢复补画.
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(0, 0))),
+            (Some(true), false)
+        );
+        // 重复 0 尺寸或最小化期间焦点事件仍不误报恢复.
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(0, 0))),
+            (None, false)
+        );
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Focused(true)),
+            (None, false)
+        );
+        // 恢复为非零尺寸时上报退出最小化并触发一次恢复补画.
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Resized(winit::dpi::PhysicalSize::new(1280, 800))),
+            (Some(false), true)
+        );
+        // 恢复后再次切焦点仍不触发补画.
+        assert_eq!(
+            windows_repaint_transition(&z_min, &winit::event::WindowEvent::Focused(true)),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn non_windows_minimized_transition_recovers_on_occluded_false_and_self_heals() {
+        let z_min = std::cell::Cell::new(false);
+        let z_occ = std::cell::Cell::new(false);
+
+        // 事件分类覆盖最小化/遮挡/重绘/鼠标点击.
+        assert_eq!(
+            classify_non_windows_visibility_event(&winit::event::WindowEvent::Occluded(true)),
+            Some(NonWindowsVisibilityEvent::Occluded(true))
+        );
+        assert_eq!(
+            classify_non_windows_visibility_event(&winit::event::WindowEvent::RedrawRequested),
+            Some(NonWindowsVisibilityEvent::RedrawRequested)
+        );
+        assert_eq!(
+            classify_non_windows_visibility_event(&winit::event::WindowEvent::MouseInput {
+                device_id: winit::event::DeviceId::dummy(),
+                state: winit::event::ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+            }),
+            Some(NonWindowsVisibilityEvent::UserInteraction)
+        );
+
+        // 活跃态下 RedrawRequested / UserInteraction 零开销直接忽略.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::RedrawRequested, || {
+                panic!("活跃态 RedrawRequested 不应查询 is_minimized")
+            }),
+            None
+        );
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::UserInteraction, || {
+                panic!("活跃态 UserInteraction 不应查询 is_minimized")
+            }),
+            None
+        );
+
+        // 最小化/遮挡进入暂停态.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::Occluded(true), || true),
+            Some(true)
+        );
+        // 完全遮挡期间偶发 RedrawRequested 不清 z_occluded, 不误唤醒.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::RedrawRequested, || false),
+            None
+        );
+        assert!(z_min.get() && z_occ.get());
+
+        // macOS 取消最小化动画期间 Occluded(false) 先到但 is_minimized() 仍滞后为 true: 须立即恢复.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::Occluded(false), || true),
+            Some(false)
+        );
+        assert!(!z_min.get() && !z_occ.get());
+
+        // Focused(true) 若在动画结束前到达且 is_minimized() 仍为 true, z_occluded 已清零; 动画后 RedrawRequested 自愈恢复.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::Occluded(true), || true),
+            Some(true)
+        );
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::Focused(true), || true),
+            None
+        );
+        assert!(z_min.get() && !z_occ.get());
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::RedrawRequested, || false),
+            Some(false)
+        );
+        assert!(!z_min.get());
+
+        // 滞留暂停态下用户点击或按键 (MouseInput / KeyboardInput) 清 z_occluded 并自愈恢复.
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::Occluded(true), || true),
+            Some(true)
+        );
+        assert_eq!(
+            non_windows_minimized_transition(&z_min, &z_occ, NonWindowsVisibilityEvent::UserInteraction, || false),
+            Some(false)
+        );
+        assert!(!z_min.get() && !z_occ.get());
+    }
+
+    #[test]
+    fn macos_quit_shortcut_requires_only_command_q() {
+        let z_q = winit::keyboard::Key::Character("q".into());
+        let z_upper_q = winit::keyboard::Key::Character("Q".into());
+        let z_w = winit::keyboard::Key::Character("w".into());
+        let z_esc = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape);
+
+        assert!(is_macos_quit_shortcut(&z_q, true, false, false, false));
+        assert!(is_macos_quit_shortcut(&z_upper_q, true, false, false, false));
+        assert!(!is_macos_quit_shortcut(&z_upper_q, true, true, false, false));
+        assert!(!is_macos_quit_shortcut(&z_q, true, false, true, false));
+        assert!(!is_macos_quit_shortcut(&z_q, true, false, false, true));
+        assert!(!is_macos_quit_shortcut(&z_q, false, false, false, false));
+        assert!(!is_macos_quit_shortcut(&z_w, true, false, false, false));
+        assert!(!is_macos_quit_shortcut(&z_esc, true, false, false, false));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_wheel_lines_chars_and_delta_conversion() {
         assert_eq!(normalize_windows_wheel_lines(false, 0), 3);
         assert_eq!(normalize_windows_wheel_lines(true, 0), 3);
         assert_eq!(normalize_windows_wheel_lines(true, 1), 1);
@@ -584,20 +889,33 @@ mod tests {
         assert_eq!(normalize_windows_wheel_lines(true, 50), 20);
         assert_eq!(normalize_windows_wheel_lines(true, u32::MAX), 12);
 
-        let z_notch = 3.0 * WINDOWS_WHEEL_LINE_PX;
+        assert_eq!(normalize_windows_wheel_chars(false, 0), 3);
+        assert_eq!(normalize_windows_wheel_chars(true, 0), 3);
+        assert_eq!(normalize_windows_wheel_chars(true, 1), 1);
+        assert_eq!(normalize_windows_wheel_chars(true, 3), 3);
+        assert_eq!(normalize_windows_wheel_chars(true, 6), 6);
+        assert_eq!(normalize_windows_wheel_chars(true, 50), 20);
+
+        let z_notch_x = 3.0 * WINDOWS_WHEEL_LINE_PX;
+        let z_notch_y = 12.0 * WINDOWS_WHEEL_LINE_PX;
         assert_eq!(
-            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, 1.0), 1.5, z_notch),
-            (0.0, 96.0)
+            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, 1.0), 1.5, z_notch_x, z_notch_y),
+            (0.0, 384.0)
         );
         assert_eq!(
-            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.0, -0.25), 1.5, z_notch),
-            (0.0, -24.0)
+            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(-1.0, 0.0), 1.5, z_notch_x, z_notch_y),
+            (-96.0, 0.0)
+        );
+        assert_eq!(
+            windows_wheel_delta(winit::event::MouseScrollDelta::LineDelta(0.5, -0.25), 1.5, z_notch_x, z_notch_y),
+            (48.0, -96.0)
         );
         assert_eq!(
             windows_wheel_delta(
                 winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(15.0, -30.0)),
                 1.5,
-                z_notch,
+                z_notch_x,
+                z_notch_y,
             ),
             (10.0, -20.0)
         );

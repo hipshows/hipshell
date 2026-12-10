@@ -98,6 +98,22 @@ pub fn localize_error(c_error: &str) -> String {
     replace_digits(&mut z_text, "最多保存 ", " 个代理", |c| format!("Maximum {c} proxies allowed"));
     replace_digits(&mut z_text, "远端文件时间超过 ", " 项上限", |c| format!("Remote file timestamps exceeded {c} limit"));
     replace_digits(&mut z_text, "FinalShell 认证方式 ", " 暂不支持", |c| format!("FinalShell auth type {c} is not supported"));
+    replace_digits(&mut z_text, "SFTP 帧长度 ", " 超过安全上限 ", |c| format!("SFTP frame length {c} exceeds limit "));
+    replace_span(&mut z_text, "SFTP 字段 ", " 长度超出 u32 上限", |c| {
+        (!c.contains(char::is_whitespace)).then(|| format!("SFTP field {c} length exceeds u32 limit"))
+    });
+    replace_digits(&mut z_text, "SFTP 字符串声明长度 ", " 超出剩余字节 ", |c| {
+        format!("SFTP string length {c} exceeds remaining bytes ")
+    });
+    replace_digits(&mut z_text, "SFTP ATTRS 扩展属性数 ", " 超出剩余帧长度", |c| {
+        format!("SFTP ATTRS extended count {c} exceeds remaining frame length")
+    });
+    replace_digits(&mut z_text, "SFTP NAME 条目数 ", " 超出剩余帧长度", |c| {
+        format!("SFTP NAME entry count {c} exceeds remaining frame length")
+    });
+    replace_digits(&mut z_text, "临时文件创建结果未知或清理失败, 可能遗留 ", " 项 (如 ", |c| {
+        format!("Temp file state unknown or cleanup failed; {c} item(s) may remain (e.g. ")
+    });
     replace_digits(&mut z_text, ": 期望 ", " B, 实际 ", |c| format!(": expected {c} B, got "));
     replace_span(&mut z_text, "连接服务器 ", " 超时", |c| {
         (!c.contains(char::is_whitespace)).then(|| format!("Connection to server {c} timed out"))
@@ -364,6 +380,30 @@ fn localize_transfer_line(c_line: &str) -> String {
     {
         return format!("Link: {}", localize_download_diag_detail(l_rest));
     }
+    if let Some(l_rest) = c_line.strip_prefix("TCP 发送缓冲 (SO_SNDBUF): ") {
+        let l_parts = l_rest
+            .split(" · ")
+            .map(|c| {
+                if let Some(l_v) = c.strip_prefix("初始 ") {
+                    format!("init {l_v}")
+                } else if let Some(l_v) = c.strip_prefix("ISB 峰值 ") {
+                    format!("ISB peak {l_v}")
+                } else if let Some(l_v) = c.strip_prefix("峰值 ") {
+                    format!("peak {l_v}")
+                } else {
+                    localize_error(c)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        return format!("TCP SO_SNDBUF: {l_parts}");
+    }
+    if let Some(l_reason) = c_line
+        .strip_prefix("并行上传降级为单流 (")
+        .and_then(|c| c.strip_suffix(')'))
+    {
+        return format!("Parallel upload -> 1 stream ({})", localize_error(l_reason));
+    }
     if let Some(l_rest) = c_line.strip_prefix("连接池降级: 扩容受限已收敛至 ")
         && let Some((l_conns, l_tail)) = l_rest.split_once(" 条专连 (")
         && let Some(l_reason) = l_tail.strip_suffix(')')
@@ -378,6 +418,14 @@ fn localize_transfer_line(c_line: &str) -> String {
     }
     if let Some(l_rest) = c_line.strip_prefix("临时文件创建结果未知或清理失败, 可能遗留: ") {
         return format!("Temp file state unknown or cleanup failed; may remain: {l_rest}");
+    }
+    if let Some(l_rest) = c_line.strip_prefix("临时文件创建结果未知或清理失败, 可能遗留 ")
+        && let Some((l_count, l_sample)) = l_rest.split_once(" 项 (如 ")
+        && let Some(l_path) = l_sample.strip_suffix(')')
+    {
+        return format!(
+            "Temp file state unknown or cleanup failed; {l_count} item(s) may remain (e.g. {l_path})"
+        );
     }
     if let Some(l_rest) = c_line.strip_prefix("失败 ") {
         if let Some((l_name, l_err)) = l_rest.split_once(": ") {
@@ -531,6 +579,7 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("本地网络或代理链路已中断", "Local network or proxy link interrupted"),
     ("网络读写超时, 连接已中断", "Network I/O timed out; connection lost"),
     ("服务器长时间未答复通道打开请求, 无法再打开终端或执行命令", "Server did not reply to channel open requests; cannot open terminal or run commands"),
+    ("服务器长时间未答复通道打开请求", "Server did not reply to channel open requests"),
     ("探活超时, 持续发出的数据没有得到服务器回应 (连接发送受阻)", "Keepalive timed out; outbound data received no reply (outbound blocked)"),
     ("探活超时, 长时间没有收到服务器回应 (网络或代理链路中断)", "Keepalive timed out; no reply from server (network or proxy lost)"),
     ("系统唤醒后探活无回应 (网络或代理链路已断开)", "No keepalive reply after system wake (network or proxy lost)"),
@@ -557,6 +606,17 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("SFTP 协议错误: ", "SFTP protocol error: "),
     ("SFTP 操作超时", "SFTP operation timed out"),
     ("SFTP 传输错误: ", "SFTP transport error: "),
+    ("收到长度为 0 的空 SFTP 帧", "Received empty SFTP frame (length 0)"),
+    ("SFTP 请求帧长度溢出", "SFTP request frame length overflow"),
+    ("SFTP 帧意外截断 (缺少 u32)", "SFTP frame truncated unexpectedly (missing u32)"),
+    ("SFTP 帧意外截断 (缺少 u64)", "SFTP frame truncated unexpectedly (missing u64)"),
+    ("握手响应为空帧", "Handshake response frame is empty"),
+    ("服务端返回无效 SFTP 版本号 0", "Server returned invalid SFTP version 0"),
+    ("limits@openssh.com 返回了意外的 STATUS(Ok)", "limits@openssh.com returned unexpected STATUS(Ok)"),
+    ("limits@openssh.com 收到意外报文类型 ", "limits@openssh.com received unexpected packet type "),
+    ("SSH_FXP_NAME 未返回路径条目", "SSH_FXP_NAME returned no path entry"),
+    ("SFTP 响应帧过短 (", "SFTP response frame too short ("),
+    ("服务端未通告 posix-rename@openssh.com", "Server did not advertise posix-rename@openssh.com"),
     (", 实际收到类型 ", ", got packet type "),
     (", 却收到 STATUS(Ok)", ", got STATUS(Ok)"),
     ("期望 SSH_FXP_", "Expected SSH_FXP_"),
@@ -626,6 +686,8 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("SOCKS5 错误码 ", "SOCKS5 error code "),
     ("连接已断开", "Connection lost"),
     ("网络中断", "Network interrupted"),
+    (", 等待独立连接超时", "; timed out waiting for dedicated link"),
+    ("等待独立连接超时", "Timed out waiting for dedicated link"),
     ("连接超时", "Connection timed out"),
     ("会话已断开", "Session disconnected"),
     ("会话不存在", "Session not found"),
@@ -698,6 +760,11 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("上传工作任务异常", "Upload worker task failed"),
     ("下载分片读队列提前耗尽", "Download segment read queue exhausted early"),
     ("并行上传探针 fstat 失败", "Parallel upload probe fstat failed"),
+    ("缺少上传初始通道租约", "Missing initial upload channel lease"),
+    ("缺少上传初始远端句柄", "Missing initial upload remote handle"),
+    ("并行上传降级重置时未确认主句柄安全关闭", "Primary handle closure not confirmed during parallel upload fallback reset"),
+    ("并行上传降级关闭探针句柄失败", "Failed to close probe handle during parallel upload fallback"),
+    ("并行上传降级关闭主句柄失败", "Failed to close primary handle during parallel upload fallback"),
     ("并行上传降级单流时重开远端临时文件失败", "Failed to reopen remote temp file when falling back to single-stream upload"),
     ("临时文件正被另一个传输任务占用: ", "Temp file is in use by another transfer: "),
     ("清理本地临时文件失败", "Failed to clean up local temp file"),
@@ -770,6 +837,7 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("截断本地临时文件失败", "Failed to truncate local temp file"),
     ("读取本地文件任务异常", "Local file reader task failed"),
     ("创建本地目标失败", "Failed to create local destination"),
+    ("本地文件改名失败 (且清理占位文件失败: ", "Failed to rename local file (and failed to clean up placeholder: "),
     ("本地文件改名失败", "Failed to rename local file"),
     ("提交上传任务异常", "Upload commit task failed"),
     ("提交下载任务异常", "Download commit task failed"),
@@ -801,12 +869,15 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("扫描本地目录任务异常", "Local folder scan task failed"),
     ("创建本地目录树任务异常", "Local folder tree creation task failed"),
     ("目录小文件并发任务异常", "Folder small-file transfer task failed"),
+    ("目录批量传输因链路中断暂停", "Folder batch transfer paused due to link interruption"),
+    ("等待上传流控配额超时", "Timed out waiting for upload flow-control quota"),
     ("读取本地小文件失败", "Failed to read local small file"),
     ("创建远端小文件临时路径失败", "Failed to create remote temp path for small file"),
     ("写入远端小文件超时", "Timed out writing remote small file"),
     ("写入远端小文件失败", "Failed to write remote small file"),
     ("关闭远端小文件句柄失败", "Failed to close remote small file handle"),
     ("设置远端小文件权限失败", "Failed to set remote small file permissions"),
+    ("提交远端小文件改名超时", "Timed out renaming remote small file on commit"),
     ("提交远端小文件改名失败", "Failed to rename remote small file on commit"),
     ("打开远端小文件失败", "Failed to open remote small file"),
     ("获取远端小文件属性失败", "Failed to stat remote small file"),
@@ -838,9 +909,11 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("仅支持普通文件、符号链接或空目录", "Only regular files, symlinks, or empty folders are supported"),
     ("整体操作超时，未处理", "Batch operation timed out; skipped"),
     ("删除超时", "Delete timed out"),
+    ("快速删除未完成, 服务器可能仍在删除, 请稍后刷新", "Fast delete did not complete; server may still be deleting, refresh later"),
     ("快速删除仅接受绝对路径", "Fast delete requires an absolute path"),
     ("仅接受绝对路径", "Absolute path required"),
     ("创建副本失败: ", "Duplicate failed: "),
+    ("服务器不支持命令行复制", "Server does not support shell-based copy"),
     ("本机路径必须是有效绝对路径", "Local path must be a valid absolute path"),
     ("本机路径必须是绝对路径", "Local path must be absolute"),
     ("本机路径不能包含上级目录跳转 (..)", "Local path cannot contain '..'"),
@@ -855,6 +928,7 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("服务器拒绝执行命令", "Server refused to run command"),
     ("远程命令被信号终止: ", "Remote command killed by signal: "),
     ("远程命令超时", "Remote command timed out"),
+    ("打开命令通道失败", "Failed to open command channel"),
     ("命令通道已关闭, 未收到退出码", "Command channel closed without exit code"),
     ("命令执行失败", "Command failed"),
     ("命令为空、含 NUL 或超过 8 KiB", "Command is empty, contains NUL, or exceeds 8 KiB"),
@@ -869,6 +943,11 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("服务器没有返回全部文件时间", "Server did not return all file timestamps"),
     ("远端文件时间输入超过512KiB上限", "Remote file timestamp input exceeded 512 KiB"),
     ("服务器不支持 /proc 系统监控", "Server does not support /proc monitoring"),
+    ("打开监控通道超时", "Timed out opening monitor channel"),
+    ("启动远端监控命令超时", "Timed out starting remote monitor command"),
+    ("远端 /proc/stat 不可用", "Remote /proc/stat unavailable"),
+    ("远端 /proc 不可用", "Remote /proc unavailable"),
+    ("仅文件模式, 未开启监控", "Files-only mode; monitor inactive"),
     ("远端监控无响应", "Remote monitor timed out"),
     ("远端监控采样输出超过1MiB上限", "Monitor sample output exceeded 1 MiB"),
     ("服务器拒绝执行监控命令", "Server refused monitor command"),
@@ -1142,10 +1221,56 @@ mod tests {
             "独立传输连接池为空",
             "SFTP 协议错误: 期望 SSH_FXP_DATA, 实际收到类型 101",
             "SFTP 协议错误: 期望 SSH_FXP_NAME, 却收到 STATUS(Ok)",
+            "SFTP 协议错误: 收到长度为 0 的空 SFTP 帧",
+            "SFTP 协议错误: SFTP 帧长度 99999999 超过安全上限 16777216",
+            "SFTP 协议错误: SFTP 字段 frame 长度超出 u32 上限",
+            "SFTP 协议错误: SFTP 请求帧长度溢出",
+            "SFTP 协议错误: SFTP 帧意外截断 (缺少 u32)",
+            "SFTP 协议错误: SFTP 帧意外截断 (缺少 u64)",
+            "SFTP 协议错误: SFTP 字符串声明长度 128 超出剩余字节 16",
+            "SFTP 协议错误: SFTP ATTRS 扩展属性数 500 超出剩余帧长度",
+            "SFTP 协议错误: 握手响应为空帧",
+            "SFTP 协议错误: 期望 SSH_FXP_VERSION(2), 实际收到类型 99",
+            "SFTP 协议错误: 服务端返回无效 SFTP 版本号 0",
+            "SFTP 协议错误: SFTP NAME 条目数 999 超出剩余帧长度",
+            "SFTP 协议错误: limits@openssh.com 返回了意外的 STATUS(Ok)",
+            "SFTP 协议错误: limits@openssh.com 收到意外报文类型 105",
+            "SFTP 协议错误: SSH_FXP_NAME 未返回路径条目",
+            "SFTP 协议错误: SFTP 响应帧过短 (3 B < 5 B)",
+            "服务端未通告 posix-rename@openssh.com",
+            "缺少上传初始通道租约",
+            "缺少上传初始远端句柄",
+            "并行上传降级重置时未确认主句柄安全关闭",
+            "并行上传降级关闭探针句柄失败: SFTP 通道已关闭",
+            "并行上传降级关闭主句柄失败: SFTP 操作超时",
+            "主连接SFTP 通道已关闭, 等待独立连接超时",
+            "临时文件创建结果未知或清理失败, 可能遗留 3 项 (如 /tmp/.a.hipssh-part)",
+            "本地文件改名失败 (且清理占位文件失败: access denied)",
+            "提交远端小文件改名超时",
+            "服务器长时间未答复通道打开请求",
+            "打开监控通道超时",
+            "启动远端监控命令超时",
+            "远端 /proc/stat 不可用",
+            "远端 /proc 不可用",
+            "服务器不支持命令行复制",
+            "仅文件模式, 未开启监控",
+            "快速删除未完成, 服务器可能仍在删除, 请稍后刷新",
+            "打开命令通道失败",
+            "目录批量传输因链路中断暂停",
+            "等待上传流控配额超时",
         ] {
             let l_en = localize_error(l_msg);
             assert!(!has_cjk(&l_en), "英文模式错误信息不应残留中文: {l_msg} -> {l_en}");
         }
+
+        let z_leftover_plural = localize_transfer_output(
+            "临时文件创建结果未知或清理失败, 可能遗留 3 项 (如 /tmp/.a.hipssh-part)\n",
+        );
+        assert_eq!(
+            z_leftover_plural,
+            "Temp file state unknown or cleanup failed; 3 item(s) may remain (e.g. /tmp/.a.hipssh-part)\n"
+        );
+        assert!(!has_cjk(&z_leftover_plural));
 
         let z_skip_enc = localize_transfer_output("跳过 /local/bad: 文件名包含无效编码\n失败 sub/a.bin: 传输失败\n");
         assert_eq!(
@@ -1157,9 +1282,11 @@ mod tests {
         let z_new_diag = localize_transfer_output(concat!(
             "本次上传 2097152 字节 · 连接: 专连 (直连, 池 3 条)\n",
             "连接: 专连 (直连, 池 3 条) · 分段 3 路 · 协商块长 130816 B · 窗口峰值 24 块 (max 48) · RTT 12 ms\n",
-            "TCP SO_SNDBUF: init 2.0 MiB · peak 4.0 MiB · ISB peak 4.0 MiB\n",
-            "Parallel upload -> 1 stream (distinct channel unavailable: 暂无可分配的独立传输连接)\n",
+            "TCP 发送缓冲 (SO_SNDBUF): 初始 2.0 MiB · 峰值 4.0 MiB · ISB 峰值 3.0 MiB\n",
+            "并行上传降级为单流 (distinct channel unavailable: 暂无可分配的独立传输连接)\n",
         ));
+        assert!(z_new_diag.contains("TCP SO_SNDBUF: init 2.0 MiB · peak 4.0 MiB · ISB peak 3.0 MiB\n"), "SO_SNDBUF 映射不符: {z_new_diag}");
+        assert!(z_new_diag.contains("Parallel upload -> 1 stream (distinct channel unavailable: No additional dedicated transfer link available)\n"), "并行上传降级映射不符: {z_new_diag}");
         assert!(!has_cjk(&z_new_diag), "新版传输诊断英文模式下不应残留中文: {z_new_diag}");
     }
 }

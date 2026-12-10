@@ -20,30 +20,27 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && !inputs.create_release }}
 
 jobs:
   verify-version:
     name: Verify Release Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - name: Checkout repository
-        if: github.event_name == 'push'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Verify tag matches Cargo.toml and Info.plist
-        if: github.event_name == 'push'
+      - name: Verify Cargo.toml, Cargo.lock, Info.plist and tag
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -eu
-          TAG="$GITHUB_REF_NAME"
-          TAG_NO_V="${TAG#v}"
-          TAG_VER="${TAG_NO_V%%-*}"
-
-          if ! printf '%s\n' "$TAG_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::标签版本号格式无效: $TAG (期望 v<major>.<minor>.<patch>[-prerelease])"
-            exit 1
-          fi
-
           CARGO_VER=$(tr -d '\r' < Cargo.toml | awk '
             /^\[package\]/ { in_pkg = 1; next }
             /^\[/ { in_pkg = 0 }
@@ -54,75 +51,123 @@ jobs:
               exit
             }
           ')
+          LOCK_VER=$(tr -d '\r' < Cargo.lock | awk '
+            /^\[\[package\]\]/ { in_pkg = 0; next }
+            /^name[[:space:]]*=[[:space:]]*"hipssh"$/ { in_pkg = 1; next }
+            in_pkg && /^version[[:space:]]*=[[:space:]]*"[^"]*"$/ {
+              sub(/^[^"]*"/, "")
+              sub(/".*$/, "")
+              print
+              exit
+            }
+          ')
           PLIST_VER=$({ tr -d '\r\n' < packaging/macos/Info.plist; printf '\n'; } | sed -n 's/.*<key>CFBundleShortVersionString<\/key>[[:space:]]*<string>\([^<]*\)<\/string>.*/\1/p')
 
-          if [ -z "$CARGO_VER" ] || [ -z "$PLIST_VER" ]; then
-            echo "::error::无法解析项目版本号 (Cargo.toml=$CARGO_VER, Info.plist=$PLIST_VER)"
+          if [ -z "$CARGO_VER" ] || [ -z "$LOCK_VER" ] || [ -z "$PLIST_VER" ]; then
+            echo "::error::无法解析项目版本号 (Cargo.toml=$CARGO_VER, Cargo.lock=$LOCK_VER, Info.plist=$PLIST_VER)"
             exit 1
           fi
 
-          if [ "$TAG_VER" != "$CARGO_VER" ]; then
-            echo "::error::标签版本 ($TAG -> $TAG_VER) 与 Cargo.toml ($CARGO_VER) 不一致, 已中止发布"
+          if [ "$CARGO_VER" != "$LOCK_VER" ]; then
+            echo "::error::Cargo.toml ($CARGO_VER) 与 Cargo.lock ($LOCK_VER) 不一致, 请先同步 Cargo.lock"
             exit 1
           fi
 
-          if [ "$PLIST_VER" != "$TAG_VER" ] && [ "${PLIST_VER}.0" != "$TAG_VER" ]; then
-            echo "::error::标签版本 ($TAG -> $TAG_VER) 与 packaging/macos/Info.plist CFBundleShortVersionString ($PLIST_VER) 不一致, 已中止发布"
+          if [ "$PLIST_VER" != "$CARGO_VER" ] && [ "${PLIST_VER}.0" != "$CARGO_VER" ]; then
+            echo "::error::Cargo.toml ($CARGO_VER) 与 packaging/macos/Info.plist CFBundleShortVersionString ($PLIST_VER) 不一致, 已中止构建"
             exit 1
           fi
 
-          echo "版本校验通过: tag=$TAG, Cargo.toml=$CARGO_VER, Info.plist=$PLIST_VER"
+          CHECK_TAG=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            CHECK_TAG="$GITHUB_REF_NAME"
+          elif [ "$CREATE_RELEASE" = "true" ] && [ -n "$INPUT_TAG" ]; then
+            CHECK_TAG="$INPUT_TAG"
+          fi
+
+          if [ -n "$CHECK_TAG" ]; then
+            TAG_NO_V="${CHECK_TAG#v}"
+            TAG_VER="${TAG_NO_V%%-*}"
+            if ! printf '%s\n' "$CHECK_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::标签版本号格式无效: $CHECK_TAG (期望 v<major>.<minor>.<patch>[-prerelease])"
+              exit 1
+            fi
+            if [ "$TAG_VER" != "$CARGO_VER" ]; then
+              echo "::error::标签版本 ($CHECK_TAG -> $TAG_VER) 与 Cargo.toml ($CARGO_VER) 不一致, 已中止发布"
+              exit 1
+            fi
+          fi
+
+          echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          echo "版本校验通过: Cargo.toml=$CARGO_VER, Cargo.lock=$LOCK_VER, Info.plist=$PLIST_VER, tag=${CHECK_TAG:-<none>}"
 
   build-macos:
-    name: Build macOS (${{ matrix.arch_label }})
+    name: Build macOS (arm64 + x86_64)
     needs: [verify-version]
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch_label: arm64
-          - target: x86_64-apple-darwin
-            arch_label: x86_64
+    timeout-minutes: 45
     env:
       CI: 'true'
       MACOSX_DEPLOYMENT_TARGET: '11.0'
-      CARGO_BUILD_JOBS: '4'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Rust toolchain
+      - name: Setup Rust toolchain (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.target }}
+          key: macos-dual
+          cache-on-failure: 'true'
 
-      - name: Build and package macOS DMG
-        run: sh build-macos.command --target "${{ matrix.target }}"
+      - name: Build and package macOS arm64 DMG
+        run: |
+          set -eu
+          sh build-macos.command --target aarch64-apple-darwin
+          ARCHS=$(lipo -archs target/aarch64-apple-darwin/release/hipshell | awk '{$1=$1; print}')
+          echo "arm64 Mach-O archs: $ARCHS"
+          test "$ARCHS" = "arm64"
 
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+      - name: Build and package macOS x86_64 DMG
+        run: |
+          set -eu
+          sh build-macos.command --target x86_64-apple-darwin
+          ARCHS=$(lipo -archs target/x86_64-apple-darwin/release/hipshell | awk '{$1=$1; print}')
+          echo "x86_64 Mach-O archs: $ARCHS"
+          test "$ARCHS" = "x86_64"
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: hipshell-macos-${{ matrix.arch_label }}
-          path: dist/HiPShell-Ver.*-macos-${{ matrix.arch_label }}.dmg
+          name: hipshell-macos-arm64
+          path: dist/HiPShell-Ver.${{ needs.verify-version.outputs.version }}-macos-arm64.dmg
           retention-days: 14
           if-no-files-found: error
+          overwrite: true
+
+      - name: Upload macOS x86_64 DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hipshell-macos-x86_64
+          path: dist/HiPShell-Ver.${{ needs.verify-version.outputs.version }}-macos-x86_64.dmg
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
 
   build-windows:
     name: Build Windows (x64)
     needs: [verify-version]
     runs-on: windows-latest
+    timeout-minutes: 35
     env:
       CARGO_BUILD_JOBS: '4'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -131,85 +176,83 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-x64
+          cache-on-failure: 'true'
 
       - name: Build and package Windows ZIP
         shell: cmd
         run: build-windows.bat
 
       - name: Upload Windows ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hipshell-windows-x64
-          path: dist/HiPShell-Ver.*-windows-x64.zip
+          path: dist/HiPShell-Ver.${{ needs.verify-version.outputs.version }}-windows-x64.zip
           retention-days: 14
           if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Checksums and Release
-    needs: [build-macos, build-windows]
+    needs: [verify-version, build-macos, build-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify assets and generate SHA256SUMS.txt
+        env:
+          VER: ${{ needs.verify-version.outputs.version }}
         run: |
+          set -eu
           cd release-assets
-          sha256sum HiPShell-* > SHA256SUMS.txt
+          for f in \
+            "HiPShell-Ver.${VER}-macos-arm64.dmg" \
+            "HiPShell-Ver.${VER}-macos-x86_64.dmg" \
+            "HiPShell-Ver.${VER}-windows-x64.zip"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::缺少预期构建产物: $f"
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum HiPShell-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hipshell-checksums
           path: release-assets/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
+          overwrite: true
 
       - name: Publish GitHub Release
         if: github.event_name == 'push' || inputs.create_release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          VER: ${{ needs.verify-version.outputs.version }}
         run: |
           set -eu
           if [ "$EVENT_NAME" = "push" ]; then
             TAG="$GITHUB_REF_NAME"
-            IS_PRERELEASE=0
-            case "$TAG" in
-              *-*) IS_PRERELEASE=1 ;;
-            esac
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
-            if [ -n "$INPUT_TAG" ]; then
-              TAG="$INPUT_TAG"
-            else
-              VER=$(tr -d '\r' < Cargo.toml | awk '
-                /^\[package\]/ { in_pkg = 1; next }
-                /^\[/ { in_pkg = 0 }
-                in_pkg && /^version[[:space:]]*=[[:space:]]*"[^"]*"/ {
-                  sub(/^[^"]*"/, "")
-                  sub(/".*$/, "")
-                  print
-                  exit
-                }
-              ')
-              if [ -z "$VER" ]; then
-                echo "::error::无法从 Cargo.toml 读取版本号"
-                exit 1
-              fi
-              TAG="v${VER}"
-            fi
-            IS_PRERELEASE=0
+            TAG="v${VER}"
           fi
+          IS_PRERELEASE=0
+          case "$TAG" in
+            *-*) IS_PRERELEASE=1 ;;
+          esac
 
           if IS_DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null); then
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -218,6 +261,11 @@ jobs:
                 exit 1
               fi
               gh release upload "$TAG" release-assets/* --clobber
+              set -- "$TAG" --target "$GITHUB_SHA"
+              if [ "$IS_PRERELEASE" -eq 1 ]; then
+                set -- "$@" --prerelease
+              fi
+              gh release edit "$@"
             else
               gh release upload "$TAG" release-assets/* --clobber
               set -- "$TAG" --draft=false --target "$GITHUB_SHA"
@@ -234,6 +282,9 @@ jobs:
               fi
             else
               set -- "$@" --draft --target "$GITHUB_SHA"
+              if [ "$IS_PRERELEASE" -eq 1 ]; then
+                set -- "$@" --prerelease
+              fi
             fi
             gh release create "$@"
           fi

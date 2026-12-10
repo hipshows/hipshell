@@ -10,15 +10,15 @@
 //! - `run_download` / `run_upload`: 对称单流/多路下载与 Phase 3 4 门控并行上传引擎.
 
 use super::pool::{
-    ChannelLease, PoolError, SHARED_BIDIR_DOWNLOAD_INFLIGHT_CAP, TRANSFER_SINGLE_DIR_MAX_CONNS,
-    TransferLane, TransferPool, is_channel_open_limit_error, is_no_distinct_link,
-    is_pool_cancelled,
+    ChannelLease, ParallelUploadSupport, PoolError, SHARED_BIDIR_DOWNLOAD_INFLIGHT_CAP,
+    TRANSFER_SINGLE_DIR_MAX_CONNS, TransferLane, TransferPool, is_channel_open_limit_error,
+    is_no_distinct_link, is_pool_cancelled,
 };
 use super::resume::{
     ByteRange, PartOwnerRegistry, RangeSet, ResumeSourceDecision, TransferResume,
     check_local_download_target, commit_download_with_options, commit_upload_with_options,
-    local_part_path, part_meta_path, part_tag, remote_part_path, tail_verify_range,
-    verify_download_resume_tail, verify_upload_resume_tail,
+    is_commit_uncertain, local_part_path, part_meta_path, part_tag, remote_part_path,
+    tail_verify_range, verify_download_resume_tail, verify_upload_resume_tail,
 };
 use super::sftp::{
     SFTP_DEFAULT_CHUNK, SFTP_DOWNLOAD_CAP_CHUNK, SFTP_MIN_CHUNK, SFTP_UPLOAD_CAP_CHUNK, SftpAttrs,
@@ -171,6 +171,10 @@ impl TransferFailure {
     pub fn source_changed(message: impl Into<String>) -> Self {
         Self::new(TransferErrorKind::SourceChanged, message)
     }
+
+    pub fn commit_uncertain(message: impl Into<String>) -> Self {
+        Self::new(TransferErrorKind::CommitUncertain, message)
+    }
 }
 
 impl fmt::Display for TransferFailure {
@@ -184,6 +188,13 @@ impl std::error::Error for TransferFailure {}
 /// 判断错误是否源于取消信号.
 pub fn is_transfer_cancelled(err: &Error) -> bool {
     is_pool_cancelled(err)
+        || matches!(
+            err.downcast_ref::<TransferFailure>(),
+            Some(TransferFailure {
+                kind: TransferErrorKind::Cancelled,
+                ..
+            })
+        )
         || err.chain().any(|cause| {
             matches!(
                 cause.downcast_ref::<TransferFailure>(),
@@ -196,9 +207,33 @@ pub fn is_transfer_cancelled(err: &Error) -> bool {
         || err.root_cause().to_string() == "任务已取消"
 }
 
+/// 判断错误是否源于提交改名阶段连接异常导致结果未知 (严禁外层盲目自动重试).
+pub fn is_transfer_commit_uncertain(err: &Error) -> bool {
+    is_commit_uncertain(err)
+        || matches!(
+            err.downcast_ref::<TransferFailure>(),
+            Some(TransferFailure {
+                kind: TransferErrorKind::CommitUncertain,
+                ..
+            })
+        )
+        || err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<TransferFailure>(),
+                Some(TransferFailure {
+                    kind: TransferErrorKind::CommitUncertain,
+                    ..
+                })
+            )
+        })
+}
+
 /// 判断错误是否源于连接池已退役或强制关闭 (整任务/整目录需立即停止).
 pub fn is_pool_stopped(err: &Error) -> bool {
-    err.chain().any(|cause| {
+    matches!(
+        err.downcast_ref::<PoolError>(),
+        Some(PoolError::Retired | PoolError::ForceClosed)
+    ) || err.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<PoolError>(),
             Some(PoolError::Retired | PoolError::ForceClosed)
@@ -208,18 +243,22 @@ pub fn is_pool_stopped(err: &Error) -> bool {
 
 /// 判断错误是否源于旧连接池优雅退役 (切代理或重连切换期间应保留断点供新会话续传).
 pub fn is_pool_retired(err: &Error) -> bool {
-    err.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<PoolError>(),
-            Some(PoolError::Retired)
-        )
-    })
+    matches!(err.downcast_ref::<PoolError>(), Some(PoolError::Retired))
+        || err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<PoolError>(),
+                Some(PoolError::Retired)
+            )
+        })
 }
 
 /// 判断错误是否为可重试的传输/网络中断或超时类故障.
 pub fn is_transfer_retryable(err: &Error) -> bool {
-    if is_transfer_cancelled(err) || is_pool_stopped(err) {
+    if is_transfer_cancelled(err) || is_pool_stopped(err) || is_transfer_commit_uncertain(err) {
         return false;
+    }
+    if let Some(failure) = err.downcast_ref::<TransferFailure>() {
+        return failure.kind == TransferErrorKind::RetryableNetwork;
     }
     for cause in err.chain() {
         if let Some(failure) = cause.downcast_ref::<TransferFailure>() {
@@ -1571,7 +1610,7 @@ pub async fn run_download(
     {
         Ok(res) => res,
         Err(err) => {
-            let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
             if is_transfer_retryable(&err) {
                 lease0.mark_link_suspect();
             }
@@ -1584,13 +1623,13 @@ pub async fn run_download(
     let base_rtt = open_rtt.min(fstat_rtt);
 
     if !remote_attrs.is_regular_or_unknown() {
-        let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
+        close_handle_or_mark_unhealthy(&lease0, &handle0).await;
         return Err(TransferFailure::definite("下载源必须是普通文件").into());
     }
     let total = match remote_attrs.size {
         Some(sz) => sz,
         None => {
-            let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
             return Err(TransferFailure::definite("服务器未返回文件长度").into());
         }
     };
@@ -1599,8 +1638,12 @@ pub async fn run_download(
 
     // 3. 0 B 空文件快路径.
     if total == 0 {
-        let _ = tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0))
-            .await;
+        if !matches!(
+            tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0)).await,
+            Ok(Ok(()))
+        ) {
+            lease0.mark_unhealthy();
+        }
         if cancel.is_cancelled() {
             return Err(TransferFailure::cancelled().into());
         }
@@ -1644,61 +1687,69 @@ pub async fn run_download(
     let decision = match resume.prepare_retry(part_exists, total, remote_mtime) {
         Ok(d) => d,
         Err(err) => {
-            let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
             return Err(err.context(TransferFailure::source_changed("源文件已变化")));
         }
     };
     let no_mtime_restart = decision == ResumeSourceDecision::RestartMissingMtime;
 
-    let local_part = if part_exists {
-        let mut file = tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&part_path)
-            .await
-            .context("打开本地临时文件失败")?;
-        let local_len = file
-            .metadata()
-            .await
-            .context("读取本地临时文件失败")?
-            .len();
-        if decision == ResumeSourceDecision::Resume && resume.has_progress() {
-            if let Err(err) = verify_download_resume_tail(
-                &mut file,
-                local_len,
-                total,
-                lease0.sftp.as_ref(),
-                &handle0,
-                resume,
-                negotiated_chunk,
-            )
-            .await
-            {
-                drop(file);
-                let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
-                if is_transfer_retryable(&err) {
-                    lease0.mark_link_suspect();
-                    part_owner.keep_on_drop();
-                }
-                return Err(err);
-            }
-        } else {
-            file.set_len(0).await.context("截断本地临时文件失败")?;
-            file.seek(SeekFrom::Start(0))
+    // 统一收口本地临时文件准备阶段的所有早退错误, 确保远端 handle0 必被关闭或标记通道不健康后才释放 lease0.
+    let local_part = match async {
+        if part_exists {
+            let mut file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&part_path)
                 .await
-                .context("定位本地临时文件失败")?;
+                .context("打开本地临时文件失败")?;
+            let local_len = file
+                .metadata()
+                .await
+                .context("读取本地临时文件失败")?
+                .len();
+            if decision == ResumeSourceDecision::Resume && resume.has_progress() {
+                verify_download_resume_tail(
+                    &mut file,
+                    local_len,
+                    total,
+                    lease0.sftp.as_ref(),
+                    &handle0,
+                    resume,
+                    negotiated_chunk,
+                )
+                .await?;
+            } else {
+                file.set_len(0).await.context("截断本地临时文件失败")?;
+                file.seek(SeekFrom::Start(0))
+                    .await
+                    .context("定位本地临时文件失败")?;
+            }
+            Ok::<_, Error>(file)
+        } else {
+            resume.total_size = total;
+            resume.source_mtime = remote_mtime;
+            tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await
+                .context("创建本地临时文件失败")
         }
-        file
-    } else {
-        resume.total_size = total;
-        resume.source_mtime = remote_mtime;
-        tokio::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&part_path)
-            .await
-            .context("创建本地临时文件失败")?
+    }
+    .await
+    {
+        Ok(file) => file,
+        Err(err) => {
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+            if is_transfer_retryable(&err) {
+                lease0.mark_link_suspect();
+                part_owner.keep_on_drop();
+            } else if part_exists && is_pool_retired(&err) {
+                part_owner.keep_on_drop();
+            }
+            return Err(err);
+        }
     };
 
     let resumed_bytes = resume.completed_bytes().min(total);
@@ -1724,8 +1775,12 @@ pub async fn run_download(
     // 极罕见: 上次恰好写完全部区间后断连 -> 无需重传数据, 直接关闭句柄提交.
     if resume.is_complete() {
         drop(local_part);
-        let _ = tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0))
-            .await;
+        if !matches!(
+            tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0)).await,
+            Ok(Ok(()))
+        ) {
+            lease0.mark_unhealthy();
+        }
         commit_download_with_options(&part_path, &req.local_path, total, req.overwrite).await?;
         part_owner.mark_committed();
         progress.mark_committed(total);
@@ -1754,15 +1809,18 @@ pub async fn run_download(
             || (total >= SEGMENTED_MIN_BYTES && desired_workers >= 2 && can_expand_later));
 
     if use_segmented {
-        let cur_len = local_part
-            .metadata()
-            .await
-            .context("读取本地临时文件失败")?
-            .len();
+        let cur_len = match local_part.metadata().await {
+            Ok(meta) => meta.len(),
+            Err(err) => {
+                drop(local_part);
+                close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+                return Err(Error::from(err).context("读取本地临时文件失败"));
+            }
+        };
         if cur_len != total {
             if let Err(err) = local_part.set_len(total).await {
                 drop(local_part);
-                let _ = close_handle_quick(lease0.sftp.as_ref(), &handle0).await;
+                close_handle_or_mark_unhealthy(&lease0, &handle0).await;
                 let _ = part_owner.cleanup_local_now().await;
                 return Err(Error::from(err).context("预分配本地临时文件空间失败"));
             }
@@ -1770,8 +1828,21 @@ pub async fn run_download(
     }
 
     let std_file = local_part.into_std().await;
-    let local_worker = LocalFileWorker::spawn_writer(std_file, resume.completed.clone())?;
-    let local_client = local_worker.client()?;
+    let local_worker = match LocalFileWorker::spawn_writer(std_file, resume.completed.clone()) {
+        Ok(w) => w,
+        Err(err) => {
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+            return Err(err);
+        }
+    };
+    let local_client = match local_worker.client() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = local_worker.finish(false).await;
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+            return Err(err);
+        }
+    };
 
     let scheduler = Arc::new(Mutex::new(if use_segmented {
         RangeScheduler::from_resume(resume)
@@ -1780,8 +1851,7 @@ pub async fn run_download(
     }));
     let sched_notify = Arc::new(Notify::new());
     let worker_cancel = cancel.child_token();
-    let active_sftps: Arc<Mutex<Vec<Arc<dyn SftpClient>>>> =
-        Arc::new(Mutex::new(vec![lease0.sftp.clone()]));
+    let active_sftps = ActiveSftpRegistry::new();
     let active_inflight = Arc::new(AtomicUsize::new(0));
 
     let agg = Arc::new(DownloadAggMetrics::new(negotiated_chunk));
@@ -1804,7 +1874,6 @@ pub async fn run_download(
         progress: Arc::clone(&progress),
         agg: Arc::clone(&agg),
         active_inflight: Arc::clone(&active_inflight),
-        active_sftps: Arc::clone(&active_sftps),
     });
 
     // 启动 Worker 0 (零等待直接复用已打开的 lease0 + handle0).
@@ -1814,8 +1883,9 @@ pub async fn run_download(
     {
         let w_ctx = Arc::clone(&ctx);
         let w_cancel = worker_cancel.clone();
+        let guard0 = active_sftps.register(lease0.sftp.clone());
         workers.spawn(async move {
-            run_download_worker(w_ctx, lease0, Some((handle0, base_rtt)), w_cancel).await
+            run_download_worker(w_ctx, lease0, guard0, Some((handle0, base_rtt)), w_cancel).await
         });
     }
 
@@ -1926,7 +1996,7 @@ pub async fn run_download(
                 local_worker.signal_stop();
                 worker_cancel.cancel();
                 sched_notify.notify_waiters();
-                abort_active_sftps(&active_sftps);
+                active_sftps.abort_all();
             }
             maybe_aux = aux_rx.recv(), if aux_open => {
                 match maybe_aux {
@@ -1939,14 +2009,12 @@ pub async fn run_download(
                                 >= 2;
                         if need {
                             workers_used += 1;
-                            active_sftps
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .push(aux_lease.sftp.clone());
+                            let aux_guard = active_sftps.register(aux_lease.sftp.clone());
                             let w_ctx = Arc::clone(&ctx);
                             let w_cancel = worker_cancel.clone();
                             workers.spawn(async move {
-                                run_download_worker(w_ctx, aux_lease, None, w_cancel).await
+                                run_download_worker(w_ctx, aux_lease, aux_guard, None, w_cancel)
+                                    .await
                             });
                         } else {
                             drop(aux_lease);
@@ -1969,7 +2037,7 @@ pub async fn run_download(
                         aux_open = false;
                         worker_cancel.cancel();
                         sched_notify.notify_waiters();
-                        abort_active_sftps(&active_sftps);
+                        active_sftps.abort_all();
                     }
                     Some(Err(join_err)) => {
                         if fatal_err.is_none() {
@@ -1978,7 +2046,7 @@ pub async fn run_download(
                         aux_open = false;
                         worker_cancel.cancel();
                         sched_notify.notify_waiters();
-                        abort_active_sftps(&active_sftps);
+                        active_sftps.abort_all();
                     }
                     None => break,
                 }
@@ -2123,7 +2191,7 @@ async fn handle_download_error_cleanup(
             }
         }
         if req.persist_resume_meta {
-            let _ = resume.save_meta(meta_path);
+            let _ = resume.save_meta_async(meta_path).await;
         }
         part_owner.keep_on_drop();
     } else {
@@ -2168,7 +2236,6 @@ struct DownloadWorkerCtx {
     progress: Arc<ProgressSink>,
     agg: Arc<DownloadAggMetrics>,
     active_inflight: Arc<AtomicUsize>,
-    active_sftps: Arc<Mutex<Vec<Arc<dyn SftpClient>>>>,
 }
 
 struct InflightSlotGuard {
@@ -2307,9 +2374,13 @@ fn push_read_fut(
 async fn run_download_worker(
     ctx: Arc<DownloadWorkerCtx>,
     lease: ChannelLease,
+    active_guard: ActiveSftpGuard,
     preset: Option<(SftpHandle, Duration)>,
     cancel: CancellationToken,
 ) -> WorkerExit {
+    // 严格保证 active_guard 先于 lease 析构注销, 避免健康通道回池复用后被旧任务 abort 误杀.
+    let lease = lease;
+    let active_guard = active_guard;
     let (handle, base_rtt) = match preset {
         Some(p) => p,
         None => {
@@ -2344,7 +2415,7 @@ async fn run_download_worker(
             {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = close_handle_quick(lease.sftp.as_ref(), &h).await;
+                    close_handle_or_mark_unhealthy(&lease, &h).await;
                     if is_transfer_cancelled(&err) {
                         return WorkerExit::Done;
                     }
@@ -2358,7 +2429,7 @@ async fn run_download_worker(
             let mtime_match = ctx.expected_mtime.is_none()
                 || attrs.mtime.map(u64::from) == ctx.expected_mtime;
             if attrs.size != Some(ctx.total) || !mtime_match {
-                let _ = close_handle_quick(lease.sftp.as_ref(), &h).await;
+                close_handle_or_mark_unhealthy(&lease, &h).await;
                 let err: Error = TransferFailure::source_changed("源文件在下载期间被修改").into();
                 ctx.scheduler
                     .lock()
@@ -2652,7 +2723,11 @@ async fn run_download_worker(
                         break;
                     }
                 }
-                if dispatch_seg_start != seg_start && ready_bytes >= ready_cap {
+                // 无论单流还是分段模式均强制受 ready_cap 背压约束, 防止乱序/短读服务端令 ready_chunks 无界膨胀;
+                // 仅在已有在途读或已越过队头 received_end 时触发, 绝不饿死队头缺口补读.
+                if ready_bytes >= ready_cap
+                    && (!inflight.is_empty() || dispatch_next_offset > received_end)
+                {
                     break;
                 }
                 let off = dispatch_next_offset;
@@ -2958,7 +3033,7 @@ async fn run_download_worker(
     ) {
         lease.mark_unhealthy();
     }
-    let _ = &ctx.active_sftps;
+    drop(active_guard);
     worker_exit
 }
 
@@ -3140,7 +3215,17 @@ pub async fn run_upload(
         )
         .await
         {
-            let _ = part_owner.cleanup_remote_now(lease0.sftp.as_ref(), None).await;
+            if is_transfer_commit_uncertain(&err)
+                || is_transfer_retryable(&err)
+                || is_pool_retired(&err)
+            {
+                if is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err) {
+                    lease0.mark_link_suspect();
+                }
+                part_owner.keep_on_drop();
+            } else {
+                let _ = part_owner.cleanup_remote_now(lease0.sftp.as_ref(), None).await;
+            }
             return Err(err);
         }
         part_owner.mark_committed();
@@ -3197,7 +3282,7 @@ pub async fn run_upload(
                 {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = close_handle_quick(lease0.sftp.as_ref(), &h).await;
+                        close_handle_or_mark_unhealthy(&lease0, &h).await;
                         if is_transfer_retryable(&err) {
                             lease0.mark_link_suspect();
                             part_owner.keep_on_drop();
@@ -3225,7 +3310,7 @@ pub async fn run_upload(
                         initial_remote_size = 0;
                     }
                     Err(err) => {
-                        let _ = close_handle_quick(lease0.sftp.as_ref(), &h).await;
+                        close_handle_or_mark_unhealthy(&lease0, &h).await;
                         if is_transfer_retryable(&err) {
                             lease0.mark_link_suspect();
                             part_owner.keep_on_drop();
@@ -3308,11 +3393,36 @@ pub async fn run_upload(
     // 若断点已覆盖全部区间, 直接关闭句柄走门控 4 校验提交.
     if resume.is_complete() {
         drop(local_file);
-        tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0))
+        match tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease0.sftp.close_handle(&handle0))
             .await
-            .context("关闭远端临时文件超时")?
-            .context("关闭远端临时文件失败")?;
-        commit_upload_with_options(
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                lease0.mark_unhealthy();
+                if err.is_transport_lost() {
+                    lease0.mark_link_suspect();
+                    part_owner.keep_on_drop();
+                } else {
+                    let _ = cleanup_remote_after_failure(pool, &part_owner, None).await;
+                }
+                report_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .publish_with_outcome(TransferOutcome::Interrupted);
+                return Err(Error::from(err).context("关闭远端临时文件失败"));
+            }
+            Err(_) => {
+                lease0.mark_unhealthy();
+                lease0.mark_link_suspect();
+                part_owner.keep_on_drop();
+                report_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .publish_with_outcome(TransferOutcome::Interrupted);
+                return Err(TransferFailure::retryable("关闭远端临时文件超时").into());
+            }
+        }
+        if let Err(err) = commit_upload_with_options(
             lease0.sftp.as_ref(),
             &part_path,
             &req.remote_path,
@@ -3320,7 +3430,25 @@ pub async fn run_upload(
             preserve_perms,
             req.overwrite,
         )
-        .await?;
+        .await
+        {
+            if is_transfer_commit_uncertain(&err)
+                || is_transfer_retryable(&err)
+                || is_pool_retired(&err)
+            {
+                if is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err) {
+                    lease0.mark_link_suspect();
+                }
+                part_owner.keep_on_drop();
+            } else {
+                let _ = cleanup_remote_after_failure(pool, &part_owner, Some(&lease0)).await;
+            }
+            report_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .publish_with_outcome(TransferOutcome::Interrupted);
+            return Err(err);
+        }
         part_owner.mark_committed();
         progress.mark_committed(total);
         let final_report = {
@@ -3340,10 +3468,23 @@ pub async fn run_upload(
         });
     }
 
-    // 5. 启动专职本地预读线程 LocalFileWorker.
+    // 5. 启动专职本地预读线程 LocalFileWorker (任何失败前先尝试关闭 handle0, 失败则标记通道不健康).
     let std_file = local_file.into_std().await;
-    let local_worker = LocalFileWorker::spawn_reader(std_file)?;
-    let local_client = local_worker.client()?;
+    let local_worker = match LocalFileWorker::spawn_reader(std_file) {
+        Ok(w) => w,
+        Err(err) => {
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+            return Err(err);
+        }
+    };
+    let local_client = match local_worker.client() {
+        Ok(c) => c,
+        Err(err) => {
+            close_handle_or_mark_unhealthy(&lease0, &handle0).await;
+            let _ = local_worker.finish(false).await;
+            return Err(err);
+        }
+    };
 
     // 6. 零等待起步 + 后台异步门控 3 动态扩路判定 (门控 1/2/3/4 完整保留).
     let desired_cap = req
@@ -3353,6 +3494,11 @@ pub async fn run_upload(
         .min(pool.config().single_dir_max_conns)
         .max(1);
 
+    let pool_parallel_support = pool.parallel_upload_support();
+    let gate3_already_verified = !matches!(pool_parallel_support, ParallelUploadSupport::Disabled(_))
+        && (matches!(pool_parallel_support, ParallelUploadSupport::Verified)
+            || resume.parallel_upload_verified);
+    let mut gate3_verified_this_run = gate3_already_verified;
     let mut parallel_fallback_reason: Option<String> = None;
     let want_parallel = total >= SEGMENTED_MIN_BYTES
         && total.saturating_sub(resumed_bytes) >= PARALLEL_UPLOAD_PAGE_ALIGN * 2;
@@ -3366,6 +3512,8 @@ pub async fn run_upload(
     if want_parallel {
         if !dedicated {
             parallel_fallback_reason = Some("fallback primary link".into());
+        } else if let ParallelUploadSupport::Disabled(reason) = pool_parallel_support {
+            parallel_fallback_reason = Some(reason);
         } else if !lease0.meta.supports_parallel_upload {
             let banner = if lease0.meta.remote_banner.is_empty() {
                 "unknown".to_owned()
@@ -3382,8 +3530,9 @@ pub async fn run_upload(
                 && snap0.draining_links == 0)
         {
             parallel_fallback_reason = Some("pool upload worker quota < 2".into());
-        } else if !initial_scheduler
-            .has_tail_aligned_probe(PARALLEL_UPLOAD_PAGE_ALIGN, initial_remote_size)
+        } else if !gate3_already_verified
+            && !initial_scheduler
+                .has_tail_aligned_probe(PARALLEL_UPLOAD_PAGE_ALIGN, initial_remote_size)
         {
             parallel_fallback_reason = Some("no aligned probe offset beyond remote size".into());
         } else {
@@ -3410,7 +3559,6 @@ pub async fn run_upload(
         WindowProfile::UploadMain
     };
 
-    let mut lease0_sftp_for_commit: Arc<dyn SftpClient> = lease0.sftp.clone();
     let mut cur_lease0 = Some(lease0);
     let mut cur_handle0 = Some(handle0);
     let mut cur_try_parallel = try_async_parallel;
@@ -3434,24 +3582,6 @@ pub async fn run_upload(
             }
             final_scheduler = Arc::new(Mutex::new(cur_scheduler));
             final_per_worker_max = Arc::new(AtomicUsize::new(0));
-            lease0_sftp_for_commit = {
-                let fresh = pool
-                    .acquire_channel(TransferLane::Upload, &cancel.subscribe())
-                    .await;
-                match fresh {
-                    Ok(l) => {
-                        let sftp = l.sftp.clone();
-                        retained_commit_lease = Some(l);
-                        sftp
-                    }
-                    Err(e) => {
-                        if last_net_err.is_none() {
-                            last_net_err = Some(e);
-                        }
-                        break;
-                    }
-                }
-            };
             break;
         };
         let Some(handle0) = cur_handle0.take() else {
@@ -3459,7 +3589,6 @@ pub async fn run_upload(
             if last_net_err.is_none() {
                 last_net_err = Some(err);
             }
-            lease0_sftp_for_commit = lease0.sftp.clone();
             retained_commit_lease = Some(lease0);
             final_scheduler = Arc::new(Mutex::new(cur_scheduler));
             final_per_worker_max = Arc::new(AtomicUsize::new(0));
@@ -3467,7 +3596,6 @@ pub async fn run_upload(
         };
 
         let handle0_arc = Arc::new(handle0);
-        lease0_sftp_for_commit = lease0.sftp.clone();
         let link0_id = lease0.link_id();
         let scheduler = Arc::new(Mutex::new(cur_scheduler));
         let sched_notify = Arc::new(Notify::new());
@@ -3478,8 +3606,7 @@ pub async fn run_upload(
         let active_inflight = Arc::new(AtomicUsize::new(0));
         let started_workers = Arc::new(AtomicUsize::new(0));
         let per_worker_max_window = Arc::new(AtomicUsize::new(0));
-        let active_sftps: Arc<Mutex<Vec<Arc<dyn SftpClient>>>> =
-            Arc::new(Mutex::new(vec![lease0.sftp.clone()]));
+        let active_sftps = ActiveSftpRegistry::new();
         let gate3_remote_dirty = Arc::new(AtomicBool::new(false));
         let soft_reset = Arc::new(AtomicBool::new(false));
 
@@ -3505,6 +3632,7 @@ pub async fn run_upload(
 
         // 后台异步扩路与门控 3: 先排入任务队列以零延迟并跑, 绝不阻塞 Worker 0 在 t = 0.00s 发第 1 块.
         let (expand_tx, mut expand_rx) = mpsc::channel::<UploadExpandEvent>(8);
+        let expand_cancel = worker_cancel.child_token();
         let mut expander: Option<tokio::task::JoinHandle<()>> = if cur_try_parallel {
             let exp_pool = pool.clone();
             let exp_lease0_sftp = lease0.sftp.clone();
@@ -3513,8 +3641,9 @@ pub async fn run_upload(
             let exp_sched = Arc::clone(&scheduler);
             let exp_notify = Arc::clone(&sched_notify);
             let exp_local = local_client.clone();
-            let exp_cancel = worker_cancel.clone();
+            let exp_cancel = expand_cancel.clone();
             let exp_dirty = Arc::clone(&gate3_remote_dirty);
+            let exp_gate3_verified = gate3_verified_this_run;
             Some(tokio::spawn(async move {
                 run_upload_expander(
                     exp_pool,
@@ -3524,6 +3653,7 @@ pub async fn run_upload(
                     exp_part_path,
                     initial_remote_size,
                     desired_cap,
+                    exp_gate3_verified,
                     exp_sched,
                     exp_notify,
                     exp_local,
@@ -3546,8 +3676,17 @@ pub async fn run_upload(
             let w_ctx = Arc::clone(&ctx);
             let w_cancel = worker_cancel.clone();
             let w_handle0 = Arc::clone(&handle0_arc);
+            let guard0 = active_sftps.register(lease0.sftp.clone());
             workers.spawn(async move {
-                run_upload_worker(w_ctx, lease0, Some((w_handle0, base_rtt)), None, w_cancel).await
+                run_upload_worker(
+                    w_ctx,
+                    lease0,
+                    guard0,
+                    Some((w_handle0, base_rtt)),
+                    None,
+                    w_cancel,
+                )
+                .await
             });
         }
 
@@ -3577,7 +3716,7 @@ pub async fn run_upload(
                 }
                 _ = &mut cancel_abort_sleep, if cancel_abort_armed => {
                     cancel_abort_armed = false;
-                    abort_active_sftps(&active_sftps);
+                    active_sftps.abort_all();
                 }
                 maybe_ev = expand_rx.recv(), if expand_open => {
                     match maybe_ev {
@@ -3589,15 +3728,14 @@ pub async fn run_upload(
                             probe_len,
                             worker1_rtt,
                         }) => {
+                            pool.mark_parallel_upload_verified();
+                            gate3_verified_this_run = true;
                             if worker_cancel.is_cancelled() || cancel.is_cancelled() || reset_reason.is_some() {
-                                let _ = close_handle_quick(lease1.sftp.as_ref(), &handle1).await;
+                                close_handle_or_mark_unhealthy(&lease1, &handle1).await;
                                 drop(lease1);
                             } else {
                                 workers_used += 1;
-                                active_sftps
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .push(lease1.sftp.clone());
+                                let guard1 = active_sftps.register(lease1.sftp.clone());
                                 write_stats_trackers
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -3644,6 +3782,7 @@ pub async fn run_upload(
                                     run_upload_worker(
                                         w_ctx,
                                         lease1,
+                                        guard1,
                                         Some((Arc::new(handle1), worker1_rtt)),
                                         initial_work,
                                         w_cancel,
@@ -3662,10 +3801,7 @@ pub async fn run_upload(
                                     >= 1;
                             if need {
                                 workers_used += 1;
-                                active_sftps
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .push(aux_lease.sftp.clone());
+                                let aux_guard = active_sftps.register(aux_lease.sftp.clone());
                                 write_stats_trackers
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -3676,7 +3812,10 @@ pub async fn run_upload(
                                 let w_ctx = Arc::clone(&ctx);
                                 let w_cancel = worker_cancel.clone();
                                 workers.spawn(async move {
-                                    run_upload_worker(w_ctx, aux_lease, None, None, w_cancel).await
+                                    run_upload_worker(
+                                        w_ctx, aux_lease, aux_guard, None, None, w_cancel,
+                                    )
+                                    .await
                                 });
                             } else {
                                 drop(aux_lease);
@@ -3725,7 +3864,7 @@ pub async fn run_upload(
                                     }
                                     worker_cancel.cancel();
                                     sched_notify.notify_waiters();
-                                    abort_active_sftps(&active_sftps);
+                                    active_sftps.abort_all();
                                 }
                             }
                         }
@@ -3755,6 +3894,29 @@ pub async fn run_upload(
                             expand_open = false;
                             sched_notify.notify_waiters();
                         }
+                        Some(Ok(UploadWorkerExit::AuxOpenRejected(err))) => {
+                            // 辅助并发句柄 open(WRITE) 被远端明确拒绝 (如跨挂载点文件锁/FUSE/对象存储不允许并发写打开):
+                            // 仅停止继续扩路并让已打开的 Worker 0 (或其余健康并发路) 无损收尾, 绝不连坐中止整文件上传.
+                            // 写阶段明确报错 (如磁盘满/配额耗尽) 仍走 UploadWorkerExit::Fatal 立即中止.
+                            expand_cancel.cancel();
+                            expand_open = false;
+                            while let Ok(ev) = expand_rx.try_recv() {
+                                if let UploadExpandEvent::AuxWorker(aux_lease) = ev {
+                                    drop(aux_lease);
+                                }
+                            }
+                            workers_used = workers_used.saturating_sub(1).max(1);
+                            if workers_used == 1 && parallel_fallback_reason.is_none() {
+                                let reason = format!("aux concurrent open rejected: {err:#}");
+                                parallel_fallback_reason = Some(reason.clone());
+                                report_state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .report_mut()
+                                    .set_parallel_upload_fallback(reason);
+                            }
+                            sched_notify.notify_waiters();
+                        }
                         Some(Ok(UploadWorkerExit::Fatal(err))) => {
                             if fatal_err.is_none() {
                                 fatal_err = Some(err);
@@ -3762,7 +3924,7 @@ pub async fn run_upload(
                             expand_open = false;
                             worker_cancel.cancel();
                             sched_notify.notify_waiters();
-                            abort_active_sftps(&active_sftps);
+                            active_sftps.abort_all();
                         }
                         Some(Err(join_err)) => {
                             if fatal_err.is_none() {
@@ -3771,7 +3933,7 @@ pub async fn run_upload(
                             expand_open = false;
                             worker_cancel.cancel();
                             sched_notify.notify_waiters();
-                            abort_active_sftps(&active_sftps);
+                            active_sftps.abort_all();
                         }
                         None => break,
                     }
@@ -3783,7 +3945,9 @@ pub async fn run_upload(
         while let Ok(ev) = expand_rx.try_recv() {
             match ev {
                 UploadExpandEvent::Gate3Passed { lease1, handle1, .. } => {
-                    let _ = close_handle_quick(lease1.sftp.as_ref(), &handle1).await;
+                    pool.mark_parallel_upload_verified();
+                    gate3_verified_this_run = true;
+                    close_handle_or_mark_unhealthy(&lease1, &handle1).await;
                     drop(lease1);
                 }
                 UploadExpandEvent::AuxWorker(aux_lease) => drop(aux_lease),
@@ -3885,6 +4049,7 @@ pub async fn run_upload(
             resume.reset();
             resume.total_size = total;
             resume.source_mtime = local_mtime;
+            gate3_verified_this_run = false;
             resumed_bytes = 0;
             progress.set_resume_offset(0);
             {
@@ -3953,6 +4118,7 @@ pub async fn run_upload(
         resume.total_size = total;
         resume.source_mtime = local_mtime;
         resume.completed = sched.completed_ranges().clone();
+        resume.parallel_upload_verified = gate3_verified_this_run;
     }
     let final_metrics = collect_write_metrics_delta(&write_stats_trackers);
     let snap_end = pool.snapshot();
@@ -4030,18 +4196,41 @@ pub async fn run_upload(
         return Err(err);
     }
 
-    // 7. 门控 4: 全员句柄均已关闭后, 执行 stat(part_path) 长度强校验 + 权限同步 + 原子改名.
-    let commit_sftp: Arc<dyn SftpClient> = if let Some(lease) = retained_commit_lease.as_ref() {
+    // 7. 门控 4: 全员句柄均已关闭后, 仅通过持有中的通道租约执行 stat(part_path) 长度强校验 + 权限同步 + 原子改名.
+    let commit_sftp: Arc<dyn SftpClient> = if let Some(lease) = retained_commit_lease
+        .as_ref()
+        .filter(|l| !l.sftp.is_closed())
+    {
         lease.sftp.clone()
-    } else if !lease0_sftp_for_commit.is_closed() {
-        lease0_sftp_for_commit
     } else {
-        let fresh = pool
+        drop(retained_commit_lease.take());
+        match pool
             .acquire_channel(TransferLane::Upload, &cancel.subscribe())
-            .await?;
-        let sftp = fresh.sftp.clone();
-        retained_commit_lease = Some(fresh);
-        sftp
+            .await
+        {
+            Ok(fresh) => {
+                let sftp = fresh.sftp.clone();
+                retained_commit_lease = Some(fresh);
+                sftp
+            }
+            Err(err) => {
+                if is_transfer_retryable(&err) || is_pool_retired(&err) {
+                    part_owner.keep_on_drop();
+                } else {
+                    let _ = cleanup_remote_after_failure(pool, &part_owner, None).await;
+                }
+                let outcome = if is_transfer_cancelled(&err) {
+                    TransferOutcome::Cancelled
+                } else {
+                    TransferOutcome::Interrupted
+                };
+                report_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .publish_with_outcome(outcome);
+                return Err(err);
+            }
+        }
     };
 
     if let Err(err) = commit_upload_with_options(
@@ -4054,7 +4243,15 @@ pub async fn run_upload(
     )
     .await
     {
-        if is_transfer_retryable(&err) || is_pool_retired(&err) {
+        if is_transfer_commit_uncertain(&err)
+            || is_transfer_retryable(&err)
+            || is_pool_retired(&err)
+        {
+            if (is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err))
+                && let Some(lease) = retained_commit_lease.as_ref()
+            {
+                lease.mark_link_suspect();
+            }
             part_owner.keep_on_drop();
         } else {
             let _ = cleanup_remote_after_failure(pool, &part_owner, retained_commit_lease.as_ref())
@@ -4122,6 +4319,7 @@ async fn run_upload_expander(
     part_path: String,
     initial_remote_size: u64,
     desired_cap: usize,
+    initial_gate3_passed: bool,
     scheduler: Arc<Mutex<RangeScheduler>>,
     sched_notify: Arc<Notify>,
     local_client: LocalFileClient,
@@ -4130,7 +4328,7 @@ async fn run_upload_expander(
     expand_tx: mpsc::Sender<UploadExpandEvent>,
 ) {
     let mut used_links = vec![link0_id];
-    let mut gate3_passed = false;
+    let mut gate3_passed = initial_gate3_passed;
     let cancel_rx = cancel.subscribe();
 
     while used_links.len() < desired_cap {
@@ -4223,7 +4421,7 @@ async fn run_upload_expander(
                             lease1, handle1, ..
                         } = unsent
                         {
-                            let _ = close_handle_quick(lease1.sftp.as_ref(), &handle1).await;
+                            close_handle_or_mark_unhealthy(&lease1, &handle1).await;
                             drop(lease1);
                         }
                         break;
@@ -4348,12 +4546,13 @@ async fn run_async_gate3_probe(
                 .unwrap_or_else(PoisonError::into_inner)
                 .return_unstarted(probe_seg.start());
             sched_notify.notify_waiters();
+            let reason = format!("concurrent open rejected: {err:#}");
             if is_transfer_retryable(&err) {
                 lease1.mark_link_suspect();
+            } else {
+                pool.disable_parallel_upload(reason.clone());
             }
-            return Some(UploadExpandEvent::FallbackSoft {
-                reason: format!("concurrent open rejected: {err:#}"),
-            });
+            return Some(UploadExpandEvent::FallbackSoft { reason });
         }
     };
 
@@ -4408,18 +4607,15 @@ async fn run_async_gate3_probe(
             return None;
         }
         Err(err) => {
+            let reason = format!("probe write failed: {err:#}");
             if is_transfer_retryable(&err) {
                 lease1.mark_link_suspect();
+            } else {
+                pool.disable_parallel_upload(reason.clone());
             }
             // 保持 probe_seg 在 inflight 中直至主循环停止 Worker 0, 杜绝误提交;
             // 必须确认 handle1 安全关闭后才允许发 FallbackReset, 否则置 remote_dirty 返回可重试错误.
-            return close_probe_handle_for_reset(
-                lease1,
-                &handle1,
-                cancel,
-                format!("probe write failed: {err:#}"),
-            )
-            .await;
+            return close_probe_handle_for_reset(lease1, &handle1, cancel, reason).await;
         }
     };
 
@@ -4446,14 +4642,10 @@ async fn run_async_gate3_probe(
             })
         }
         Ok(_) => {
-            // 拦截云对象存储/隔离句柄网关: 先确认关净 handle1 并释放 lease1, 再通知主循环停住 Worker 0 并 TRUNC 重开.
-            close_probe_handle_for_reset(
-                lease1,
-                &handle1,
-                cancel,
-                "fstat probe mismatch (isolated writer handles)".into(),
-            )
-            .await
+            // 拦截云对象存储/隔离句柄网关: 记忆本池不支持并行上传, 先确认关净 handle1 并释放 lease1, 再通知主循环停住 Worker 0 并 TRUNC 重开.
+            let reason = "fstat probe mismatch (isolated writer handles)".to_owned();
+            pool.disable_parallel_upload(reason.clone());
+            close_probe_handle_for_reset(lease1, &handle1, cancel, reason).await
         }
         Err(err) if is_transfer_cancelled(&err) => {
             if !close_handle_quick(lease1.sftp.as_ref(), &handle1).await {
@@ -4478,13 +4670,9 @@ async fn run_async_gate3_probe(
             })
         }
         Err(err) => {
-            close_probe_handle_for_reset(
-                lease1,
-                &handle1,
-                cancel,
-                format!("fstat probe rejected: {err:#}"),
-            )
-            .await
+            let reason = format!("fstat probe rejected: {err:#}");
+            pool.disable_parallel_upload(reason.clone());
+            close_probe_handle_for_reset(lease1, &handle1, cancel, reason).await
         }
     }
 }
@@ -4536,6 +4724,7 @@ enum UploadWorkerExit {
     Cancelled,
     NetError(Error),
     CloseError(Error),
+    AuxOpenRejected(Error),
     Fatal(Error),
 }
 
@@ -4564,10 +4753,15 @@ type BoxedWriteFut = Pin<Box<dyn Future<Output = Result<(u64, u64), SftpError>> 
 async fn run_upload_worker(
     ctx: Arc<UploadWorkerCtx>,
     lease: ChannelLease,
+    active_guard: ActiveSftpGuard,
     preset: Option<(Arc<SftpHandle>, Duration)>,
     mut initial_work: Option<(SegmentTask, u64)>,
     cancel: CancellationToken,
 ) -> UploadWorkerExit {
+    // 保证函数任何路径退出或取消时 active_guard 严格先于 lease 析构, 避免归还池复用通道被误 abort.
+    let lease = lease;
+    let active_guard = active_guard;
+
     let (handle, base_rtt) = match preset {
         Some(p) => p,
         None => {
@@ -4589,7 +4783,8 @@ async fn run_upload_worker(
                         lease.mark_link_suspect();
                         return UploadWorkerExit::NetError(err);
                     }
-                    return UploadWorkerExit::Fatal(err);
+                    // 仅对辅助并发句柄 open(WRITE) 明确拒绝执行软降级 (不破坏通道健康度, 也不误伤写阶段真实 Fatal).
+                    return UploadWorkerExit::AuxOpenRejected(err);
                 }
             }
         }
@@ -4870,6 +5065,28 @@ async fn run_upload_worker(
         }
 
         if let Some(err) = seg_err {
+            // 软重置期间 (非外部取消) 先在有界超时内排空本句柄在途 WRITE 确认, 避免 close_handle 前后
+            // 残留未确认写请求引起服务端乱序处理; 超时或收到外部取消时再直接清空.
+            if !inflight.is_empty()
+                && ctx.soft_reset.load(Ordering::Acquire)
+                && !ctx.outer_cancel.is_cancelled()
+            {
+                let mut outer_rx = ctx.outer_cancel.subscribe();
+                let drain_sleep = tokio::time::sleep(CLOSE_HANDLE_ERR_TIMEOUT);
+                tokio::pin!(drain_sleep);
+                while !inflight.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut outer_rx) => break,
+                        _ = &mut drain_sleep => break,
+                        done = inflight.next() => {
+                            if done.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             // 丢弃未完成在途写 (InflightSlotGuard RAII 自动精准归还 active_inflight).
             inflight.clear();
             if let Some(pf) = prefetched.take() {
@@ -4933,9 +5150,13 @@ async fn run_upload_worker(
         )
         .await;
         match close_res {
-            Ok(Ok(())) => UploadWorkerExit::Done(lease),
+            Ok(Ok(())) => {
+                drop(active_guard);
+                UploadWorkerExit::Done(lease)
+            }
             Ok(Err(err)) => {
                 lease.mark_unhealthy();
+                drop(active_guard);
                 drop(lease);
                 if err.is_transport_lost() {
                     UploadWorkerExit::CloseError(
@@ -4948,6 +5169,7 @@ async fn run_upload_worker(
             Err(_) => {
                 lease.mark_unhealthy();
                 lease.mark_link_suspect();
+                drop(active_guard);
                 drop(lease);
                 UploadWorkerExit::CloseError(
                     TransferFailure::retryable("关闭远端临时文件超时").into(),
@@ -4964,20 +5186,26 @@ async fn run_upload_worker(
         {
             Ok(((), _)) => match worker_err {
                 Some((err, true)) => {
+                    drop(active_guard);
                     drop(lease);
                     UploadWorkerExit::Fatal(err)
                 }
                 Some((err, false)) => {
+                    drop(active_guard);
                     drop(lease);
                     UploadWorkerExit::NetError(err)
                 }
-                None => UploadWorkerExit::Done(lease),
+                None => {
+                    drop(active_guard);
+                    UploadWorkerExit::Done(lease)
+                }
             },
             Err(err) => {
                 lease.mark_unhealthy();
                 if is_transfer_retryable(&err) {
                     lease.mark_link_suspect();
                 }
+                drop(active_guard);
                 drop(lease);
                 if is_transfer_cancelled(&err) {
                     UploadWorkerExit::Cancelled
@@ -4998,6 +5226,7 @@ async fn run_upload_worker(
         if !matches!(close_res, Ok(Ok(()))) {
             lease.mark_unhealthy();
         }
+        drop(active_guard);
         drop(lease);
         match worker_err {
             Some((err, true)) => UploadWorkerExit::Fatal(err),
@@ -5107,13 +5336,65 @@ async fn close_handle_quick(sftp: &dyn SftpClient, handle: &SftpHandle) -> bool 
     )
 }
 
-fn abort_active_sftps(active: &Mutex<Vec<Arc<dyn SftpClient>>>) {
-    let list = active
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    for sftp in list {
-        sftp.abort();
+/// 尝试在短超时内关闭远端句柄; 若关闭失败或超时则标记通道不健康, 防止泄漏句柄的通道被放回连接池复用.
+async fn close_handle_or_mark_unhealthy(lease: &ChannelLease, handle: &SftpHandle) {
+    if !close_handle_quick(lease.sftp.as_ref(), handle).await {
+        lease.mark_unhealthy();
+    }
+}
+
+/// 活跃 SFTP 通道注册表: 绑定到每个 worker 生命周期, 在 worker 归还 `ChannelLease` 前通过
+/// `ActiveSftpGuard` 自动注销, 杜绝取消/致命错误触发 `abort_all()` 时误杀已被其他任务复用的通道.
+#[derive(Clone, Default)]
+struct ActiveSftpRegistry {
+    inner: Arc<Mutex<ActiveSftpRegistryInner>>,
+}
+
+#[derive(Default)]
+struct ActiveSftpRegistryInner {
+    next_id: u64,
+    entries: HashMap<u64, Arc<dyn SftpClient>>,
+}
+
+struct ActiveSftpGuard {
+    registry: Arc<Mutex<ActiveSftpRegistryInner>>,
+    id: u64,
+}
+
+impl ActiveSftpRegistry {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, sftp: Arc<dyn SftpClient>) -> ActiveSftpGuard {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = g.next_id;
+        g.next_id = g.next_id.wrapping_add(1);
+        g.entries.insert(id, sftp);
+        ActiveSftpGuard {
+            registry: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn abort_all(&self) {
+        let list: Vec<Arc<dyn SftpClient>> = {
+            let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.entries.values().cloned().collect()
+        };
+        for sftp in list {
+            sftp.abort();
+        }
+    }
+}
+
+impl Drop for ActiveSftpGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        g.entries.remove(&self.id);
     }
 }
 
@@ -5128,7 +5409,8 @@ async fn cleanup_remote_after_failure(
     {
         return;
     }
-    let (_, cancel_rx) = watch::channel(false);
+    // 必须保活发送端至 acquire_channel 结束, 避免匿名 `_` 立即 drop 触发 wait_watch_true 误判 Cancelled.
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
     if let Ok(Ok(fresh)) = tokio::time::timeout(
         Duration::from_secs(5),
         pool.acquire_channel(TransferLane::Upload, &cancel_rx),
@@ -7961,6 +8243,974 @@ mod tests {
             snap.links.iter().any(|l| l.link_id == 1),
             "健康快连 link 1 绝不得因竞速落败被误杀踢出池: {:?}",
             snap.links
+        );
+    }
+
+    #[test]
+    fn active_sftp_guard_unregisters_before_lease_recycle_so_abort_never_kills_sibling() {
+        let fs = MockFs::shared();
+        let sftp_recycled = Arc::new(MockSftp::new(fs.clone()));
+        let sftp_active = Arc::new(MockSftp::new(fs));
+
+        let registry = ActiveSftpRegistry::new();
+        let guard_recycled = registry.register(sftp_recycled.clone());
+        let _guard_active = registry.register(sftp_active.clone());
+
+        // 模拟 worker 完成并在归还 ChannelLease 前析构 ActiveSftpGuard.
+        drop(guard_recycled);
+        registry.abort_all();
+
+        assert!(
+            !sftp_recycled.is_closed(),
+            "已注销并归还连接池的通道绝不能被后续 abort_all 误杀"
+        );
+        assert!(
+            sftp_active.is_closed(),
+            "仍在活跃表中的通道必须被 abort_all 中止"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_upload_commit_uncertain_is_not_retryable_and_preserves_part() {
+        let tmp = TempDirGuard(unique_temp_dir("commit-uncertain"));
+        let registry = PartOwnerRegistry::new();
+        let payload = make_pattern_data(128 * 1024, 0x33);
+        let src = tmp.0.join("small.bin");
+        std::fs::write(&src, &payload).unwrap();
+
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/uncertain");
+        let injected = Arc::new(AtomicBool::new(true));
+        let fs_f = fs.clone();
+        let injected_f = Arc::clone(&injected);
+        let factory: SftpFactory = Arc::new(move |_link_id, _seq| {
+            let client = MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    ..MockSftpConfig::default()
+                },
+            );
+            if injected_f.swap(false, Ordering::AcqRel) {
+                client.inject_next_error(MockOpKind::PosixRename, SftpError::Closed);
+            }
+            Arc::new(client)
+        });
+        let dialer = Arc::new(MockPoolDialer::with_factory(
+            "SSH-2.0-OpenSSH_9.6",
+            factory,
+        ));
+        let pool = TransferPool::with_config(dialer, fast_pool_config(2));
+
+        let remote_path = "/uncertain/file.bin";
+        let tag = part_tag("unc-1", remote_path, 0);
+        let part_path = remote_part_path(remote_path, &tag);
+        let mut resume = TransferResume::default();
+        let err = run_upload(
+            &pool,
+            &registry,
+            &UploadRequest::new(&src, remote_path, "unc-1", "s-unc", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(payload.len() as u64)),
+            None,
+        )
+        .await
+        .expect_err("rename 阶段断连必须返回提交结果未知错误");
+
+        assert!(
+            is_transfer_commit_uncertain(&err),
+            "应识别为提交结果未知错误: {err:#}"
+        );
+        assert!(
+            !is_transfer_retryable(&err),
+            "提交结果未知错误严禁被外层判定为可自动重试: {err:#}"
+        );
+        assert_eq!(
+            fs.lock().unwrap().read_file(&part_path),
+            Some(payload),
+            "提交结果未知时必须保留远端 .hipssh-part 供人工核对"
+        );
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_download_local_open_error_closes_remote_handle_on_recycled_channel() {
+        let tmp = TempDirGuard(unique_temp_dir("dl-open-err"));
+        let registry = PartOwnerRegistry::new();
+        let payload = make_pattern_data(64 * 1024, 0x5A);
+        let fs = MockFs::shared();
+        fs.lock().unwrap().put_file("/dl/file.bin", payload.clone());
+
+        let dialer = Arc::new(MockPoolDialer::new(
+            "SSH-2.0-OpenSSH_9.6",
+            fs.clone(),
+            MockSftpConfig {
+                limits: openssh_limits(),
+                ..MockSftpConfig::default()
+            },
+        ));
+        let pool = TransferPool::with_config(dialer, fast_pool_config(2));
+
+        // 指向不存在的父目录, 使本地 .hipssh-part 打开在已打开远端 handle0 之后失败.
+        let dst = tmp.0.join("missing-parent-dir").join("out.bin");
+        let mut resume = TransferResume::default();
+        let err = run_download(
+            &pool,
+            &registry,
+            &DownloadRequest::new(&dst, "/dl/file.bin", "dl-err-1", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(payload.len() as u64)),
+            None,
+        )
+        .await
+        .expect_err("本地目标父目录不存在时下载应失败");
+        assert!(!is_transfer_retryable(&err));
+        assert_eq!(
+            fs.lock().unwrap().open_handle_count(),
+            0,
+            "本地创建临时文件失败前必须关闭已打开的远端句柄"
+        );
+
+        let (_tx, no_cancel) = watch::channel(false);
+        let lease = pool
+            .acquire_channel(TransferLane::Download, &no_cancel)
+            .await
+            .expect("归还的健康通道应可继续复用");
+        assert!(!lease.sftp.is_closed());
+    }
+
+    struct OutOfOrderCapSftp {
+        inner: Arc<MockSftp>,
+        zero_hit: Arc<AtomicBool>,
+        zero_entered: Arc<Notify>,
+        release_zero: Arc<Notify>,
+        zero_released: Arc<AtomicBool>,
+        max_dispatched_before_release: Arc<AtomicU64>,
+    }
+
+    impl SftpClient for OutOfOrderCapSftp {
+        fn limits(&self) -> SftpLimits {
+            self.inner.limits()
+        }
+        fn has_posix_rename(&self) -> bool {
+            self.inner.has_posix_rename()
+        }
+        fn open<'a>(
+            &'a self,
+            path: &'a str,
+            flags: SftpOpenFlags,
+            attrs: SftpAttrs,
+        ) -> SftpFuture<'a, SftpHandle> {
+            self.inner.open(path, flags, attrs)
+        }
+        fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, ()> {
+            self.inner.close_handle(handle)
+        }
+        fn read<'a>(&'a self, handle: &'a SftpHandle, offset: u64, len: u32) -> SftpFuture<'a, Bytes> {
+            let inner = Arc::clone(&self.inner);
+            let h = handle.clone();
+            let zero_hit = Arc::clone(&self.zero_hit);
+            let zero_entered = Arc::clone(&self.zero_entered);
+            let release_zero = Arc::clone(&self.release_zero);
+            let zero_released = Arc::clone(&self.zero_released);
+            let max_dispatched = Arc::clone(&self.max_dispatched_before_release);
+            if !zero_released.load(Ordering::Acquire) {
+                max_dispatched.fetch_max(offset.saturating_add(len as u64), Ordering::AcqRel);
+            }
+            Box::pin(async move {
+                if offset == 0 && !zero_released.load(Ordering::Acquire) {
+                    let notified = release_zero.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !zero_hit.swap(true, Ordering::AcqRel) {
+                        zero_entered.notify_one();
+                    }
+                    if !zero_released.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+                }
+                inner.read(&h, offset, len).await
+            })
+        }
+        fn write<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+            offset: u64,
+            data: Bytes,
+        ) -> SftpFuture<'a, ()> {
+            self.inner.write(handle, offset, data)
+        }
+        fn stat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.stat(path)
+        }
+        fn lstat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.lstat(path)
+        }
+        fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.fstat(handle)
+        }
+        fn setstat<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.setstat(path, attrs)
+        }
+        fn fsetstat<'a>(&'a self, handle: &'a SftpHandle, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.fsetstat(handle, attrs)
+        }
+        fn opendir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpHandle> {
+            self.inner.opendir(path)
+        }
+        fn readdir<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, Vec<SftpDirEntry>> {
+            self.inner.readdir(handle)
+        }
+        fn mkdir<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.mkdir(path, attrs)
+        }
+        fn rmdir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.rmdir(path)
+        }
+        fn remove<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.remove(path)
+        }
+        fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.rename(old_path, new_path)
+        }
+        fn posix_rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.posix_rename(old_path, new_path)
+        }
+        fn realpath<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+            self.inner.realpath(path)
+        }
+        fn readlink<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+            self.inner.readlink(path)
+        }
+        fn symlink<'a>(&'a self, link_path: &'a str, target_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.symlink(link_path, target_path)
+        }
+        fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+        fn abort(&self) {
+            self.inner.abort()
+        }
+        fn close<'a>(&'a self) -> SftpFuture<'a, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    async fn single_stream_download_enforces_ready_cap_on_out_of_order_reads() {
+        let tmp = TempDirGuard(unique_temp_dir("dl-ready-cap"));
+        let registry = PartOwnerRegistry::new();
+        // 8 MiB < SEGMENTED_MIN_BYTES (10 MiB), 强制走单流下载且远大于 4 MiB ready_cap.
+        let total = 8 * 1024 * 1024usize;
+        let payload = make_pattern_data(total, 0x2D);
+        let fs = MockFs::shared();
+        fs.lock().unwrap().put_file("/cap/file.bin", payload.clone());
+
+        let zero_hit = Arc::new(AtomicBool::new(false));
+        let zero_entered = Arc::new(Notify::new());
+        let release_zero = Arc::new(Notify::new());
+        let zero_released = Arc::new(AtomicBool::new(false));
+        let max_dispatched = Arc::new(AtomicU64::new(0));
+        let fs_f = fs.clone();
+        let zh_f = Arc::clone(&zero_hit);
+        let ze_f = Arc::clone(&zero_entered);
+        let rz_f = Arc::clone(&release_zero);
+        let zr_f = Arc::clone(&zero_released);
+        let md_f = Arc::clone(&max_dispatched);
+        let factory: DynSftpFactory = Arc::new(move |_link_id, _seq| {
+            let inner = Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    ..MockSftpConfig::default()
+                },
+            ));
+            Arc::new(OutOfOrderCapSftp {
+                inner,
+                zero_hit: Arc::clone(&zh_f),
+                zero_entered: Arc::clone(&ze_f),
+                release_zero: Arc::clone(&rz_f),
+                zero_released: Arc::clone(&zr_f),
+                max_dispatched_before_release: Arc::clone(&md_f),
+            }) as Arc<dyn SftpClient>
+        });
+        let dialer = Arc::new(MockPoolDialer::with_dyn_factory(
+            "SSH-2.0-OpenSSH_9.6",
+            factory,
+        ));
+        let pool = TransferPool::with_config(dialer, fast_pool_config(1));
+
+        let dst = tmp.0.join("cap.bin");
+        let pool_c = pool.clone();
+        let dst_c = dst.clone();
+        let dl_task = tokio::spawn(async move {
+            let mut resume = TransferResume::default();
+            run_download(
+                &pool_c,
+                &registry,
+                &DownloadRequest::new(&dst_c, "/cap/file.bin", "cap-1", true),
+                &mut resume,
+                CancellationToken::new(),
+                Arc::new(ProgressSink::noop(total as u64)),
+                None,
+            )
+            .await
+        });
+
+        // 等待 offset 0 卡住并让后续乱序块填满 ready_cap 背压上限.
+        zero_entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let dispatched_while_blocked = max_dispatched.load(Ordering::Acquire);
+        assert!(
+            dispatched_while_blocked < total as u64,
+            "单流下载在队头卡住时必须受 ready_cap 背压约束, 不得将整文件全部派发入 ready_chunks: dispatched={dispatched_while_blocked}, total={total}"
+        );
+
+        zero_released.store(true, Ordering::Release);
+        release_zero.notify_waiters();
+
+        let out = dl_task
+            .await
+            .unwrap()
+            .expect("放行队头读块后单流下载应无损完成");
+        assert_eq!(out.workers_used, 1);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+    }
+
+    struct FailAfterTailCompleteSftp {
+        inner: Arc<MockSftp>,
+        link_id: u64,
+        total: u64,
+        inject_enabled: Arc<AtomicBool>,
+        tail_done: Arc<AtomicBool>,
+        tail_notify: Arc<Notify>,
+    }
+
+    impl SftpClient for FailAfterTailCompleteSftp {
+        fn limits(&self) -> SftpLimits {
+            self.inner.limits()
+        }
+        fn has_posix_rename(&self) -> bool {
+            self.inner.has_posix_rename()
+        }
+        fn open<'a>(
+            &'a self,
+            path: &'a str,
+            flags: SftpOpenFlags,
+            attrs: SftpAttrs,
+        ) -> SftpFuture<'a, SftpHandle> {
+            self.inner.open(path, flags, attrs)
+        }
+        fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, ()> {
+            self.inner.close_handle(handle)
+        }
+        fn read<'a>(&'a self, handle: &'a SftpHandle, offset: u64, len: u32) -> SftpFuture<'a, Bytes> {
+            self.inner.read(handle, offset, len)
+        }
+        fn write<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+            offset: u64,
+            data: Bytes,
+        ) -> SftpFuture<'a, ()> {
+            let inner = Arc::clone(&self.inner);
+            let h = handle.clone();
+            let link_id = self.link_id;
+            let total = self.total;
+            let inject_enabled = Arc::clone(&self.inject_enabled);
+            let tail_done = Arc::clone(&self.tail_done);
+            let tail_notify = Arc::clone(&self.tail_notify);
+            Box::pin(async move {
+                if inject_enabled.load(Ordering::Acquire) {
+                    let end = offset.saturating_add(data.len() as u64);
+                    // 门控 3 尾片写满文件末尾后立即触发断连, 构造 remote_size == total 的中途断点.
+                    if end >= total {
+                        let res = inner.write(&h, offset, data).await;
+                        tail_done.store(true, Ordering::Release);
+                        tail_notify.notify_waiters();
+                        return res;
+                    }
+                    // 非尾片区域在写完首 2 MiB 后等待尾片写到 total, 再统一模拟网络断开.
+                    if (link_id == 1 || offset < total.saturating_sub(1024 * 1024))
+                        && offset >= 2 * 1024 * 1024
+                    {
+                        if !tail_done.load(Ordering::Acquire) {
+                            let notified = tail_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if !tail_done.load(Ordering::Acquire) {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), notified).await;
+                            }
+                        }
+                        if tail_done.load(Ordering::Acquire) {
+                            return Err(SftpError::Closed);
+                        }
+                    } else if tail_done.load(Ordering::Acquire) {
+                        return Err(SftpError::Closed);
+                    }
+                }
+                inner.write(&h, offset, data).await
+            })
+        }
+        fn stat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.stat(path)
+        }
+        fn lstat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.lstat(path)
+        }
+        fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, SftpAttrs> {
+            self.inner.fstat(handle)
+        }
+        fn setstat<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.setstat(path, attrs)
+        }
+        fn fsetstat<'a>(&'a self, handle: &'a SftpHandle, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.fsetstat(handle, attrs)
+        }
+        fn opendir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpHandle> {
+            self.inner.opendir(path)
+        }
+        fn readdir<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, Vec<SftpDirEntry>> {
+            self.inner.readdir(handle)
+        }
+        fn mkdir<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+            self.inner.mkdir(path, attrs)
+        }
+        fn rmdir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.rmdir(path)
+        }
+        fn remove<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.remove(path)
+        }
+        fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.rename(old_path, new_path)
+        }
+        fn posix_rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.posix_rename(old_path, new_path)
+        }
+        fn realpath<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+            self.inner.realpath(path)
+        }
+        fn readlink<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+            self.inner.readlink(path)
+        }
+        fn symlink<'a>(&'a self, link_path: &'a str, target_path: &'a str) -> SftpFuture<'a, ()> {
+            self.inner.symlink(link_path, target_path)
+        }
+        fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+        fn abort(&self) {
+            self.inner.abort()
+        }
+        fn close<'a>(&'a self) -> SftpFuture<'a, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_upload_resumes_in_parallel_after_gate3_verified_even_when_remote_size_equals_total() {
+        let tmp = TempDirGuard(unique_temp_dir("par-resume"));
+        let registry = PartOwnerRegistry::new();
+        let total = 14 * 1024 * 1024usize;
+        let payload = make_pattern_data(total, 0x91);
+        let src = tmp.0.join("par-14m.bin");
+        std::fs::write(&src, &payload).unwrap();
+        let local_mtime = std::fs::metadata(&src)
+            .unwrap()
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64);
+
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/par-res");
+        let inject_enabled = Arc::new(AtomicBool::new(true));
+        let tail_done = Arc::new(AtomicBool::new(false));
+        let tail_notify = Arc::new(Notify::new());
+        let fs_f = fs.clone();
+        let ie_f = Arc::clone(&inject_enabled);
+        let td_f = Arc::clone(&tail_done);
+        let tn_f = Arc::clone(&tail_notify);
+        let factory: DynSftpFactory = Arc::new(move |link_id, _seq| {
+            let inner = Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    ..MockSftpConfig::default()
+                },
+            ));
+            Arc::new(FailAfterTailCompleteSftp {
+                inner,
+                link_id,
+                total: total as u64,
+                inject_enabled: Arc::clone(&ie_f),
+                tail_done: Arc::clone(&td_f),
+                tail_notify: Arc::clone(&tn_f),
+            }) as Arc<dyn SftpClient>
+        });
+        let dialer = Arc::new(MockPoolDialer::with_dyn_factory(
+            "SSH-2.0-OpenSSH_9.6",
+            factory,
+        ));
+        let pool1 = TransferPool::with_config(dialer, fast_pool_config(4));
+
+        // 1) 首轮上传通过门控 3 并写满末尾 (remote_size == total) 后模拟中途断连.
+        let remote_path = "/par-res/file1.bin";
+        let tag1 = part_tag("par-res-1", remote_path, 0);
+        let part_path1 = remote_part_path(remote_path, &tag1);
+        let mut resume = TransferResume::default();
+        let err1 = run_upload(
+            &pool1,
+            &registry,
+            &UploadRequest::new(&src, remote_path, "par-res-1", "s-par", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect_err("首轮应在尾片写满后按注入断连中断");
+        assert!(is_transfer_retryable(&err1), "应为可重试网络中断: {err1:#}");
+        assert!(
+            resume.parallel_upload_verified,
+            "门控 3 通过后中断必须把 parallel_upload_verified 持久化到 TransferResume"
+        );
+        assert_eq!(
+            pool1.parallel_upload_support(),
+            ParallelUploadSupport::Verified,
+            "连接池必须缓存门控 3 已验证状态"
+        );
+        let part_len = fs
+            .lock()
+            .unwrap()
+            .read_file(&part_path1)
+            .expect("中断后应保留远端临时文件")
+            .len();
+        assert_eq!(part_len, total, "中断时远端临时文件长度应已等于 total");
+
+        // 2) 在全新未验证的连接池上携带同一 resume 续传 (模拟切代理/重连换池), 必须跳过门控 3 保持多路并行!
+        let dialer2 = Arc::new(MockPoolDialer::new(
+            "SSH-2.0-OpenSSH_9.6",
+            fs.clone(),
+            MockSftpConfig {
+                limits: openssh_limits(),
+                ..MockSftpConfig::default()
+            },
+        ));
+        let pool2 = TransferPool::with_config(dialer2, fast_pool_config(4));
+        assert_eq!(pool2.parallel_upload_support(), ParallelUploadSupport::Unknown);
+
+        let out2 = run_upload(
+            &pool2,
+            &registry,
+            &UploadRequest::new(&src, remote_path, "par-res-1", "s-par", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("新池携带已验证 resume 续传应成功");
+        assert!(
+            out2.workers_used >= 2,
+            "即使 remote_size == total 且换池, 携带已验证 resume 也必须保持多路并行, 实际 workers_used={}",
+            out2.workers_used
+        );
+        assert!(
+            out2.parallel_fallback_reason.is_none(),
+            "不应再因 beyond remote size 降级单流: {:?}",
+            out2.parallel_fallback_reason
+        );
+        assert_eq!(fs.lock().unwrap().read_file(remote_path), Some(payload.clone()));
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+
+        // 3) 在原已验证连接池 pool1 上, 即使新文件 resume.parallel_upload_verified == false 且 remote_size == total,
+        //    也应直接命中池级 Verified 缓存继续多路并行!
+        inject_enabled.store(false, Ordering::Release);
+        let remote_path2 = "/par-res/file2.bin";
+        let tag2 = part_tag("par-res-2", remote_path2, 0);
+        let part_path2 = remote_part_path(remote_path2, &tag2);
+        let mut pre_part = vec![0xAAu8; total];
+        pre_part[..2 * 1024 * 1024].copy_from_slice(&payload[..2 * 1024 * 1024]);
+        fs.lock().unwrap().put_file(&part_path2, pre_part);
+        let mut resume2 = TransferResume::new(total as u64, local_mtime);
+        resume2.completed.insert(0, 2 * 1024 * 1024);
+        assert!(!resume2.parallel_upload_verified);
+
+        let out3 = run_upload(
+            &pool1,
+            &registry,
+            &UploadRequest::new(&src, remote_path2, "par-res-2", "s-par", true),
+            &mut resume2,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("命中池级 Verified 缓存的续传应成功");
+        assert!(
+            out3.workers_used >= 2,
+            "池级 Verified 缓存应允许 remote_size == total 直接多路并行, 实际 workers_used={}",
+            out3.workers_used
+        );
+        assert!(out3.parallel_fallback_reason.is_none());
+        assert_eq!(fs.lock().unwrap().read_file(remote_path2), Some(payload));
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn gate3_isolated_writers_disables_parallel_upload_on_pool_for_subsequent_uploads() {
+        let tmp = TempDirGuard(unique_temp_dir("gate3-disable"));
+        let registry = PartOwnerRegistry::new();
+        let total = 14 * 1024 * 1024usize;
+        let payload = make_pattern_data(total, 0x6E);
+        let src = tmp.0.join("iso-cache.bin");
+        std::fs::write(&src, &payload).unwrap();
+
+        let fs = MockFs::shared();
+        {
+            let mut g = fs.lock().unwrap();
+            g.mkdir_all("/iso-cache");
+            g.set_isolate_concurrent_writers(true);
+        }
+        let aux_opens = Arc::new(AtomicUsize::new(0));
+        let fs_f = fs.clone();
+        let aux_opens_f = Arc::clone(&aux_opens);
+        let factory: SftpFactory = Arc::new(move |link_id, _seq| {
+            if link_id >= 2 {
+                aux_opens_f.fetch_add(1, Ordering::AcqRel);
+            }
+            Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    ..MockSftpConfig::default()
+                },
+            ))
+        });
+        let dialer = Arc::new(MockPoolDialer::with_factory(
+            "SSH-2.0-OpenSSH_9.6",
+            factory,
+        ));
+        let pool = TransferPool::with_config(dialer, fast_pool_config(4));
+
+        // 第 1 次上传触发门控 3 识别隔离句柄并降级单流, 同步在池级缓存 Disabled.
+        let mut resume1 = TransferResume::default();
+        let out1 = run_upload(
+            &pool,
+            &registry,
+            &UploadRequest::new(&src, "/iso-cache/file1.bin", "iso-1", "s-iso", true),
+            &mut resume1,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("首次隔离句柄降级上传应成功");
+        assert_eq!(out1.workers_used, 1);
+        assert!(
+            matches!(
+                pool.parallel_upload_support(),
+                ParallelUploadSupport::Disabled(ref r) if r.contains("fstat")
+            ),
+            "池级状态必须记住门控 3 隔离句柄禁用结论: {:?}",
+            pool.parallel_upload_support()
+        );
+        assert_eq!(fs.lock().unwrap().read_file("/iso-cache/file1.bin"), Some(payload.clone()));
+
+        // 第 2 次上传复用同一连接池: 必须直接走单流, 绝不再打开辅助连接重复做门控 3 + TRUNC 重传.
+        let aux_before = aux_opens.load(Ordering::Acquire);
+        let mut resume2 = TransferResume::default();
+        let out2 = run_upload(
+            &pool,
+            &registry,
+            &UploadRequest::new(&src, "/iso-cache/file2.bin", "iso-2", "s-iso", true),
+            &mut resume2,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("同池后续上传应直接单流完成");
+        assert_eq!(out2.workers_used, 1);
+        assert!(
+            out2.parallel_fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("fstat")),
+            "应透传池级禁用原因: {:?}",
+            out2.parallel_fallback_reason
+        );
+        assert_eq!(
+            aux_opens.load(Ordering::Acquire),
+            aux_before,
+            "池级 Disabled 后同池后续上传绝不得再次打开辅助连接执行门控 3 探针"
+        );
+        assert_eq!(fs.lock().unwrap().read_file("/iso-cache/file2.bin"), Some(payload));
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn aux_worker_open_rejected_falls_back_softly_and_write_error_stays_fatal() {
+        #[derive(Clone, Copy)]
+        enum AuxFaultMode {
+            RejectOpen,
+            FailWrite,
+        }
+
+        struct AuxFaultSftp {
+            inner: Arc<MockSftp>,
+            link_id: u64,
+            mode: AuxFaultMode,
+            aux_fault_hits: Arc<AtomicUsize>,
+        }
+
+        impl SftpClient for AuxFaultSftp {
+            fn limits(&self) -> SftpLimits {
+                self.inner.limits()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn open<'a>(
+                &'a self,
+                path: &'a str,
+                flags: SftpOpenFlags,
+                attrs: SftpAttrs,
+            ) -> SftpFuture<'a, SftpHandle> {
+                if self.link_id >= 2 && matches!(self.mode, AuxFaultMode::RejectOpen) {
+                    self.aux_fault_hits.fetch_add(1, Ordering::AcqRel);
+                    return Box::pin(async {
+                        Err(SftpError::status(
+                            SftpStatusCode::PermissionDenied,
+                            "concurrent write handle denied on this mount",
+                        ))
+                    });
+                }
+                self.inner.open(path, flags, attrs)
+            }
+            fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, ()> {
+                self.inner.close_handle(handle)
+            }
+            fn read<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> SftpFuture<'a, Bytes> {
+                self.inner.read(handle, offset, len)
+            }
+            fn write<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                data: Bytes,
+            ) -> SftpFuture<'a, ()> {
+                if self.link_id >= 2 && matches!(self.mode, AuxFaultMode::FailWrite) {
+                    self.aux_fault_hits.fetch_add(1, Ordering::AcqRel);
+                    return Box::pin(async {
+                        Err(SftpError::status(
+                            SftpStatusCode::Failure,
+                            "disk quota exceeded / no space left",
+                        ))
+                    });
+                }
+                let inner = Arc::clone(&self.inner);
+                let handle = handle.clone();
+                let slow_worker0 = self.link_id == 1;
+                Box::pin(async move {
+                    if slow_worker0 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    inner.write(&handle, offset, data).await
+                })
+            }
+            fn stat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.stat(path)
+            }
+            fn lstat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.lstat(path)
+            }
+            fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.fstat(handle)
+            }
+            fn setstat<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.setstat(path, attrs)
+            }
+            fn fsetstat<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                attrs: SftpAttrs,
+            ) -> SftpFuture<'a, ()> {
+                self.inner.fsetstat(handle, attrs)
+            }
+            fn opendir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpHandle> {
+                self.inner.opendir(path)
+            }
+            fn readdir<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, Vec<SftpDirEntry>> {
+                self.inner.readdir(handle)
+            }
+            fn mkdir<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.mkdir(path, attrs)
+            }
+            fn rmdir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rmdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rename(old_path, new_path)
+            }
+            fn posix_rename<'a>(
+                &'a self,
+                old_path: &'a str,
+                new_path: &'a str,
+            ) -> SftpFuture<'a, ()> {
+                self.inner.posix_rename(old_path, new_path)
+            }
+            fn realpath<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.realpath(path)
+            }
+            fn readlink<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.readlink(path)
+            }
+            fn symlink<'a>(
+                &'a self,
+                link_path: &'a str,
+                target_path: &'a str,
+            ) -> SftpFuture<'a, ()> {
+                self.inner.symlink(link_path, target_path)
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+            fn abort(&self) {
+                self.inner.abort()
+            }
+            fn close<'a>(&'a self) -> SftpFuture<'a, ()> {
+                self.inner.close()
+            }
+        }
+
+        let tmp = TempDirGuard(unique_temp_dir("m10-aux-open"));
+        let registry = PartOwnerRegistry::new();
+        let total = 14 * 1024 * 1024usize;
+        let payload = make_pattern_data(total, 0x91);
+        let src = tmp.0.join("mount-b.bin");
+        std::fs::write(&src, &payload).unwrap();
+
+        // 1) 连接池已缓存 ParallelUploadSupport::Verified, 辅助 worker 在另一挂载点 open(WRITE) 被拒:
+        //    必须软降级让 Worker 0 无损完成整文件上传, 且保留池级 Verified 给其他挂载点.
+        let fs1 = MockFs::shared();
+        fs1.lock().unwrap().mkdir_all("/mount-b");
+        let open_reject_hits = Arc::new(AtomicUsize::new(0));
+        let fs1_c = fs1.clone();
+        let hits1 = Arc::clone(&open_reject_hits);
+        let factory1: DynSftpFactory = Arc::new(move |link_id, _seq| {
+            Arc::new(AuxFaultSftp {
+                inner: Arc::new(MockSftp::with_config(
+                    fs1_c.clone(),
+                    MockSftpConfig {
+                        limits: openssh_limits(),
+                        ..MockSftpConfig::default()
+                    },
+                )),
+                link_id,
+                mode: AuxFaultMode::RejectOpen,
+                aux_fault_hits: Arc::clone(&hits1),
+            }) as Arc<dyn SftpClient>
+        });
+        let pool1 = TransferPool::with_config(
+            Arc::new(MockPoolDialer::with_dyn_factory("SSH-2.0-OpenSSH_9.6", factory1)),
+            fast_pool_config(4),
+        );
+        pool1.mark_parallel_upload_verified();
+
+        let mut resume1 = TransferResume::default();
+        let out = run_upload(
+            &pool1,
+            &registry,
+            &UploadRequest::new(&src, "/mount-b/file.bin", "m10-soft", "s-m10", true),
+            &mut resume1,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("辅助句柄 open(WRITE) 被拒应软降级由 Worker 0 完成上传");
+        assert!(open_reject_hits.load(Ordering::Acquire) >= 1);
+        assert_eq!(out.workers_used, 1);
+        assert!(
+            out.parallel_fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("aux concurrent open rejected")),
+            "应记录辅助打开拒绝的降级原因: {:?}",
+            out.parallel_fallback_reason
+        );
+        assert_eq!(
+            pool1.parallel_upload_support(),
+            ParallelUploadSupport::Verified,
+            "单挂载点拒绝并发打开不应永久污染全会话池级 Verified 缓存"
+        );
+        assert_eq!(fs1.lock().unwrap().read_file("/mount-b/file.bin"), Some(payload));
+        assert_eq!(fs1.lock().unwrap().open_handle_count(), 0);
+
+        // 2) 写阶段明确报错 (如磁盘满/配额耗尽) 必须维持 Fatal 立即中止, 绝不静默降级.
+        let fs2 = MockFs::shared();
+        fs2.lock().unwrap().mkdir_all("/mount-full");
+        let write_fail_hits = Arc::new(AtomicUsize::new(0));
+        let fs2_c = fs2.clone();
+        let hits2 = Arc::clone(&write_fail_hits);
+        let factory2: DynSftpFactory = Arc::new(move |link_id, _seq| {
+            Arc::new(AuxFaultSftp {
+                inner: Arc::new(MockSftp::with_config(
+                    fs2_c.clone(),
+                    MockSftpConfig {
+                        limits: openssh_limits(),
+                        ..MockSftpConfig::default()
+                    },
+                )),
+                link_id,
+                mode: AuxFaultMode::FailWrite,
+                aux_fault_hits: Arc::clone(&hits2),
+            }) as Arc<dyn SftpClient>
+        });
+        let pool2 = TransferPool::with_config(
+            Arc::new(MockPoolDialer::with_dyn_factory("SSH-2.0-OpenSSH_9.6", factory2)),
+            fast_pool_config(4),
+        );
+        pool2.mark_parallel_upload_verified();
+
+        let mut resume2 = TransferResume::default();
+        let err = run_upload(
+            &pool2,
+            &registry,
+            &UploadRequest::new(&src, "/mount-full/file.bin", "m10-fatal", "s-m10", true),
+            &mut resume2,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect_err("写阶段磁盘满/配额耗尽必须作为 Fatal 立即失败");
+        assert!(write_fail_hits.load(Ordering::Acquire) >= 1);
+        assert!(!is_transfer_retryable(&err), "写阶段明确拒绝不得误判为可重试: {err:#}");
+        assert!(
+            fs2.lock().unwrap().read_file("/mount-full/file.bin").is_none(),
+            "Fatal 中止后不得提交目标文件"
+        );
+        let part2 = remote_part_path(
+            "/mount-full/file.bin",
+            &part_tag("m10-fatal", "/mount-full/file.bin", 0),
+        );
+        assert!(
+            fs2.lock().unwrap().read_file(&part2).is_none(),
+            "Fatal 中止后应清理远端 .hipssh-part 临时文件"
         );
     }
 }

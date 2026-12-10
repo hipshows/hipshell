@@ -23,17 +23,18 @@ use russh::{
     keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
 };
 use std::{
+    collections::HashMap,
     future::Future,
     net::Shutdown,
     path::Path,
     pin::Pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use zeroize::Zeroizing;
 
 pub use directory::{
@@ -42,15 +43,18 @@ pub use directory::{
 };
 pub use pipeline::{
     DownloadOutcome, DownloadRequest, UploadOutcome, UploadRequest, is_pool_retired,
-    is_pool_stopped, is_transfer_cancelled, is_transfer_retryable, run_download, run_upload,
+    is_pool_stopped, is_transfer_cancelled, is_transfer_commit_uncertain, is_transfer_retryable,
+    run_download, run_upload,
 };
 pub use pool::{
-    ChannelLease, LINK_DEFAULT_MAX_CHANNELS, LinkDialer, PoolConfig, PoolDialError, PoolError,
-    PoolLinkHandle, PoolLinkMeta, PoolSnapshot, TransferLane, TransferPool,
+    ChannelLease, LINK_DEFAULT_MAX_CHANNELS, LinkDialer, ParallelUploadSupport, PoolConfig,
+    PoolDialError, PoolError, PoolLinkHandle, PoolLinkMeta, PoolSnapshot, TransferLane,
+    TransferPool,
 };
 pub use resume::{
-    PartOwnerRegistry, ResumeSessionIdentity, TransferResume, local_part_path, part_meta_path,
-    part_tag, remote_part_path, retry_local_file_change,
+    CommitUncertainError, PartOwnerRegistry, ResumeSessionIdentity, TransferResume,
+    is_commit_uncertain, local_part_path, part_meta_path, part_tag, remote_part_path,
+    retry_local_file_change,
 };
 pub use sftp::{
     DEFAULT_HANDSHAKE_TIMEOUT, RusshSftpV3, SftpAttrs, SftpClient, SftpDirEntry, SftpError,
@@ -75,6 +79,178 @@ const TRANSFER_PROXY_IDLE_PROBE_MS: u64 = 12_000;
 const TRANSFER_FLOW_EXEMPT_MS: u64 = 5_000;
 /// 单次 `send_ping` 探活超时 (6s).
 const TRANSFER_PING_TIMEOUT: Duration = Duration::from_secs(6);
+/// 单条连接未答复 `channel_open_session` 超此时长即计为陈旧挂起 (30s).
+const TRANSFER_STALE_OPEN_AGE: Duration = Duration::from_secs(30);
+/// 单条连接陈旧未答复 `channel_open_session` 上限 (4 次), 达到后判定连接僵死拒绝继续堆发.
+const TRANSFER_STALE_OPEN_LIMIT: usize = 4;
+
+// 各连接 (按 Arc<client::Handle> 对象地址) 在途 `channel_open_session` 的发出时刻;
+// 后台打开任务持有 Arc<client::Handle>, 条目存在期间对象地址不会被释放复用.
+static PENDING_TRANSFER_OPENS: LazyLock<Mutex<HashMap<usize, Vec<Instant>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn stale_transfer_opens(key: usize, age: Duration) -> usize {
+    PENDING_TRANSFER_OPENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .map_or(0, |list| list.iter().filter(|t| t.elapsed() >= age).count())
+}
+
+struct PendingTransferOpenGuard {
+    key: usize,
+    started: Instant,
+    active: bool,
+}
+
+impl PendingTransferOpenGuard {
+    fn register(key: usize) -> Self {
+        let started = Instant::now();
+        PENDING_TRANSFER_OPENS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .push(started);
+        Self {
+            key,
+            started,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut map = PENDING_TRANSFER_OPENS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(list) = map.get_mut(&self.key) {
+            if let Some(pos) = list.iter().position(|t| *t == self.started) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl Drop for PendingTransferOpenGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// 先丢弃读取半部防止有界通道满载阻塞 `russh` 主循环, 再后台异步发送 `SSH_MSG_CHANNEL_CLOSE` 归还远端 `MaxSessions`.
+fn close_channel_detached(channel: russh::Channel<client::Msg>) {
+    let (_, writer) = channel.split();
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(10), writer.close()).await;
+        });
+    }
+}
+
+/// 通道打开/握手阶段自动关闭守卫: 避免任何取消、超时或早退路径直接 drop `russh::Channel` 泄漏远端会话名额.
+struct ClosingSftpChannel(Option<russh::Channel<client::Msg>>);
+
+impl ClosingSftpChannel {
+    fn take(&mut self) -> Option<russh::Channel<client::Msg>> {
+        self.0.take()
+    }
+}
+
+impl Drop for ClosingSftpChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take() {
+            close_channel_detached(channel);
+        }
+    }
+}
+
+/// 在独立后台任务内完成 `RusshSftpV3::start_on_channel`:
+/// 即使调用方在 `select!`/超时/任务 `abort` 中提前丢弃 Future, 后台任务仍会收尾关闭或中止迟到通道, 杜绝 `MaxSessions` 泄漏.
+async fn start_sftp_on_channel_drop_safe(
+    channel: russh::Channel<client::Msg>,
+    deadline: tokio::time::Instant,
+) -> Result<Arc<dyn SftpClient>> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        close_channel_detached(channel);
+        return Err(PoolError::ChannelOpenTimeout.into());
+    }
+    let (tx, rx) = oneshot::channel::<Result<Arc<dyn SftpClient>>>();
+    tokio::spawn(async move {
+        if tx.is_closed() {
+            close_channel_detached(channel);
+            return;
+        }
+        let res = RusshSftpV3::start_on_channel(channel, remaining)
+            .await
+            .map(|c| Arc::new(c) as Arc<dyn SftpClient>)
+            .context("初始化 SFTP 通道失败");
+        if let Err(Ok(unsent_client)) = tx.send(res) {
+            unsent_client.abort();
+        }
+    });
+    match tokio::time::timeout_at(deadline, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(PoolError::LinkClosed.into()),
+        Err(_) => Err(PoolError::ChannelOpenTimeout.into()),
+    }
+}
+
+/// 在持有 `Arc<client::Handle<H>>` 的连接上防泄漏地打开 SFTP v3 通道:
+/// 将 `channel_open_session` 与 SFTP 握手整体托管给独立后台任务, 任何外层取消/超时均自动关闭迟到通道并追踪陈旧挂起数.
+pub async fn open_sftp_channel_v3_arc<H: client::Handler + 'static>(
+    handle: Arc<client::Handle<H>>,
+    timeout: Duration,
+) -> Result<Arc<dyn SftpClient>> {
+    let key = Arc::as_ptr(&handle) as usize;
+    if stale_transfer_opens(key, TRANSFER_STALE_OPEN_AGE) >= TRANSFER_STALE_OPEN_LIMIT {
+        return Err(Error::new(russh::Error::SendError).context("服务器长时间未答复通道打开请求"));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (tx, rx) = oneshot::channel::<Result<Arc<dyn SftpClient>>>();
+    tokio::spawn(async move {
+        let mut pending_guard = PendingTransferOpenGuard::register(key);
+        let opened = handle.channel_open_session().await;
+        pending_guard.finish();
+        let mut ch_guard = match opened {
+            Ok(channel) => ClosingSftpChannel(Some(channel)),
+            Err(err) => {
+                let _ = tx.send(Err(Error::from(err).context("打开 SFTP 通道失败")));
+                return;
+            }
+        };
+        if tx.is_closed() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = tx.send(Err(PoolError::ChannelOpenTimeout.into()));
+            return;
+        }
+        let Some(channel) = ch_guard.take() else {
+            return;
+        };
+        let res = RusshSftpV3::start_on_channel(channel, remaining)
+            .await
+            .map(|c| Arc::new(c) as Arc<dyn SftpClient>)
+            .context("初始化 SFTP 通道失败");
+        if let Err(Ok(unsent_client)) = tx.send(res) {
+            unsent_client.abort();
+        }
+    });
+    match tokio::time::timeout_at(deadline, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(PoolError::LinkClosed.into()),
+        Err(_) => Err(PoolError::ChannelOpenTimeout.into()),
+    }
+}
 
 static NEXT_POOL_LINK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -124,15 +300,7 @@ pub async fn open_sftp_channel_v3<H: client::Handler + 'static>(
         .await
         .map_err(|_| Error::from(PoolError::ChannelOpenTimeout))?
         .context("打开 SFTP 通道失败")?;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
-        return Err(PoolError::ChannelOpenTimeout.into());
-    }
-    let client = RusshSftpV3::start_on_channel(channel, remaining)
-        .await
-        .context("初始化 SFTP 通道失败")?;
-    Ok(Arc::new(client))
+    start_sftp_on_channel_drop_safe(channel, deadline).await
 }
 
 /// 使用密码执行 SSH 认证 (供主连接与独立传输连接共用).
@@ -440,7 +608,8 @@ impl<H: client::Handler + 'static> PoolLinkHandle for RusshPoolLinkHandle<H> {
     fn open_sftp(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn SftpClient>, Error>> + Send + '_>> {
-        Box::pin(async move { open_sftp_channel_v3(&self.handle, pool::CHANNEL_OPEN_TIMEOUT).await })
+        let handle = Arc::clone(&self.handle);
+        Box::pin(async move { open_sftp_channel_v3_arc(handle, pool::CHANNEL_OPEN_TIMEOUT).await })
     }
 
     fn is_alive(&self) -> bool {
@@ -478,15 +647,20 @@ impl<H: client::Handler + 'static> PoolLinkHandle for RusshPoolLinkHandle<H> {
             if self.is_fallback_primary {
                 return true;
             }
+            let key = Arc::as_ptr(&self.handle) as usize;
+            if stale_transfer_opens(key, TRANSFER_STALE_OPEN_AGE) >= TRANSFER_STALE_OPEN_LIMIT {
+                return false;
+            }
             if let Some(traffic) = &self.traffic
                 && traffic.is_actively_flowing(TRANSFER_FLOW_EXEMPT_MS)
             {
                 return true;
             }
+            // russh::Handle::send_ping 在连接断连丢弃回包通道时仍会返回 Ok(()), 必须复检 !is_closed().
             let ping_ok = matches!(
                 tokio::time::timeout(TRANSFER_PING_TIMEOUT, self.handle.send_ping()).await,
                 Ok(Ok(()))
-            );
+            ) && !self.handle.is_closed();
             if ping_ok {
                 if let Some(traffic) = &self.traffic {
                     traffic.on_tcp_rx(0, true);
@@ -712,10 +886,17 @@ impl LinkDialer for RusshLinkDialer {
 // 3. 会话级传输门面 SessionTransferHub
 // ============================================================================
 
+#[derive(Default)]
+struct HubPoolState {
+    active: Option<TransferPool>,
+    draining: Vec<(u64, TransferPool)>,
+    next_draining_id: u64,
+}
+
 /// 单会话文件传输引擎统一门面:
 /// 收拢连接池切换/优雅退役/强制关闭、进程内临时文件互斥注册表、全局上传并发信号量与文件/目录传输入口.
 pub struct SessionTransferHub {
-    pool: Mutex<Option<TransferPool>>,
+    pool_state: Mutex<HubPoolState>,
     can_dial_dedicated: AtomicBool,
     part_registry: PartOwnerRegistry,
     upload_inflight: Arc<Semaphore>,
@@ -737,7 +918,7 @@ impl SessionTransferHub {
     /// 创建共享进程级 `PartOwnerRegistry` 的传输门面 (防止多标签同时覆盖同一本机 `.hipssh-part`).
     pub fn with_part_registry(part_registry: PartOwnerRegistry) -> Self {
         Self {
-            pool: Mutex::new(None),
+            pool_state: Mutex::new(HubPoolState::default()),
             can_dial_dedicated: AtomicBool::new(false),
             part_registry,
             upload_inflight: Arc::new(Semaphore::new(SESSION_UPLOAD_INFLIGHT_PERMITS)),
@@ -747,9 +928,10 @@ impl SessionTransferHub {
 
     /// 获取当前活跃连接池句柄 (已退役或未建连时返回 `None`).
     pub fn pool(&self) -> Option<TransferPool> {
-        self.pool
+        self.pool_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .active
             .clone()
     }
 
@@ -769,13 +951,70 @@ impl SessionTransferHub {
     }
 
     /// 判断当前会话连接池是否正处于主连接兜底模式 (无活跃或排空中的独立传输专连).
-    /// 供运行中任务在进度回调阶段实时同步 `TaskView.main_link`.
+    /// 供运行中任务在进度回调阶段实时同步 `TaskView.main_link`, 同时兼容优雅退役后仍在独立专连上排空的任务.
     pub fn is_using_main_link(&self) -> bool {
-        let Some(pool) = self.pool() else {
-            return true;
+        let (active, draining) = {
+            let state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (state.active.clone(), state.draining.clone())
         };
-        let snap = pool.snapshot();
-        snap.active_links == 0 && snap.draining_links == 0
+        if let Some(pool) = active {
+            let snap = pool.snapshot();
+            if snap.active_links > 0 || snap.draining_links > 0 {
+                return false;
+            }
+        }
+        if draining.is_empty() {
+            return true;
+        }
+        let mut any_dedicated = false;
+        let mut finished_ids = Vec::new();
+        for (id, pool) in &draining {
+            let snap = pool.snapshot();
+            if snap.active_links > 0 || snap.draining_links > 0 {
+                any_dedicated = true;
+            } else {
+                finished_ids.push(*id);
+            }
+        }
+        if !finished_ids.is_empty() {
+            let mut state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.draining.retain(|(id, _)| !finished_ids.contains(id));
+        }
+        !any_dedicated
+    }
+
+    fn prune_finished_draining_pools(&self) {
+        let candidates = {
+            let state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.draining.clone()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let finished_ids: Vec<u64> = candidates
+            .into_iter()
+            .filter_map(|(id, pool)| {
+                let snap = pool.snapshot();
+                (snap.active_links == 0 && snap.draining_links == 0).then_some(id)
+            })
+            .collect();
+        if finished_ids.is_empty() {
+            return;
+        }
+        let mut state = self
+            .pool_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.draining.retain(|(id, _)| !finished_ids.contains(id));
     }
 
     /// 门面是否已被强制关闭 (主动断开/关标签/认证失效/MCP 撤权).
@@ -897,23 +1136,51 @@ impl SessionTransferHub {
         next_pool: Option<TransferPool>,
         can_dial_dedicated: bool,
     ) {
-        let (old_pool, reject_new) = {
-            let mut slot = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let (old_pool, reject_new, force_close_draining) = {
+            let mut state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if self.force_closed.load(Ordering::Acquire) {
                 self.can_dial_dedicated.store(false, Ordering::Release);
-                (slot.take(), next_pool)
+                let draining = std::mem::take(&mut state.draining);
+                (state.active.take(), next_pool, draining)
             } else {
                 self.can_dial_dedicated
                     .store(next_pool.is_some() && can_dial_dedicated, Ordering::Release);
-                (std::mem::replace(&mut *slot, next_pool), None)
+                (std::mem::replace(&mut state.active, next_pool), None, Vec::new())
             }
         };
+        for (_, pool) in force_close_draining {
+            pool.force_close();
+        }
         if let Some(old) = old_pool {
             old.retire_graceful();
+            let snap = old.snapshot();
+            if snap.active_links > 0 || snap.draining_links > 0 {
+                let mut must_force_close = false;
+                {
+                    let mut state = self
+                        .pool_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if self.force_closed.load(Ordering::Acquire) {
+                        must_force_close = true;
+                    } else {
+                        let id = state.next_draining_id;
+                        state.next_draining_id = state.next_draining_id.saturating_add(1);
+                        state.draining.push((id, old.clone()));
+                    }
+                }
+                if must_force_close {
+                    old.force_close();
+                }
+            }
         }
         if let Some(rejected) = reject_new {
             rejected.force_close();
         }
+        self.prune_finished_draining_pools();
     }
 
     /// 优雅退役当前连接池 (不再派发新通道, 在途任务自然完成后断开底层连接).
@@ -921,21 +1188,28 @@ impl SessionTransferHub {
         self.retire_and_replace_pool(None, false);
     }
 
-    /// 强制关闭当前连接池并禁止后续再安装新池 (主动断开/关标签/认证失效/MCP 撤权).
+    /// 强制关闭当前连接池与所有排空中旧池并禁止后续再安装新池 (主动断开/关标签/认证失效/MCP 撤权).
     pub fn force_close(&self) {
-        let old_pool = {
-            let mut slot = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let (old_pool, draining) = {
+            let mut state = self
+                .pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             self.force_closed.store(true, Ordering::Release);
             self.can_dial_dedicated.store(false, Ordering::Release);
-            slot.take()
+            (state.active.take(), std::mem::take(&mut state.draining))
         };
         if let Some(old) = old_pool {
             old.force_close();
+        }
+        for (_, pool) in draining {
+            pool.force_close();
         }
     }
 
     /// 定时巡检清理过期空闲 SFTP 通道、已死连接与超时空闲的辅助专连 (保留 0 号主专连).
     pub fn retire_idle_aux(&self) -> usize {
+        self.prune_finished_draining_pools();
         match self.pool() {
             Some(pool) => pool.retire_idle_aux(),
             None => 0,
@@ -1352,5 +1626,50 @@ mod tests {
         assert!(!out2.has_failures());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn session_transfer_hub_is_using_main_link_stays_false_while_dedicated_pool_drains() {
+        let fs = Arc::new(Mutex::new(MockFs::new()));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let pool = TransferPool::with_config(
+            Arc::new(HubMockDialer {
+                fs,
+                closed_count: Arc::clone(&closed),
+                dial_count: Arc::new(AtomicUsize::new(0)),
+            }),
+            PoolConfig {
+                expand_gap: Duration::ZERO,
+                ..PoolConfig::default()
+            },
+        );
+
+        let hub = SessionTransferHub::new();
+        hub.retire_and_replace_pool(Some(pool.clone()), true);
+
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let lease = pool
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(!hub.is_using_main_link());
+
+        // 优雅退役后专连仍在排空中: is_using_main_link 必须继续返回 false, 防止 UI 误切主连接徽标.
+        hub.retire_graceful();
+        assert!(hub.pool().is_none());
+        assert!(!hub.is_using_main_link());
+        assert_eq!(closed.load(Ordering::Acquire), 0);
+
+        // 排空租约释放后底层连接自动关闭, 且 is_using_main_link 立即恢复为 true 并回收排空池引用.
+        drop(lease);
+        assert_eq!(closed.load(Ordering::Acquire), 1);
+        assert!(hub.is_using_main_link());
+        assert!(
+            hub.pool_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .draining
+                .is_empty()
+        );
     }
 }

@@ -175,17 +175,19 @@ where
 
 // write_terminal 的按键参数换成终端字节: 先 key, 再 data, 最后 enter. 模型在文本里写的 \r 等转义容易变成字面字符,
 // 回车和控制键因此用参数表达, data 只放普通文字.
+// 方向键 (up/down/left/right) 透传给后端按会话当前 DECCKM (application_cursor) 模式编码, 兼顾命令行与 vim/less/htop.
 fn terminal_input(mut c_args: Value) -> Result<Value> {
+    let mut z_cursor_key: Option<String> = None;
     let mut z_data: String = match c_args["key"].as_str() {
         None => String::new(),
         Some("enter") => "\r".into(),
         Some("tab") => "\t".into(),
         Some("esc") => "\u{1b}".into(),
         Some("backspace") => "\u{7f}".into(),
-        Some("up") => "\u{1b}[A".into(),
-        Some("down") => "\u{1b}[B".into(),
-        Some("right") => "\u{1b}[C".into(),
-        Some("left") => "\u{1b}[D".into(),
+        Some(l_dir @ ("up" | "down" | "right" | "left")) => {
+            z_cursor_key = Some(l_dir.to_owned());
+            String::new()
+        }
         // 移到行尾再删到行首: bash 与 zsh 默认 (emacs) 键位下清空整行输入.
         Some("clear_line") => "\u{5}\u{15}".into(),
         // ctrl_<字母> 对应控制字符 a=1 … z=26.
@@ -198,11 +200,14 @@ fn terminal_input(mut c_args: Value) -> Result<Value> {
     if c_args["enter"].as_bool() == Some(true) {
         z_data.push('\r');
     }
-    ensure!(!z_data.is_empty(), "请提供 data、key 或 enter");
+    ensure!(z_cursor_key.is_some() || !z_data.is_empty(), "请提供 data、key 或 enter");
     if let Some(z_object) = c_args.as_object_mut() {
         z_object.remove("key");
         z_object.remove("enter");
         z_object.insert("data".into(), Value::String(z_data));
+        if let Some(l_dir) = z_cursor_key {
+            z_object.insert("_cursor_key".into(), Value::String(l_dir));
+        }
     }
     Ok(c_args)
 }

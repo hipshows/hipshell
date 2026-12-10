@@ -11,13 +11,16 @@
 
 use super::pipeline::{
     CLOSE_HANDLE_ERR_TIMEOUT, CLOSE_HANDLE_OK_TIMEOUT, CONTROL_OP_TIMEOUT, DownloadRequest,
-    TransferFailure, UploadRequest, is_pool_stopped, is_transfer_cancelled, is_transfer_retryable,
+    TransferFailure, UploadRequest, is_channel_limit_error, is_pool_retired, is_pool_stopped,
+    is_transfer_cancelled, is_transfer_commit_uncertain, is_transfer_retryable,
     negotiated_chunk_for, run_download, run_upload,
 };
 use super::pool::{ChannelLease, TransferLane, TransferPool};
 use super::resume::{
-    PartOwnerRegistry, TransferResume, check_local_download_target, commit_download_with_options,
-    commit_upload_with_options, local_part_path, part_tag, read_remote_exact, remote_part_path,
+    COMMIT_OP_TIMEOUT, CommitUncertainError, PartOwnerRegistry, TransferResume,
+    check_local_download_target, commit_download_with_options, commit_upload_with_options,
+    local_part_path, part_meta_path, part_tag, read_remote_exact, remote_part_path,
+    retry_local_file_change,
 };
 use super::sftp::{
     SFTP_MIN_CHUNK, SftpAttrs, SftpClient, SftpDirEntry, SftpError, SftpHandle, SftpOpenFlags,
@@ -51,13 +54,15 @@ pub const MAX_DIRECTORY_NOTES: usize = 200;
 pub const DIR_MKDIR_CONCURRENCY: usize = 16;
 /// 有界并发 `readdir` 默认最大并发度.
 pub const DIR_READDIR_CONCURRENCY: usize = 8;
+/// 单目录内并发预取 `readdir` 分页的流水线深度 (慢启动 1 -> 4, 抑制高 RTT 下的串行分页延迟).
+pub const DIR_READDIR_PIPELINE: usize = 4;
 /// 目录内小文件轻量快路径默认字节门槛 (1 MiB).
 pub const DIR_SMALL_FILE_THRESHOLD: u64 = 1024 * 1024;
 /// 目录内小文件并发工作池默认上限 (受连接池 `recommended_small_file_concurrency` 动态约束).
 pub const DIR_DEFAULT_SMALL_FILE_CONCURRENCY: usize = 6;
 /// 目录单次控制操作超时 (15s).
 pub const DIR_OP_TIMEOUT: Duration = Duration::from_secs(15);
-/// 单目录分页 `readdir` 总超时 (60s).
+/// 单目录单页 `readdir` 超时 (60s).
 pub const DIR_READDIR_PAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // ============================================================================
@@ -136,6 +141,39 @@ pub struct DirectoryProgressSnapshot {
 /// 目录级进度回调类型.
 pub type DirectoryProgressCallback = Arc<dyn Fn(DirectoryProgressSnapshot) + Send + Sync>;
 
+/// 跨重连/切代理外层重试共享的目录续传状态:
+/// - 记录已完成文件 (`remote_path -> actual_bytes`) 与终态隔离失败文件, 避免重连后重复传输或覆写已完成文件;
+/// - 保留在途大文件的 `TransferResume` 断点与可能遗留 `.hipssh-part`/`.meta` 的文件映射, 供重连续传或终态失败时统一清理.
+#[derive(Clone, Debug, Default)]
+pub struct DirectoryTransferState {
+    pub completed_files: HashMap<String, u64>,
+    pub failed_files: HashMap<String, DirectoryItemReport>,
+    pub large_resumes: HashMap<String, TransferResume>,
+    pub pending_part_files: HashMap<String, PathBuf>,
+    pub slowest_report: Option<(Duration, TransferReport)>,
+}
+
+impl DirectoryTransferState {
+    /// 返回 `(已完成文件数, 已完成与大文件断点累计字节数)` 进度水位, 供外层重试判断是否有正向推进.
+    pub fn progress_watermark(&self) -> (usize, u64) {
+        let completed_bytes: u64 = self.completed_files.values().copied().sum();
+        let large_partial: u64 = self
+            .large_resumes
+            .values()
+            .map(TransferResume::completed_bytes)
+            .sum();
+        (
+            self.completed_files.len(),
+            completed_bytes.saturating_add(large_partial),
+        )
+    }
+
+    /// 取出并清空当前仍可能遗留 `.hipssh-part`/`.meta` 的条目 `(remote_path, local_path)`.
+    pub fn take_pending_part_files(&mut self) -> Vec<(String, PathBuf)> {
+        self.pending_part_files.drain().collect()
+    }
+}
+
 /// 目录传输运行选项.
 #[derive(Clone, Debug)]
 pub struct DirectoryTransferOptions {
@@ -145,6 +183,8 @@ pub struct DirectoryTransferOptions {
     /// 记录本任务是否已成功创建目标根目录:
     /// `overwrite == false` 时内部重试或外层重连重试透传同一原子标志, 允许复用已建根目录与续重子文件, 同时对原本已存在的目录仍严格拒绝.
     pub root_created: Arc<AtomicBool>,
+    /// 跨外层重连重试透传的目录级续传与临时文件追踪状态.
+    pub resume_state: Arc<Mutex<DirectoryTransferState>>,
     pub small_file_threshold: u64,
     pub small_file_concurrency: usize,
     pub mkdir_concurrency: usize,
@@ -164,6 +204,7 @@ impl DirectoryTransferOptions {
             session_scope: session_scope.into(),
             overwrite,
             root_created: Arc::new(AtomicBool::new(false)),
+            resume_state: Arc::new(Mutex::new(DirectoryTransferState::default())),
             small_file_threshold: DIR_SMALL_FILE_THRESHOLD,
             small_file_concurrency: DIR_DEFAULT_SMALL_FILE_CONCURRENCY,
             mkdir_concurrency: DIR_MKDIR_CONCURRENCY,
@@ -281,9 +322,9 @@ pub fn sanitize_local_file_name(name: &str) -> String {
     }
 }
 
-/// 本机同目录同名冲突比较键 (Windows/macOS 大小写折叠, macOS desktop 启用 NFD 归一化).
+/// 本机同目录同名冲突比较键 (Windows/macOS 大小写折叠, macOS 统一启用 NFD 归一化).
 pub fn local_collision_key(name: &str) -> String {
-    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    #[cfg(target_os = "macos")]
     let name = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(name);
     if cfg!(any(windows, target_os = "macos")) {
         name.to_lowercase()
@@ -656,46 +697,105 @@ async fn create_remote_dirs_layered_with_flag(
     Ok(outcome)
 }
 
-/// 读取单个远端目录的所有分页条目, 保证关闭目录句柄并返回 `(entries, handle_closed_cleanly)`.
+/// 读取单个远端目录的所有分页条目, 返回 `(entries_result, handle_closed_cleanly)`.
 async fn read_remote_dir_entries(
     sftp: &Arc<dyn SftpClient>,
     remote_dir: &str,
     cancel: &CancellationToken,
-) -> Result<(Vec<SftpDirEntry>, bool)> {
-    let handle = timed_sftp(DIR_OP_TIMEOUT, cancel, sftp.opendir(remote_dir))
-        .await
-        .with_context(|| format!("打开远端目录失败: {remote_dir}"))?;
+) -> (Result<Vec<SftpDirEntry>>, bool) {
+    read_remote_dir_entries_with_timeout(sftp, remote_dir, DIR_READDIR_PAGE_TIMEOUT, cancel).await
+}
 
-    let deadline = tokio::time::Instant::now() + DIR_READDIR_PAGE_TIMEOUT;
+/// 带自定义单页超时的远端目录分页读取:
+/// - `opendir` 明确业务报错时无远端句柄打开, 视作已干净收尾 (`true`);
+/// - 取消/超时/传输异常时返回 `false` 供上层及时标记通道不健康;
+/// - 首包确认非空后将单目录分页流水线扩展至 `DIR_READDIR_PIPELINE`, 遇 EOF 停止补发并排空已发请求防止漏项.
+async fn read_remote_dir_entries_with_timeout(
+    sftp: &Arc<dyn SftpClient>,
+    remote_dir: &str,
+    page_timeout: Duration,
+    cancel: &CancellationToken,
+) -> (Result<Vec<SftpDirEntry>>, bool) {
+    let handle = match timed_sftp(DIR_OP_TIMEOUT, cancel, sftp.opendir(remote_dir)).await {
+        Ok(h) => h,
+        Err(err) => {
+            let clean = is_definite_sftp(&err);
+            return (
+                Err(err.context(format!("打开远端目录失败: {remote_dir}"))),
+                clean,
+            );
+        }
+    };
+
     let mut entries = Vec::new();
+    let mut cancel_rx = cancel.subscribe();
     let read_res: Result<()> = async {
-        loop {
+        async fn readdir_owned(
+            sftp: Arc<dyn SftpClient>,
+            handle: SftpHandle,
+        ) -> std::result::Result<Vec<SftpDirEntry>, SftpError> {
+            sftp.readdir(&handle).await
+        }
+
+        let mut inflight = FuturesUnordered::new();
+        let mut pipeline_limit = 1usize;
+        let mut eof_seen = false;
+
+        inflight.push(readdir_owned(Arc::clone(sftp), handle.clone()));
+
+        while !inflight.is_empty() {
             if cancel.is_cancelled() {
                 return Err(TransferFailure::cancelled().into());
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(TransferFailure::retryable("读取远端目录超时").into());
+            let next_page = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    return Err(TransferFailure::cancelled().into());
+                }
+                res = tokio::time::timeout(page_timeout, inflight.next()) => res,
+            };
+            let page_res = match next_page {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => return Err(TransferFailure::retryable("读取远端目录超时").into()),
+            };
+            match page_res {
+                Ok(page) if page.is_empty() => {
+                    eof_seen = true;
+                }
+                Ok(page) => {
+                    ensure!(
+                        entries.len().saturating_add(page.len()) <= MAX_DIRECTORY_ITEMS,
+                        "文件夹超过 {MAX_DIRECTORY_ITEMS} 项, 请分批传输"
+                    );
+                    entries.extend(page);
+                    if !eof_seen {
+                        pipeline_limit = DIR_READDIR_PIPELINE;
+                    }
+                }
+                Err(err) if err.is_eof() => {
+                    eof_seen = true;
+                }
+                Err(err) => return Err(Error::from(err)),
             }
-            let page = timed_sftp(remaining, cancel, sftp.readdir(&handle)).await?;
-            if page.is_empty() {
-                break;
+            while !eof_seen && inflight.len() < pipeline_limit {
+                inflight.push(readdir_owned(Arc::clone(sftp), handle.clone()));
             }
-            ensure!(
-                entries.len().saturating_add(page.len()) <= MAX_DIRECTORY_ITEMS,
-                "文件夹超过 {MAX_DIRECTORY_ITEMS} 项, 请分批传输"
-            );
-            entries.extend(page);
         }
         Ok(())
     }
     .await;
 
+    let close_timeout = if read_res.is_ok() {
+        Duration::from_secs(10)
+    } else {
+        CLOSE_HANDLE_ERR_TIMEOUT
+    };
     let closed = matches!(
-        tokio::time::timeout(Duration::from_secs(10), sftp.close_handle(&handle)).await,
+        tokio::time::timeout(close_timeout, sftp.close_handle(&handle)).await,
         Ok(Ok(()))
     );
-    read_res.map(|()| (entries, closed))
+    (read_res.map(|()| entries), closed)
 }
 
 /// 有界并发扫描远端目录树:
@@ -794,10 +894,22 @@ pub async fn scan_remote_directory(
         Ok(())
     };
 
-    // 1. 根目录先单独扫描, 完整保留根目录不存在/无权限的直接报错语义.
-    let (root_entries, root_closed) =
-        read_remote_dir_entries(&lease.sftp, remote_norm, cancel).await?;
+    // 1. 根目录先单独扫描, 完整保留根目录不存在/无权限的直接报错语义, 并在出错时同步回收异常句柄通道.
+    let (root_res, root_closed) =
+        read_remote_dir_entries(&lease.sftp, remote_norm, cancel).await;
     all_handles_closed &= root_closed;
+    let root_entries = match root_res {
+        Ok(entries) => entries,
+        Err(err) => {
+            if !all_handles_closed {
+                lease.mark_unhealthy();
+            }
+            if is_transfer_retryable(&err) {
+                lease.mark_link_suspect();
+            }
+            return Err(err);
+        }
+    };
     collect_entries(
         remote_norm,
         local_root,
@@ -835,8 +947,8 @@ pub async fn scan_remote_directory(
             let r_dir_task = r_dir.clone();
             let l_dir_task = l_dir.clone();
             let handle = in_flight.spawn(async move {
-                let res = read_remote_dir_entries(&sftp_c, &r_dir_task, &job_cancel).await;
-                (r_dir_task, l_dir_task, depth, spawned_concurrent, res)
+                let (res, closed) = read_remote_dir_entries(&sftp_c, &r_dir_task, &job_cancel).await;
+                (r_dir_task, l_dir_task, depth, spawned_concurrent, res, closed)
             });
             in_flight_dirs.insert(handle.id(), (r_dir, l_dir, depth));
         }
@@ -855,7 +967,7 @@ pub async fn scan_remote_directory(
         let Some(joined) = joined else {
             break;
         };
-        let (r_dir, l_dir, depth, spawned_concurrent, res) = match joined {
+        let (r_dir, l_dir, depth, spawned_concurrent, res, closed) = match joined {
             Ok((task_id, item)) => {
                 in_flight_dirs.remove(&task_id);
                 item
@@ -868,11 +980,11 @@ pub async fn scan_remote_directory(
                 return Err(Error::from(err).context("扫描远端目录任务异常"));
             }
         };
+        all_handles_closed &= closed;
         let was_concurrent = spawned_concurrent || !in_flight.is_empty();
 
         match res {
-            Ok((entries, closed)) => {
-                all_handles_closed &= closed;
+            Ok(entries) => {
                 if let Err(err) = collect_entries(
                     &r_dir,
                     &l_dir,
@@ -908,6 +1020,9 @@ pub async fn scan_remote_directory(
                     // 通道受限或瞬断: 降并发至 1, 中止其余在途扫描并将全部未完成子目录与当前目录无损放回队列!
                     channel_recoveries += 1;
                     max_conc = 1;
+                    if !in_flight.is_empty() {
+                        all_handles_closed = false;
+                    }
                     in_flight.abort_all();
                     while in_flight.join_next_with_id().await.is_some() {}
                     let mut restored: Vec<(String, PathBuf, usize)> =
@@ -916,8 +1031,12 @@ pub async fn scan_remote_directory(
                     for item in restored.into_iter().rev() {
                         queue.push_front(item);
                     }
+                    if !all_handles_closed {
+                        lease.mark_unhealthy();
+                    }
                     lease.mark_link_suspect();
                     drop(lease);
+                    all_handles_closed = true;
                     lease = pool
                         .acquire_channel(TransferLane::Download, &cancel.subscribe())
                         .await?;
@@ -925,14 +1044,19 @@ pub async fn scan_remote_directory(
                     continue;
                 }
                 if !is_definite_sftp(&err) {
+                    if !in_flight.is_empty() {
+                        all_handles_closed = false;
+                    }
                     in_flight.abort_all();
                     while in_flight.join_next().await.is_some() {}
                     in_flight_dirs.clear();
+                    if !all_handles_closed {
+                        lease.mark_unhealthy();
+                    }
                     lease.mark_link_suspect();
                     return Err(err);
                 }
                 // 单个子目录无权限/已删除: 隔离记录跳过, 不连坐其余兄弟目录.
-                all_handles_closed = false;
                 plan.skipped_notes.push(format!("跳过 {r_dir}: {err:#}"));
             }
         }
@@ -1018,28 +1142,28 @@ pub async fn run_directory_upload(
         }
     };
 
-    // 仅保留父目录已就位的文件.
+    // 仅保留父目录已就位的文件, 并按跨重连续传状态过滤已完成/已终态失败文件.
     plan.files.retain(|f| {
         remote_parent(&f.remote_path).is_some_and(|p| mkdir_res.ready_dirs.contains(p))
     });
     plan.total_bytes = plan.files.iter().map(|f| f.size).sum();
+    let files_total = plan.files.len();
+    let (pending_files, mut outcome, prior_bytes) = prepare_directory_resume_plan(
+        plan.files,
+        plan.total_bytes,
+        files_total,
+        mkdir_res.dirs_created,
+        mkdir_res.failed_dirs,
+        plan.skipped_notes,
+        &opts.resume_state,
+    );
 
     if let Some(sink) = &progress {
         sink.set_total(plan.total_bytes);
+        if prior_bytes > 0 {
+            sink.set_resume_offset(prior_bytes.min(plan.total_bytes));
+        }
     }
-
-    let mut outcome = DirectoryTransferOutcome {
-        files_total: plan.files.len(),
-        files_completed: 0,
-        files_failed: 0,
-        dirs_created: mkdir_res.dirs_created,
-        dirs_failed: mkdir_res.failed_dirs.len(),
-        total_bytes: plan.total_bytes,
-        transferred_bytes: 0,
-        skipped_notes: plan.skipped_notes,
-        failed_items: mkdir_res.failed_dirs,
-        slowest_report: None,
-    };
     emit_dir_progress(on_progress.as_ref(), "", &outcome, progress.as_ref());
 
     // 3. 调度文件传输: 小文件并发批 + 大文件独立全能力流水线.
@@ -1047,7 +1171,7 @@ pub async fn run_directory_upload(
         TransferDirection::Upload,
         pool,
         part_registry,
-        plan.files,
+        pending_files,
         opts,
         &cancel,
         progress.as_ref(),
@@ -1154,23 +1278,23 @@ pub async fn run_directory_download(
             .is_some_and(|p| ready_local.contains(p))
     });
     plan.total_bytes = plan.files.iter().map(|f| f.size).sum();
+    let files_total = plan.files.len();
+    let (pending_files, mut outcome, prior_bytes) = prepare_directory_resume_plan(
+        plan.files,
+        plan.total_bytes,
+        files_total,
+        dirs_created,
+        failed_dirs,
+        plan.skipped_notes,
+        &opts.resume_state,
+    );
 
     if let Some(sink) = &progress {
         sink.set_total(plan.total_bytes);
+        if prior_bytes > 0 {
+            sink.set_resume_offset(prior_bytes.min(plan.total_bytes));
+        }
     }
-
-    let mut outcome = DirectoryTransferOutcome {
-        files_total: plan.files.len(),
-        files_completed: 0,
-        files_failed: 0,
-        dirs_created,
-        dirs_failed: failed_dirs.len(),
-        total_bytes: plan.total_bytes,
-        transferred_bytes: 0,
-        skipped_notes: plan.skipped_notes,
-        failed_items: failed_dirs,
-        slowest_report: None,
-    };
     emit_dir_progress(on_progress.as_ref(), "", &outcome, progress.as_ref());
 
     // 3. 调度文件传输: 小文件并发批 + 大文件独立全能力流水线.
@@ -1178,7 +1302,7 @@ pub async fn run_directory_download(
         TransferDirection::Download,
         pool,
         part_registry,
-        plan.files,
+        pending_files,
         opts,
         &cancel,
         progress.as_ref(),
@@ -1200,6 +1324,69 @@ pub async fn run_directory_download(
 // ============================================================================
 // 6. 多连接小文件并发工作池 + 轻量快路径 + 大文件直通
 // ============================================================================
+
+fn prepare_directory_resume_plan(
+    files: Vec<DirectoryFileEntry>,
+    total_bytes: u64,
+    files_total: usize,
+    dirs_created: usize,
+    mut failed_dirs: Vec<DirectoryItemReport>,
+    skipped_notes: Vec<String>,
+    resume_state: &Arc<Mutex<DirectoryTransferState>>,
+) -> (Vec<DirectoryFileEntry>, DirectoryTransferOutcome, u64) {
+    let dirs_failed = failed_dirs.len();
+    let state = resume_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut pending = Vec::with_capacity(files.len());
+    let mut files_completed = 0usize;
+    let mut transferred_bytes = 0u64;
+    let mut files_failed = 0usize;
+    let mut large_resume_bytes = 0u64;
+
+    for file in files {
+        if let Some(&done_bytes) = state.completed_files.get(&file.remote_path) {
+            files_completed += 1;
+            transferred_bytes = transferred_bytes.saturating_add(done_bytes);
+        } else if let Some(report) = state.failed_files.get(&file.remote_path) {
+            files_failed += 1;
+            failed_dirs.push(report.clone());
+        } else {
+            if let Some(resume) = state.large_resumes.get(&file.remote_path) {
+                large_resume_bytes = large_resume_bytes.saturating_add(resume.completed_bytes());
+            }
+            pending.push(file);
+        }
+    }
+
+    let prior_bytes = transferred_bytes.saturating_add(large_resume_bytes);
+    let outcome = DirectoryTransferOutcome {
+        files_total,
+        files_completed,
+        files_failed,
+        dirs_created,
+        dirs_failed,
+        total_bytes,
+        transferred_bytes,
+        skipped_notes,
+        failed_items: failed_dirs,
+        slowest_report: state.slowest_report.clone(),
+    };
+    (pending, outcome, prior_bytes)
+}
+
+/// 判断错误是否需要中止本轮目录执行并交由上层取消或自动重连续传:
+/// 单文件内部重试仍未恢复的网络断连/会话退役须向上冒泡, 避免在断网期间把剩余文件全数误标为失败.
+fn is_directory_transport_abort(err: &Error) -> bool {
+    is_transfer_cancelled(err)
+        || is_pool_stopped(err)
+        || (is_transfer_retryable(err) && !is_channel_limit_error(err))
+}
+
+enum SmallFileStep {
+    Done(u64),
+    DelegateLarge(u64),
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_directory_files(
@@ -1227,6 +1414,7 @@ async fn execute_directory_files(
     if !small_queue.is_empty() {
         let mut running = tokio::task::JoinSet::new();
         let mut cancel_rx = cancel.subscribe();
+        let batch_cancel = cancel.child_token();
         let mut stop_fatal: Option<Error> = None;
 
         while !small_queue.is_empty() || !running.is_empty() {
@@ -1246,7 +1434,8 @@ async fn execute_directory_files(
                 let pool_c = pool.clone();
                 let reg_c = part_registry.clone();
                 let opts_c = opts.clone();
-                let child_cancel = cancel.child_token();
+                let child_cancel = batch_cancel.child_token();
+                let outer_cancel = cancel.clone();
                 let prog_c = progress.cloned();
                 running.spawn(async move {
                     let started = Instant::now();
@@ -1257,6 +1446,7 @@ async fn execute_directory_files(
                         &entry,
                         &opts_c,
                         child_cancel,
+                        outer_cancel,
                         prog_c,
                     )
                     .await;
@@ -1281,42 +1471,71 @@ async fn execute_directory_files(
             let (entry, elapsed, res) = joined.context("目录小文件并发任务异常")?;
             match res {
                 Ok((actual_bytes, maybe_report)) => {
-                    outcome.files_completed += 1;
-                    outcome.transferred_bytes =
-                        outcome.transferred_bytes.saturating_add(actual_bytes);
-                    if let Some(report) = maybe_report {
-                        update_slowest_report(&mut outcome.slowest_report, elapsed, report);
-                    }
+                    record_file_completed(
+                        opts,
+                        outcome,
+                        &entry.remote_path,
+                        actual_bytes,
+                        elapsed,
+                        maybe_report,
+                    );
                     emit_dir_progress(on_progress, &entry.relative_path, outcome, progress);
                 }
-                Err(err) if is_transfer_cancelled(&err) => {
+                Err(err) if is_directory_transport_abort(&err) => {
                     stop_fatal = Some(err);
-                    break;
-                }
-                Err(err) if is_pool_stopped(&err) => {
-                    stop_fatal = Some(err);
+                    batch_cancel.cancel();
                     break;
                 }
                 Err(err) => {
-                    // 故障隔离: 单文件失败绝不连坐整批健康文件!
-                    outcome.files_failed += 1;
-                    outcome.failed_items.push(DirectoryItemReport {
+                    // 故障隔离: 明确单文件错误绝不连坐整批健康文件!
+                    let report = DirectoryItemReport {
                         kind: DirectoryItemKind::File,
                         status: DirectoryItemStatus::Failed,
                         relative_path: entry.relative_path.clone(),
                         local_path: entry.local_path,
-                        remote_path: entry.remote_path,
+                        remote_path: entry.remote_path.clone(),
                         bytes: entry.size,
                         error: Some(format!("{err:#}")),
-                    });
+                    };
+                    record_file_failed(opts, outcome, &entry.remote_path, report);
                     emit_dir_progress(on_progress, &entry.relative_path, outcome, progress);
                 }
             }
         }
 
-        // 若因取消或连接池退役提前退出, 等待所有已派发小文件 worker 安全收尾关闭句柄.
+        // 若因取消、连接池退役或整网中断提前退出, 等待已派发 worker 收尾并留存并发已成功/提交不确定的文件状态.
         if cancel.is_cancelled() || stop_fatal.is_some() {
-            while running.join_next().await.is_some() {}
+            batch_cancel.cancel();
+            while let Some(joined) = running.join_next().await {
+                if let Ok((entry, elapsed, res)) = joined {
+                    match res {
+                        Ok((actual_bytes, maybe_report)) => {
+                            record_file_completed(
+                                opts,
+                                outcome,
+                                &entry.remote_path,
+                                actual_bytes,
+                                elapsed,
+                                maybe_report,
+                            );
+                        }
+                        Err(err) if is_transfer_commit_uncertain(&err) => {
+                            // 并发收尾期间若某文件提交结果未知, 必须落入 failed_files 防止外层重连盲目覆写.
+                            let report = DirectoryItemReport {
+                                kind: DirectoryItemKind::File,
+                                status: DirectoryItemStatus::Failed,
+                                relative_path: entry.relative_path.clone(),
+                                local_path: entry.local_path,
+                                remote_path: entry.remote_path.clone(),
+                                bytes: entry.size,
+                                error: Some(format!("{err:#}")),
+                            };
+                            record_file_failed(opts, outcome, &entry.remote_path, report);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
             if cancel.is_cancelled() {
                 return Err(TransferFailure::cancelled().into());
             }
@@ -1345,23 +1564,28 @@ async fn execute_directory_files(
         .await;
         match res {
             Ok((actual_bytes, report)) => {
-                outcome.files_completed += 1;
-                outcome.transferred_bytes = outcome.transferred_bytes.saturating_add(actual_bytes);
-                update_slowest_report(&mut outcome.slowest_report, started.elapsed(), report);
+                record_file_completed(
+                    opts,
+                    outcome,
+                    &entry.remote_path,
+                    actual_bytes,
+                    started.elapsed(),
+                    Some(report),
+                );
                 emit_dir_progress(on_progress, &entry.relative_path, outcome, progress);
             }
-            Err(err) if is_transfer_cancelled(&err) || is_pool_stopped(&err) => return Err(err),
+            Err(err) if is_directory_transport_abort(&err) => return Err(err),
             Err(err) => {
-                outcome.files_failed += 1;
-                outcome.failed_items.push(DirectoryItemReport {
+                let report = DirectoryItemReport {
                     kind: DirectoryItemKind::File,
                     status: DirectoryItemStatus::Failed,
                     relative_path: entry.relative_path.clone(),
                     local_path: entry.local_path,
-                    remote_path: entry.remote_path,
+                    remote_path: entry.remote_path.clone(),
                     bytes: entry.size,
                     error: Some(format!("{err:#}")),
-                });
+                };
+                record_file_failed(opts, outcome, &entry.remote_path, report);
                 emit_dir_progress(on_progress, &entry.relative_path, outcome, progress);
             }
         }
@@ -1370,6 +1594,52 @@ async fn execute_directory_files(
     Ok(())
 }
 
+fn record_file_completed(
+    opts: &DirectoryTransferOptions,
+    outcome: &mut DirectoryTransferOutcome,
+    remote_path: &str,
+    actual_bytes: u64,
+    elapsed: Duration,
+    maybe_report: Option<TransferReport>,
+) {
+    outcome.files_completed += 1;
+    outcome.transferred_bytes = outcome.transferred_bytes.saturating_add(actual_bytes);
+    if let Some(report) = maybe_report.as_ref() {
+        update_slowest_report(&mut outcome.slowest_report, elapsed, report.clone());
+    }
+    let mut state = opts
+        .resume_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    state
+        .completed_files
+        .insert(remote_path.to_owned(), actual_bytes);
+    state.failed_files.remove(remote_path);
+    state.large_resumes.remove(remote_path);
+    state.pending_part_files.remove(remote_path);
+    if let Some(report) = maybe_report {
+        update_slowest_report(&mut state.slowest_report, elapsed, report);
+    }
+}
+
+fn record_file_failed(
+    opts: &DirectoryTransferOptions,
+    outcome: &mut DirectoryTransferOutcome,
+    remote_path: &str,
+    report: DirectoryItemReport,
+) {
+    outcome.files_failed += 1;
+    outcome.failed_items.push(report.clone());
+    let mut state = opts
+        .resume_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    state.failed_files.insert(remote_path.to_owned(), report);
+    state.large_resumes.remove(remote_path);
+    state.pending_part_files.remove(remote_path);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn transfer_small_file_with_retry(
     direction: TransferDirection,
     pool: &TransferPool,
@@ -1377,6 +1647,7 @@ async fn transfer_small_file_with_retry(
     entry: &DirectoryFileEntry,
     opts: &DirectoryTransferOptions,
     cancel: CancellationToken,
+    outer_cancel: CancellationToken,
     progress: Option<Arc<ProgressSink>>,
 ) -> Result<(u64, Option<TransferReport>)> {
     let mut attempt = 0u32;
@@ -1402,7 +1673,27 @@ async fn transfer_small_file_with_retry(
             }
         };
         match res {
-            Ok(val) => return Ok(val),
+            Ok(SmallFileStep::Done(bytes)) => return Ok((bytes, None)),
+            Ok(SmallFileStep::DelegateLarge(actual_size)) => {
+                // 若因兄弟文件断网触发了 batch_cancel 而外层未取消, 不进入大文件流水线以免误删断点.
+                if cancel.is_cancelled() && !outer_cancel.is_cancelled() {
+                    return Err(TransferFailure::retryable("目录批量传输因链路中断暂停").into());
+                }
+                let mut grown = entry.clone();
+                grown.size = actual_size;
+                // 大文件委托使用外层 outer_cancel, 避免兄弟小文件断网触发的 batch_cancel 被误判为用户取消并删除 .part/.meta.
+                return transfer_large_file_with_retry(
+                    direction,
+                    pool,
+                    part_registry,
+                    &grown,
+                    opts,
+                    &outer_cancel,
+                    progress.as_ref(),
+                )
+                .await
+                .map(|(bytes, report)| (bytes, Some(report)));
+            }
             Err(err) if is_transfer_cancelled(&err) || is_pool_stopped(&err) => return Err(err),
             Err(err) if is_transfer_retryable(&err) && attempt < opts.item_max_retries => {
                 attempt += 1;
@@ -1415,7 +1706,7 @@ async fn transfer_small_file_with_retry(
 
 /// 小文件上传轻量快路径:
 /// 一次读入内存 -> `open(part)` 与 `lstat(target)` 并发 (1 RTT) -> 全块流水线 `write` (<=128 KiB 仅 1 帧) ->
-/// `close_handle` -> 按需权限同步与 `rename_replacing` (避免无意义 `fstat`/`setstat` 往返).
+/// `close_handle` -> 按需权限同步与不可取消 `rename_replacing` (避免无意义 `fstat`/`setstat` 往返).
 async fn upload_small_file_fast(
     pool: &TransferPool,
     part_registry: &PartOwnerRegistry,
@@ -1423,36 +1714,15 @@ async fn upload_small_file_fast(
     opts: &DirectoryTransferOptions,
     cancel: &CancellationToken,
     progress: Option<&Arc<ProgressSink>>,
-) -> Result<(u64, Option<TransferReport>)> {
+) -> Result<SmallFileStep> {
     let meta = tokio::fs::metadata(&entry.local_path)
         .await
         .context("读取本地小文件失败")?;
     ensure!(meta.is_file(), "上传源必须是普通文件");
     let effective_overwrite = opts.effective_overwrite();
-    // 若扫描后文件增大超过小文件门槛, 无缝改走全能力 pipeline::run_upload.
+    // 若扫描后文件增大超过小文件门槛, 统一交由大文件续传路径处理.
     if meta.len() > opts.small_file_threshold {
-        let mut req = UploadRequest::new(
-            &entry.local_path,
-            &entry.remote_path,
-            &opts.task_id,
-            &opts.session_scope,
-            effective_overwrite,
-        );
-        req.in_directory = true;
-        req.inflight_semaphore = opts.upload_inflight_semaphore.clone();
-        let mut resume = TransferResume::default();
-        let file_sink = make_forwarding_sink(meta.len(), progress);
-        let out = run_upload(
-            pool,
-            part_registry,
-            &req,
-            &mut resume,
-            cancel.clone(),
-            file_sink,
-            None,
-        )
-        .await?;
-        return Ok((out.total_bytes, Some(out.report)));
+        return Ok(SmallFileStep::DelegateLarge(meta.len()));
     }
 
     let raw = tokio::fs::read(&entry.local_path)
@@ -1489,8 +1759,15 @@ async fn upload_small_file_fast(
         Ok(attrs) => Some(attrs),
         Err(err) if is_sftp_not_found(&err) => None,
         Err(err) => {
-            if let Ok(h) = open_res {
-                let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), Some(&h)).await;
+            match open_res {
+                Ok(h) => {
+                    close_handle_checked(&lease, &h, CLOSE_HANDLE_ERR_TIMEOUT).await;
+                    let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), None).await;
+                }
+                Err(ref open_err) if !is_definite_sftp(open_err) => {
+                    lease.mark_unhealthy();
+                }
+                Err(_) => {}
             }
             if is_transfer_retryable(&err) {
                 lease.mark_link_suspect();
@@ -1502,8 +1779,15 @@ async fn upload_small_file_fast(
     if let Some(existing) = &existing_target {
         let invalid = !effective_overwrite || existing.is_dir() || existing.is_symlink();
         if invalid {
-            if let Ok(h) = open_res {
-                let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), Some(&h)).await;
+            match open_res {
+                Ok(h) => {
+                    close_handle_checked(&lease, &h, CLOSE_HANDLE_ERR_TIMEOUT).await;
+                    let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), None).await;
+                }
+                Err(ref open_err) if !is_definite_sftp(open_err) => {
+                    lease.mark_unhealthy();
+                }
+                Err(_) => {}
             }
             if !effective_overwrite {
                 return Err(TransferFailure::definite("远端目标已存在").into());
@@ -1518,6 +1802,9 @@ async fn upload_small_file_fast(
     let handle = match open_res {
         Ok(h) => h,
         Err(err) => {
+            if !is_definite_sftp(&err) {
+                lease.mark_unhealthy();
+            }
             if is_transfer_retryable(&err) {
                 lease.mark_link_suspect();
             }
@@ -1525,22 +1812,98 @@ async fn upload_small_file_fast(
         }
     };
 
-    // 流水线并发写入全部切片 (<= 128 KiB 仅 1 次 write 往返).
+    // 流水线有界并发写入切片:
+    // 主连接兜底或双向共连时把单文件在途写预算压至 <= 128 KiB (<= 2 块), 避免压爆主连接 256 KiB 双向预算;
+    // 同时遵循共享 upload_inflight_semaphore 跨任务流控配额.
     let write_res: Result<()> = if !data.is_empty() {
         let mut inflight = FuturesUnordered::new();
         let mut offset = 0usize;
-        while offset < data.len() {
-            let end = (offset + chunk_size).min(data.len());
-            let slice = data.slice(offset..end);
-            let sftp_c = lease.sftp.clone();
-            let h_c = handle.clone();
-            let off_u64 = offset as u64;
-            inflight.push(async move { sftp_c.write(&h_c, off_u64, slice).await });
-            offset = end;
-        }
         let mut cancel_rx = cancel.subscribe();
         let mut first_err: Option<Error> = None;
-        while !inflight.is_empty() {
+        let mut timed_out = false;
+        let max_inflight_chunks =
+            if lease.is_fallback_primary() || lease.is_shared_bidirectional() {
+                (128 * 1024 / chunk_size).clamp(1, 2)
+            } else {
+                8
+            };
+        let sem = opts.upload_inflight_semaphore.as_ref();
+
+        while (first_err.is_none() && offset < data.len()) || !inflight.is_empty() {
+            while first_err.is_none() && offset < data.len() && inflight.len() < max_inflight_chunks
+            {
+                let permit = if let Some(s) = sem {
+                    match s.clone().try_acquire_owned() {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancelled(&mut cancel_rx) => {
+                                    first_err = Some(TransferFailure::cancelled().into());
+                                    break;
+                                }
+                                next = tokio::time::timeout(CONTROL_OP_TIMEOUT, inflight.next()), if !inflight.is_empty() => {
+                                    match next {
+                                        Ok(Some(Ok(()))) => continue,
+                                        Ok(Some(Err(err))) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(Error::from(err).context("写入远端小文件失败"));
+                                            }
+                                            break;
+                                        }
+                                        Ok(None) => continue,
+                                        Err(_) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(TransferFailure::retryable("写入远端小文件超时").into());
+                                            }
+                                            timed_out = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                res = tokio::time::timeout(CONTROL_OP_TIMEOUT, s.clone().acquire_owned()) => {
+                                    match res {
+                                        Ok(Ok(p)) => Some(p),
+                                        Ok(Err(_)) => {
+                                            first_err = Some(TransferFailure::cancelled().into());
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(TransferFailure::retryable("等待上传流控配额超时").into());
+                                            }
+                                            timed_out = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let end = (offset + chunk_size).min(data.len());
+                let slice = data.slice(offset..end);
+                let sftp_c = lease.sftp.clone();
+                let h_c = handle.clone();
+                let off_u64 = offset as u64;
+                inflight.push(async move {
+                    let _permit = permit;
+                    sftp_c.write(&h_c, off_u64, slice).await
+                });
+                offset = end;
+            }
+
+            if timed_out || inflight.is_empty() {
+                break;
+            }
+            if cancel.is_cancelled() {
+                first_err = Some(TransferFailure::cancelled().into());
+                break;
+            }
+
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel_rx) => {
@@ -1575,9 +1938,8 @@ async fn upload_small_file_fast(
     };
 
     if let Err(err) = write_res {
-        let _ = part_owner
-            .cleanup_remote_now(lease.sftp.as_ref(), Some(&handle))
-            .await;
+        close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
+        let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), None).await;
         if is_transfer_retryable(&err) {
             lease.mark_link_suspect();
         }
@@ -1609,9 +1971,15 @@ async fn upload_small_file_fast(
     )
     .await
     {
-        let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), None).await;
-        if is_transfer_retryable(&err) {
+        if is_transfer_commit_uncertain(&err) {
+            // 提交改名阶段连接异常结果未知: 保留现场供核对并标链路可疑, 严禁误删或自动重传.
+            part_owner.keep_on_drop();
             lease.mark_link_suspect();
+        } else {
+            let _ = part_owner.cleanup_remote_now(lease.sftp.as_ref(), None).await;
+            if is_transfer_retryable(&err) {
+                lease.mark_link_suspect();
+            }
         }
         return Err(err);
     }
@@ -1620,7 +1988,7 @@ async fn upload_small_file_fast(
     if let Some(sink) = progress {
         sink.add_bytes(total);
     }
-    Ok((total, None))
+    Ok(SmallFileStep::Done(total))
 }
 
 async fn commit_small_upload_fast(
@@ -1649,45 +2017,59 @@ async fn commit_small_upload_fast(
         }
     }
 
+    // 不可逆改名提交前最后一次响应取消; 一旦发出改名请求则不再被 cancel 打断, 防止谎报取消而远端已提交.
+    if cancel.is_cancelled() {
+        return Err(TransferFailure::cancelled().into());
+    }
+
     let rename_res = if overwrite {
-        timed_sftp(
-            CONTROL_OP_TIMEOUT,
-            cancel,
+        tokio::time::timeout(
+            COMMIT_OP_TIMEOUT,
             lease.sftp.rename_replacing(part_path, final_path),
         )
         .await
+        .context("提交远端小文件改名超时")
     } else {
-        timed_sftp(
-            CONTROL_OP_TIMEOUT,
-            cancel,
-            lease.sftp.rename(part_path, final_path),
-        )
-        .await
+        tokio::time::timeout(COMMIT_OP_TIMEOUT, lease.sftp.rename(part_path, final_path))
+            .await
+            .context("提交远端小文件改名超时")
     };
 
-    match rename_res {
-        Ok(()) => Ok(()),
-        Err(err) if is_transfer_cancelled(&err) => Err(err),
-        Err(err)
-            if overwrite
-                && (is_sftp_failure(&err)
-                    || err
-                        .chain()
-                        .any(|c| c.downcast_ref::<SftpError>().is_some_and(SftpError::is_unsupported))) =>
-        {
-            // 非 POSIX 服务器覆写回退统一安全备份替换逻辑.
-            commit_upload_with_options(
-                lease.sftp.as_ref(),
-                part_path,
-                final_path,
-                expected_size,
-                None,
-                overwrite,
-            )
-            .await
+    let err = match rename_res {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(err)) => err,
+        Err(timeout_err) => {
+            return Err(CommitUncertainError::wrap(
+                format!(
+                    "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
+                ),
+                timeout_err,
+            ));
         }
-        Err(err) => Err(err.context("提交远端小文件改名失败")),
+    };
+
+    if overwrite && (err.is_failure() || err.is_unsupported()) {
+        // 非 POSIX 服务器覆写回退统一安全备份替换逻辑 (同样受不可取消提交与 CommitUncertainError 保护).
+        return commit_upload_with_options(
+            lease.sftp.as_ref(),
+            part_path,
+            final_path,
+            expected_size,
+            None,
+            overwrite,
+        )
+        .await;
     }
+
+    if err.is_definite() {
+        return Err(Error::from(err).context("提交远端小文件改名失败"));
+    }
+    Err(CommitUncertainError::wrap(
+        format!(
+            "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
+        ),
+        Error::from(err),
+    ))
 }
 
 /// 小文件下载轻量快路径:
@@ -1699,7 +2081,7 @@ async fn download_small_file_fast(
     opts: &DirectoryTransferOptions,
     cancel: &CancellationToken,
     progress: Option<&Arc<ProgressSink>>,
-) -> Result<(u64, Option<TransferReport>)> {
+) -> Result<SmallFileStep> {
     let effective_overwrite = opts.effective_overwrite();
     if let Ok(existing) = tokio::fs::symlink_metadata(&entry.local_path).await {
         check_local_download_target(&existing, effective_overwrite)
@@ -1723,6 +2105,9 @@ async fn download_small_file_fast(
     {
         Ok(h) => h,
         Err(err) => {
+            if !is_definite_sftp(&err) {
+                lease.mark_unhealthy();
+            }
             if is_transfer_retryable(&err) {
                 lease.mark_link_suspect();
             }
@@ -1744,7 +2129,7 @@ async fn download_small_file_fast(
     let attrs = match fstat_res {
         Ok(a) => a,
         Err(err) => {
-            close_handle_silent(lease.sftp.as_ref(), &handle).await;
+            close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
             if is_transfer_retryable(&err) {
                 lease.mark_link_suspect();
             }
@@ -1753,38 +2138,19 @@ async fn download_small_file_fast(
     };
 
     if !attrs.is_regular_or_unknown() {
-        close_handle_silent(lease.sftp.as_ref(), &handle).await;
+        close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
         return Err(TransferFailure::definite("下载源必须是普通文件").into());
     }
     let Some(actual_total) = attrs.size else {
-        close_handle_silent(lease.sftp.as_ref(), &handle).await;
+        close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
         return Err(TransferFailure::definite("服务器未返回文件长度").into());
     };
 
-    // 若远端文件扫描后增长超过小文件门槛, 立即关闭句柄并无缝委托给 pipeline::run_download.
+    // 若远端文件扫描后增长超过小文件门槛, 立即关闭句柄并统一交由大文件续传路径处理.
     if actual_total > opts.small_file_threshold {
-        close_handle_silent(lease.sftp.as_ref(), &handle).await;
+        close_handle_checked(&lease, &handle, CLOSE_HANDLE_OK_TIMEOUT).await;
         drop(lease);
-        let mut req = DownloadRequest::new(
-            &entry.local_path,
-            &entry.remote_path,
-            &opts.task_id,
-            effective_overwrite,
-        );
-        req.in_directory = true;
-        let mut resume = TransferResume::default();
-        let file_sink = make_forwarding_sink(actual_total, progress);
-        let out = run_download(
-            pool,
-            part_registry,
-            &req,
-            &mut resume,
-            cancel.clone(),
-            file_sink,
-            None,
-        )
-        .await?;
-        return Ok((out.total_bytes, Some(out.report)));
+        return Ok(SmallFileStep::DelegateLarge(actual_total));
     }
 
     let mut payload = Vec::with_capacity(actual_total as usize);
@@ -1792,7 +2158,7 @@ async fn download_small_file_fast(
         let first_chunk = match first_read_res {
             Ok(bytes) => bytes,
             Err(err) => {
-                close_handle_silent(lease.sftp.as_ref(), &handle).await;
+                close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
                 if is_transfer_retryable(&err) {
                     lease.mark_link_suspect();
                 }
@@ -1820,7 +2186,7 @@ async fn download_small_file_fast(
             let rest = match rest {
                 Ok(r) => r,
                 Err(err) => {
-                    close_handle_silent(lease.sftp.as_ref(), &handle).await;
+                    close_handle_checked(&lease, &handle, CLOSE_HANDLE_ERR_TIMEOUT).await;
                     if is_transfer_retryable(&err) {
                         lease.mark_link_suspect();
                     }
@@ -1831,13 +2197,7 @@ async fn download_small_file_fast(
         }
     }
 
-    let close_ok = matches!(
-        tokio::time::timeout(CLOSE_HANDLE_OK_TIMEOUT, lease.sftp.close_handle(&handle)).await,
-        Ok(Ok(()))
-    );
-    if !close_ok {
-        lease.mark_unhealthy();
-    }
+    close_handle_checked(&lease, &handle, CLOSE_HANDLE_OK_TIMEOUT).await;
 
     if cancel.is_cancelled() {
         return Err(TransferFailure::cancelled().into());
@@ -1870,7 +2230,40 @@ async fn download_small_file_fast(
     if let Some(sink) = progress {
         sink.add_bytes(actual_total);
     }
-    Ok((actual_total, None))
+    Ok(SmallFileStep::Done(actual_total))
+}
+
+async fn cleanup_large_part_best_effort(
+    direction: TransferDirection,
+    pool: &TransferPool,
+    task_id: &str,
+    remote_path: &str,
+    local_path: &Path,
+    had_progress: bool,
+) {
+    let tag = part_tag(task_id, remote_path, 0);
+    match direction {
+        TransferDirection::Upload => {
+            if !had_progress {
+                return;
+            }
+            let part_path = remote_part_path(remote_path, &tag);
+            let (_tx, no_cancel) = tokio::sync::watch::channel(false);
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                let Ok(lease) = pool.acquire_channel(TransferLane::Upload, &no_cancel).await else {
+                    return;
+                };
+                let _ = lease.sftp.remove(&part_path).await;
+            })
+            .await;
+        }
+        TransferDirection::Download => {
+            let part_path = local_part_path(local_path, &tag);
+            let meta_path = part_meta_path(&part_path);
+            let _ = retry_local_file_change(|| tokio::fs::remove_file(&meta_path)).await;
+            let _ = retry_local_file_change(|| tokio::fs::remove_file(&part_path)).await;
+        }
+    }
 }
 
 async fn transfer_large_file_with_retry(
@@ -1882,15 +2275,35 @@ async fn transfer_large_file_with_retry(
     cancel: &CancellationToken,
     progress: Option<&Arc<ProgressSink>>,
 ) -> Result<(u64, TransferReport)> {
-    let mut resume = TransferResume::default();
+    let mut resume = {
+        let mut state = opts
+            .resume_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .pending_part_files
+            .insert(entry.remote_path.clone(), entry.local_path.clone());
+        state
+            .large_resumes
+            .get(&entry.remote_path)
+            .cloned()
+            .unwrap_or_default()
+    };
+    // 共享本文件在父目录 ProgressSink 中已计入的字节基线 (初值等于外层 prior_bytes 已计入的续传字节),
+    // 跨重试轮次及续传重置保持父子进度严格对齐.
+    let accounted_bytes = Arc::new(Mutex::new(resume.completed_bytes().min(entry.size)));
     let mut attempt = 0u32;
-    loop {
+    let res = loop {
         if cancel.is_cancelled() {
-            return Err(TransferFailure::cancelled().into());
+            break Err(TransferFailure::cancelled().into());
         }
-        let file_sink = make_forwarding_sink(entry.size, progress);
+        let file_sink = make_forwarding_sink_with_accounted(
+            entry.size,
+            Arc::clone(&accounted_bytes),
+            progress,
+        );
         let effective_overwrite = opts.effective_overwrite();
-        let res = match direction {
+        let attempt_res = match direction {
             TransferDirection::Upload => {
                 let mut req = UploadRequest::new(
                     &entry.local_path,
@@ -1935,14 +2348,74 @@ async fn transfer_large_file_with_retry(
             }
         };
 
-        match res {
-            Ok(val) => return Ok(val),
-            Err(err) if is_transfer_cancelled(&err) || is_pool_stopped(&err) => return Err(err),
-            Err(err) if is_transfer_retryable(&err) && attempt < opts.item_max_retries => {
+        match attempt_res {
+            Ok(val) => break Ok(val),
+            Err(err)
+                if is_transfer_retryable(&err)
+                    && !is_channel_limit_error(&err)
+                    && attempt < opts.item_max_retries =>
+            {
                 attempt += 1;
-                sleep_or_cancel(Duration::from_millis(200 * u64::from(attempt)), cancel).await?;
+                if let Err(cancel_err) =
+                    sleep_or_cancel(Duration::from_millis(200 * u64::from(attempt)), cancel).await
+                {
+                    break Err(cancel_err);
+                }
             }
-            Err(err) => return Err(err),
+            Err(err) => break Err(err),
+        }
+    };
+
+    match res {
+        Ok(val) => {
+            let mut state = opts
+                .resume_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.large_resumes.remove(&entry.remote_path);
+            state.pending_part_files.remove(&entry.remote_path);
+            Ok(val)
+        }
+        Err(err)
+            if is_pool_retired(&err)
+                || (is_transfer_retryable(&err) && !is_channel_limit_error(&err)) =>
+        {
+            // 可续传断线或连接池优雅退役: 保留断点与临时文件, 供外层重连后继续传输或终态退出时兜底清理.
+            let mut state = opts
+                .resume_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state
+                .large_resumes
+                .insert(entry.remote_path.clone(), resume);
+            state
+                .pending_part_files
+                .insert(entry.remote_path.clone(), entry.local_path.clone());
+            Err(err)
+        }
+        Err(err) => {
+            // 终态取消、强制关闭或不可重试失败: 清理本文件历次尝试保留的 .hipssh-part 与 .meta (提交结果未知除外).
+            let had_progress = resume.has_progress();
+            {
+                let mut state = opts
+                    .resume_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.large_resumes.remove(&entry.remote_path);
+                state.pending_part_files.remove(&entry.remote_path);
+            }
+            if !is_transfer_commit_uncertain(&err) {
+                cleanup_large_part_best_effort(
+                    direction,
+                    pool,
+                    &opts.task_id,
+                    &entry.remote_path,
+                    &entry.local_path,
+                    had_progress,
+                )
+                .await;
+            }
+            Err(err)
         }
     }
 }
@@ -1951,21 +2424,38 @@ async fn transfer_large_file_with_retry(
 // 7. 内部工具函数
 // ============================================================================
 
+#[cfg(test)]
 fn make_forwarding_sink(total: u64, parent: Option<&Arc<ProgressSink>>) -> Arc<ProgressSink> {
+    make_forwarding_sink_with_accounted(total, Arc::new(Mutex::new(0u64)), parent)
+}
+
+fn make_forwarding_sink_with_accounted(
+    total: u64,
+    accounted: Arc<Mutex<u64>>,
+    parent: Option<&Arc<ProgressSink>>,
+) -> Arc<ProgressSink> {
     let Some(parent_sink) = parent else {
         return Arc::new(ProgressSink::noop(total));
     };
     let parent_clone = Arc::clone(parent_sink);
-    let last_actual = Arc::new(Mutex::new(0u64));
     Arc::new(ProgressSink::new(
         total,
         Arc::new(move |u| {
-            let mut prev = last_actual
+            let mut prev = accounted
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !u.is_data {
-                // 续传起点同步或重置通知 (`set_resume_offset`): 仅对齐基线, 绝不重复累加父目录进度与测速.
-                *prev = u.actual_bytes;
+                // 续传起点同步或重置通知 (`set_resume_offset`):
+                // - 新起点 >= 已计入基线: 仅对齐基线, 绝不重复累加父目录进度与测速;
+                // - 新起点 < 已计入基线 (如尾块校验失败/缺失 mtime/门控 3 回退重置):
+                //   从父目录进度中精确扣回差额, 防止后续重传重复累加导致超额或提前卡在 99%.
+                if u.actual_bytes < *prev {
+                    let rewind = *prev - u.actual_bytes;
+                    *prev = u.actual_bytes;
+                    parent_clone.rewind_bytes(rewind);
+                } else {
+                    *prev = u.actual_bytes;
+                }
                 return;
             }
             if u.actual_bytes > *prev {
@@ -2028,8 +2518,15 @@ async fn timed_sftp<T>(
     }
 }
 
-async fn close_handle_silent(sftp: &dyn SftpClient, handle: &SftpHandle) {
-    let _ = tokio::time::timeout(CLOSE_HANDLE_ERR_TIMEOUT, sftp.close_handle(handle)).await;
+async fn close_handle_checked(lease: &ChannelLease, handle: &SftpHandle, timeout: Duration) -> bool {
+    let closed = matches!(
+        tokio::time::timeout(timeout, lease.sftp.close_handle(handle)).await,
+        Ok(Ok(()))
+    );
+    if !closed {
+        lease.mark_unhealthy();
+    }
+    closed
 }
 
 async fn sleep_or_cancel(delay: Duration, cancel: &CancellationToken) -> Result<()> {
@@ -3075,5 +3572,1039 @@ mod tests {
             "取消响应应迅速, 实际 {:?}",
             started.elapsed()
         );
+    }
+
+    /// 通用可编程测试 SFTP 包装器: 支持按回调拦截 open/read/write/readdir/posix_rename 并追踪字节与计数.
+    struct HookedDirSftp {
+        inner: Arc<MockSftp>,
+        opened_writes: Option<Arc<Mutex<Vec<String>>>>,
+        bytes_written: Option<Arc<AtomicU64>>,
+        fail_write_from_offset: Option<(u64, Arc<Mutex<Option<TransferPool>>>)>,
+        fail_read_from_offset: Option<(u64, Arc<Mutex<Option<TransferPool>>>)>,
+        retire_after_renames: Option<(Arc<AtomicUsize>, usize, Arc<Mutex<Option<TransferPool>>>)>,
+        drop_all_after_renames: Option<(Arc<AtomicUsize>, usize)>,
+        slow_rename: Option<(Duration, Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>)>,
+        fail_rename_closed: Option<Arc<AtomicUsize>>,
+        cancel_on_open_contains: Option<(String, CancellationToken)>,
+        serialized_readdir: Option<(Arc<tokio::sync::Mutex<()>>, Arc<Mutex<Duration>>)>,
+    }
+
+    impl HookedDirSftp {
+        fn wrap(inner: Arc<MockSftp>) -> Self {
+            Self {
+                inner,
+                opened_writes: None,
+                bytes_written: None,
+                fail_write_from_offset: None,
+                fail_read_from_offset: None,
+                retire_after_renames: None,
+                drop_all_after_renames: None,
+                slow_rename: None,
+                fail_rename_closed: None,
+                cancel_on_open_contains: None,
+                serialized_readdir: None,
+            }
+        }
+
+        fn is_network_dropped(&self) -> bool {
+            self.drop_all_after_renames
+                .as_ref()
+                .is_some_and(|(count, limit)| count.load(Ordering::Acquire) >= *limit)
+        }
+    }
+
+    impl SftpClient for HookedDirSftp {
+        fn limits(&self) -> SftpLimits {
+            self.inner.limits()
+        }
+        fn has_posix_rename(&self) -> bool {
+            self.inner.has_posix_rename()
+        }
+        fn open<'a>(
+            &'a self,
+            path: &'a str,
+            flags: SftpOpenFlags,
+            attrs: SftpAttrs,
+        ) -> super::super::sftp::SftpFuture<'a, SftpHandle> {
+            if let Some((needle, token)) = &self.cancel_on_open_contains
+                && path.contains(needle)
+            {
+                token.cancel();
+            }
+            if self.is_network_dropped() {
+                return Box::pin(async { Err(SftpError::Closed) });
+            }
+            if flags.contains(SftpOpenFlags::WRITE)
+                && let Some(log) = &self.opened_writes
+            {
+                log.lock().unwrap().push(path.to_owned());
+            }
+            self.inner.open(path, flags, attrs)
+        }
+        fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.close_handle(handle)
+        }
+        fn read<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> super::super::sftp::SftpFuture<'a, Bytes> {
+            if let Some((cutoff, pool_slot)) = &self.fail_read_from_offset
+                && offset >= *cutoff
+            {
+                let pool_slot = Arc::clone(pool_slot);
+                return Box::pin(async move {
+                    // 短暂让出时间确保低偏移分片完成本地批量落盘与断点记录, 再模拟断连与连接池退役.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    if let Some(pool) = pool_slot.lock().unwrap().as_ref() {
+                        pool.retire_graceful();
+                    }
+                    Err(SftpError::Closed)
+                });
+            }
+            self.inner.read(handle, offset, len)
+        }
+        fn write<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+            offset: u64,
+            data: Bytes,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            if self.is_network_dropped() {
+                return Box::pin(async { Err(SftpError::Closed) });
+            }
+            if let Some((cutoff, pool_slot)) = &self.fail_write_from_offset
+                && offset >= *cutoff
+            {
+                if let Some(pool) = pool_slot.lock().unwrap().as_ref() {
+                    pool.retire_graceful();
+                }
+                return Box::pin(async { Err(SftpError::Closed) });
+            }
+            let len = data.len() as u64;
+            let counter = self.bytes_written.clone();
+            let fut = self.inner.write(handle, offset, data);
+            Box::pin(async move {
+                fut.await?;
+                if let Some(c) = counter {
+                    c.fetch_add(len, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        }
+        fn stat<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+            self.inner.stat(path)
+        }
+        fn lstat<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+            if self.is_network_dropped() {
+                return Box::pin(async { Err(SftpError::Closed) });
+            }
+            self.inner.lstat(path)
+        }
+        fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+            self.inner.fstat(handle)
+        }
+        fn setstat<'a>(
+            &'a self,
+            path: &'a str,
+            attrs: SftpAttrs,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.setstat(path, attrs)
+        }
+        fn fsetstat<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+            attrs: SftpAttrs,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.fsetstat(handle, attrs)
+        }
+        fn opendir<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, SftpHandle> {
+            self.inner.opendir(path)
+        }
+        fn readdir<'a>(
+            &'a self,
+            handle: &'a SftpHandle,
+        ) -> super::super::sftp::SftpFuture<'a, Vec<SftpDirEntry>> {
+            if let Some((gate, delay_slot)) = &self.serialized_readdir {
+                let inner = Arc::clone(&self.inner);
+                let h = handle.clone();
+                let gate = Arc::clone(gate);
+                let delay_slot = Arc::clone(delay_slot);
+                return Box::pin(async move {
+                    let _guard = gate.lock().await;
+                    let delay = *delay_slot.lock().unwrap();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    inner.readdir(&h).await
+                });
+            }
+            self.inner.readdir(handle)
+        }
+        fn mkdir<'a>(
+            &'a self,
+            path: &'a str,
+            attrs: SftpAttrs,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.mkdir(path, attrs)
+        }
+        fn rmdir<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.rmdir(path)
+        }
+        fn remove<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.remove(path)
+        }
+        fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.rename(old_path, new_path)
+        }
+        fn posix_rename<'a>(
+            &'a self,
+            old_path: &'a str,
+            new_path: &'a str,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            if let Some(calls) = &self.fail_rename_closed {
+                calls.fetch_add(1, Ordering::AcqRel);
+                return Box::pin(async { Err(SftpError::Closed) });
+            }
+            let slow = self.slow_rename.clone();
+            let retire = self.retire_after_renames.clone();
+            let drop_after = self.drop_all_after_renames.clone();
+            let inner = Arc::clone(&self.inner);
+            let old = old_path.to_owned();
+            let new = new_path.to_owned();
+            Box::pin(async move {
+                if let Some((delay, notify_slot)) = slow {
+                    if let Some(tx) = notify_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                inner.posix_rename(&old, &new).await?;
+                if let Some((counter, limit, pool_slot)) = retire {
+                    let seen = counter.fetch_add(1, Ordering::AcqRel) + 1;
+                    if seen >= limit
+                        && let Some(pool) = pool_slot.lock().unwrap().as_ref()
+                    {
+                        pool.retire_graceful();
+                    }
+                }
+                if let Some((counter, _)) = drop_after {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            })
+        }
+        fn realpath<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, String> {
+            self.inner.realpath(path)
+        }
+        fn readlink<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, String> {
+            self.inner.readlink(path)
+        }
+        fn symlink<'a>(
+            &'a self,
+            link_path: &'a str,
+            target_path: &'a str,
+        ) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.symlink(link_path, target_path)
+        }
+        fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+        fn abort(&self) {
+            self.inner.abort()
+        }
+        fn close<'a>(&'a self) -> super::super::sftp::SftpFuture<'a, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_directory_upload_reconnect_resumes_completed_and_large_files() {
+        let tmp = TempDirGuard(unique_temp_dir("p2-resume"));
+
+        // 场景 A: 小文件批中途连接池优雅退役 -> 切换新池复用同一 opts 后跳过已完成文件, 零重复上传.
+        {
+            let src = tmp.0.join("small-src");
+            std::fs::create_dir_all(&src).unwrap();
+            for i in 0..4 {
+                std::fs::write(src.join(format!("s{i}.txt")), format!("small-{i}")).unwrap();
+            }
+
+            let fs = MockFs::shared();
+            fs.lock().unwrap().mkdir_all("/resume-small");
+            let rename_cnt = Arc::new(AtomicUsize::new(0));
+            let pool_slot: Arc<Mutex<Option<TransferPool>>> = Arc::new(Mutex::new(None));
+            let fs1 = fs.clone();
+            let rename_cnt1 = Arc::clone(&rename_cnt);
+            let pool_slot1 = Arc::clone(&pool_slot);
+            let factory1: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs1.clone(),
+                    openssh_cfg(),
+                )));
+                h.retire_after_renames = Some((
+                    Arc::clone(&rename_cnt1),
+                    2,
+                    Arc::clone(&pool_slot1),
+                ));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool1 = fast_pool(Arc::new(TestDirDialer::with_factory(factory1)), 2);
+            *pool_slot.lock().unwrap() = Some(pool1.clone());
+
+            let registry = PartOwnerRegistry::new();
+            let mut opts = DirectoryTransferOptions::new("p2-sm", "s1", false);
+            opts.small_file_concurrency = 1;
+
+            let err = run_directory_upload(
+                &pool1,
+                &registry,
+                &src,
+                "/resume-small/src",
+                &opts,
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .expect_err("池退役应中止第一轮上传并交由外层切换新会话");
+            assert!(is_pool_retired(&err));
+            assert_eq!(opts.resume_state.lock().unwrap().completed_files.len(), 2);
+
+            // 新会话连接池继续执行: 只能打开尚未完成的 2 个文件.
+            let opened_pool2 = Arc::new(Mutex::new(Vec::<String>::new()));
+            let opened_pool2_c = Arc::clone(&opened_pool2);
+            let fs2 = fs.clone();
+            let factory2: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs2.clone(),
+                    openssh_cfg(),
+                )));
+                h.opened_writes = Some(Arc::clone(&opened_pool2_c));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool2 = fast_pool(Arc::new(TestDirDialer::with_factory(factory2)), 2);
+            let sink = Arc::new(ProgressSink::noop(0));
+            let out = run_directory_upload(
+                &pool2,
+                &registry,
+                &src,
+                "/resume-small/src",
+                &opts,
+                CancellationToken::new(),
+                Some(Arc::clone(&sink)),
+                None,
+            )
+            .await
+            .expect("复用同一 resume_state 的重连续传应平滑完成");
+            assert!(!out.has_failures());
+            assert_eq!(out.files_total, 4);
+            assert_eq!(out.files_completed, 4);
+            assert!(sink.is_committed());
+            assert_eq!(
+                opened_pool2.lock().unwrap().len(),
+                2,
+                "已完成的小文件不得在重连后被重复上传: {:?}",
+                opened_pool2.lock().unwrap()
+            );
+            let g = fs.lock().unwrap();
+            for i in 0..4 {
+                assert_eq!(
+                    g.read_file(&format!("/resume-small/src/s{i}.txt")),
+                    Some(format!("small-{i}").into_bytes())
+                );
+            }
+            assert_eq!(g.open_handle_count(), 0);
+        }
+
+        // 场景 B: 大文件上传中途退役 -> 保留 TransferResume 断点, 新池从断点续传且不重传已完成小文件.
+        {
+            let src = tmp.0.join("big-src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("tiny.txt"), b"tiny-ok").unwrap();
+            let big_payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+            std::fs::write(src.join("big.bin"), &big_payload).unwrap();
+
+            let fs = MockFs::shared();
+            fs.lock().unwrap().mkdir_all("/resume-big");
+            let pool_slot: Arc<Mutex<Option<TransferPool>>> = Arc::new(Mutex::new(None));
+            let fs1 = fs.clone();
+            let pool_slot1 = Arc::clone(&pool_slot);
+            let factory1: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs1.clone(),
+                    openssh_cfg(),
+                )));
+                h.fail_write_from_offset = Some((261_632, Arc::clone(&pool_slot1)));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool1 = fast_pool(Arc::new(TestDirDialer::with_factory(factory1)), 1);
+            *pool_slot.lock().unwrap() = Some(pool1.clone());
+
+            let registry = PartOwnerRegistry::new();
+            let mut opts = DirectoryTransferOptions::new("p2-big", "s1", true);
+            opts.small_file_threshold = 64 * 1024;
+
+            let err = run_directory_upload(
+                &pool1,
+                &registry,
+                &src,
+                "/resume-big/src",
+                &opts,
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .expect_err("大文件写入中途触发连接池退役应向上冒泡");
+            assert!(is_pool_retired(&err));
+            {
+                let st = opts.resume_state.lock().unwrap();
+                assert!(st.completed_files.contains_key("/resume-big/src/tiny.txt"));
+                let saved = st
+                    .large_resumes
+                    .get("/resume-big/src/big.bin")
+                    .expect("大文件断点必须保留在 DirectoryTransferState");
+                assert!(saved.completed_bytes() > 0 && saved.completed_bytes() < big_payload.len() as u64);
+            }
+
+            let written_pool2 = Arc::new(AtomicU64::new(0));
+            let opened_pool2 = Arc::new(Mutex::new(Vec::<String>::new()));
+            let written_pool2_c = Arc::clone(&written_pool2);
+            let opened_pool2_c = Arc::clone(&opened_pool2);
+            let fs2 = fs.clone();
+            let factory2: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs2.clone(),
+                    openssh_cfg(),
+                )));
+                h.bytes_written = Some(Arc::clone(&written_pool2_c));
+                h.opened_writes = Some(Arc::clone(&opened_pool2_c));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool2 = fast_pool(Arc::new(TestDirDialer::with_factory(factory2)), 1);
+
+            let out = run_directory_upload(
+                &pool2,
+                &registry,
+                &src,
+                "/resume-big/src",
+                &opts,
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("大文件重连后应基于保存的 TransferResume 续传完成");
+            assert!(!out.has_failures());
+            assert_eq!(out.files_completed, 2);
+            assert!(
+                written_pool2.load(Ordering::Acquire) < big_payload.len() as u64,
+                "大文件应从断点续传而非从 0 重传, 实际二轮写入 {} B",
+                written_pool2.load(Ordering::Acquire)
+            );
+            assert!(
+                opened_pool2.lock().unwrap().iter().all(|p| !p.contains("tiny.txt")),
+                "已完成小文件不应再次打开写入"
+            );
+            let g = fs.lock().unwrap();
+            assert_eq!(g.read_file("/resume-big/src/big.bin"), Some(big_payload));
+            assert_eq!(g.open_handle_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_directory_upload_escalates_persistent_network_drop() {
+        let tmp = TempDirGuard(unique_temp_dir("p2-drop"));
+        let src = tmp.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..4 {
+            std::fs::write(src.join(format!("f{i}.txt")), format!("payload-{i}")).unwrap();
+        }
+
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/drop-test");
+        let done_renames = Arc::new(AtomicUsize::new(0));
+        let done_renames_c = Arc::clone(&done_renames);
+        let fs_f = fs.clone();
+        let factory: DirSftpFactory = Arc::new(move |_, _| {
+            let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                openssh_cfg(),
+            )));
+            h.drop_all_after_renames = Some((Arc::clone(&done_renames_c), 1));
+            Arc::new(h) as Arc<dyn SftpClient>
+        });
+        let pool = fast_pool(Arc::new(TestDirDialer::with_factory(factory)), 2);
+        let registry = PartOwnerRegistry::new();
+        let mut opts = DirectoryTransferOptions::new("p2-drop", "s1", true);
+        opts.small_file_concurrency = 1;
+        opts.item_max_retries = 1;
+
+        let err = run_directory_upload(
+            &pool,
+            &registry,
+            &src,
+            "/drop-test/src",
+            &opts,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("持续断网必须向上冒泡可重试错误, 不得将剩余文件全数误标为终态失败");
+        assert!(is_transfer_retryable(&err));
+        let st = opts.resume_state.lock().unwrap();
+        assert_eq!(st.completed_files.len(), 1);
+        assert!(st.failed_files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p2_small_upload_commit_non_cancellable_and_uncertain_mapping() {
+        let tmp = TempDirGuard(unique_temp_dir("p2-commit"));
+        let src = tmp.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("only.txt"), b"commit-safe").unwrap();
+
+        // A) rename 发出后收到 cancel: upload_small_file_fast 不得中途取消, 必须等不可逆提交完成并返回 Done.
+        {
+            let fs = MockFs::shared();
+            fs.lock().unwrap().mkdir_all("/commit-ok/src");
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let started_slot = Arc::new(Mutex::new(Some(started_tx)));
+            let fs_f = fs.clone();
+            let started_slot_f = Arc::clone(&started_slot);
+            let factory: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs_f.clone(),
+                    openssh_cfg(),
+                )));
+                h.slow_rename = Some((Duration::from_millis(80), Arc::clone(&started_slot_f)));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool = fast_pool(Arc::new(TestDirDialer::with_factory(factory)), 1);
+            let registry = PartOwnerRegistry::new();
+            let opts = DirectoryTransferOptions::new("p2-cm1", "s1", true);
+            let entry = DirectoryFileEntry {
+                local_path: src.join("only.txt"),
+                remote_path: "/commit-ok/src/only.txt".to_owned(),
+                relative_path: "only.txt".to_owned(),
+                size: 11,
+            };
+
+            let cancel = CancellationToken::new();
+            let trigger = cancel.clone();
+            tokio::spawn(async move {
+                let _ = started_rx.await;
+                trigger.cancel();
+            });
+
+            let step = upload_small_file_fast(&pool, &registry, &entry, &opts, &cancel, None)
+                .await
+                .expect("rename 已发出后收到的取消不得谎报取消");
+            assert!(matches!(step, SmallFileStep::Done(11)));
+            assert_eq!(
+                fs.lock().unwrap().read_file("/commit-ok/src/only.txt"),
+                Some(b"commit-safe".to_vec())
+            );
+        }
+
+        // B) rename 阶段连接断开 -> 映射为 CommitUncertainError (不可自动重试), 仅尝试 1 次且保留 .part 现场.
+        {
+            let fs = MockFs::shared();
+            fs.lock().unwrap().mkdir_all("/commit-uncertain");
+            let rename_calls = Arc::new(AtomicUsize::new(0));
+            let rename_calls_f = Arc::clone(&rename_calls);
+            let fs_f = fs.clone();
+            let factory: DirSftpFactory = Arc::new(move |_, _| {
+                let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                    fs_f.clone(),
+                    openssh_cfg(),
+                )));
+                h.fail_rename_closed = Some(Arc::clone(&rename_calls_f));
+                Arc::new(h) as Arc<dyn SftpClient>
+            });
+            let pool = fast_pool(Arc::new(TestDirDialer::with_factory(factory)), 1);
+            let registry = PartOwnerRegistry::new();
+            let opts = DirectoryTransferOptions::new("p2-cm2", "s1", true);
+
+            let out = run_directory_upload(
+                &pool,
+                &registry,
+                &src,
+                "/commit-uncertain/src",
+                &opts,
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .expect("提交不确定错误应隔离为单文件失败而非盲目重试或误导重连");
+            assert_eq!(rename_calls.load(Ordering::Acquire), 1);
+            assert_eq!(out.files_failed, 1);
+            assert!(
+                out.failed_items[0]
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("无法确认提交结果")
+            );
+            let tag = part_tag(&opts.task_id, "/commit-uncertain/src/only.txt", 0);
+            let part = remote_part_path("/commit-uncertain/src/only.txt", &tag);
+            assert!(
+                fs.lock().unwrap().read_file(&part).is_some(),
+                "提交不确定时应保留远端 .hipssh-part 供核对"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_read_remote_dir_entries_per_page_timeout_and_pipelining() {
+        let fs = MockFs::shared();
+        {
+            let mut g = fs.lock().unwrap();
+            for i in 0..10 {
+                g.put_file(&format!("/paged/item-{i:02}.txt"), b"x".to_vec());
+            }
+        }
+        let mut cfg = openssh_cfg();
+        cfg.readdir_page_size = 2; // 10 项分 5 页 + EOF
+        let delay_slot = Arc::new(Mutex::new(Duration::from_millis(35)));
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let mut wrapped = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(fs.clone(), cfg)));
+        wrapped.serialized_readdir = Some((Arc::clone(&gate), Arc::clone(&delay_slot)));
+        let sftp: Arc<dyn SftpClient> = Arc::new(wrapped);
+
+        // 总耗时约 5 * 35ms = 175ms > 110ms 单页超时, 按页计时必须完整读出全部 10 项并干净关闭句柄.
+        let (res, closed) = read_remote_dir_entries_with_timeout(
+            &sftp,
+            "/paged",
+            Duration::from_millis(110),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(closed);
+        let entries = res.expect("单页未超时时多页大目录不应误报总超时");
+        assert_eq!(entries.len(), 10);
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+
+        // 单页耗时 180ms > 80ms 单页超时: 应触发可重试超时错误且仍关闭远端目录句柄.
+        *delay_slot.lock().unwrap() = Duration::from_millis(180);
+        let (res_timeout, closed_timeout) = read_remote_dir_entries_with_timeout(
+            &sftp,
+            "/paged",
+            Duration::from_millis(80),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(closed_timeout);
+        let err = res_timeout.expect_err("单页卡死超过页超时必须报错");
+        assert!(is_transfer_retryable(&err));
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn p2_directory_large_download_terminal_cancel_cleans_kept_part_and_meta() {
+        let tmp = TempDirGuard(unique_temp_dir("p2-dl-clean"));
+        let dst = tmp.0.join("dst");
+        let fs = MockFs::shared();
+        // 使用 2 MiB 文件并在 768 KiB 处触发断连退役, 确保前 512 KiB 写盘批次先落地生成 .hipssh-part 与 .meta.
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 199) as u8).collect();
+        fs.lock().unwrap().put_file("/dl-clean/big.bin", payload);
+
+        // 第一轮: 下载大文件中途退役连接池, 验证本地保留 .hipssh-part 与 .meta 供续传.
+        let pool_slot: Arc<Mutex<Option<TransferPool>>> = Arc::new(Mutex::new(None));
+        let fs1 = fs.clone();
+        let pool_slot1 = Arc::clone(&pool_slot);
+        let factory1: DirSftpFactory = Arc::new(move |_, _| {
+            let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                fs1.clone(),
+                openssh_cfg(),
+            )));
+            h.fail_read_from_offset = Some((768 * 1024, Arc::clone(&pool_slot1)));
+            Arc::new(h) as Arc<dyn SftpClient>
+        });
+        let pool1 = fast_pool(Arc::new(TestDirDialer::with_factory(factory1)), 1);
+        *pool_slot.lock().unwrap() = Some(pool1.clone());
+
+        let registry = PartOwnerRegistry::new();
+        let mut opts = DirectoryTransferOptions::new("p2-dlc", "s1", true);
+        opts.small_file_threshold = 64 * 1024;
+
+        let err = run_directory_download(
+            &pool1,
+            &registry,
+            "/dl-clean",
+            &dst,
+            &opts,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("连接池退役应中止首轮大文件下载");
+        assert!(is_pool_retired(&err));
+
+        let local_final = dst.join("big.bin");
+        let tag = part_tag(&opts.task_id, "/dl-clean/big.bin", 0);
+        let part_path = local_part_path(&local_final, &tag);
+        let meta_path = part_meta_path(&part_path);
+        assert!(part_path.exists(), "退役续传中断时应保留 .hipssh-part");
+        assert!(meta_path.exists(), "退役续传中断时应保留 .meta");
+        assert!(
+            opts.resume_state
+                .lock()
+                .unwrap()
+                .pending_part_files
+                .contains_key("/dl-clean/big.bin")
+        );
+
+        // 第二轮: 在进入大文件打开阶段触发终态取消, 必须彻底清理首轮遗留的 .hipssh-part 与 .meta.
+        let cancel2 = CancellationToken::new();
+        let cancel2_hook = cancel2.clone();
+        let fs2 = fs.clone();
+        let factory2: DirSftpFactory = Arc::new(move |_, _| {
+            let mut h = HookedDirSftp::wrap(Arc::new(MockSftp::with_config(
+                fs2.clone(),
+                openssh_cfg(),
+            )));
+            h.cancel_on_open_contains = Some(("big.bin".to_owned(), cancel2_hook.clone()));
+            Arc::new(h) as Arc<dyn SftpClient>
+        });
+        let pool2 = fast_pool(Arc::new(TestDirDialer::with_factory(factory2)), 1);
+
+        let err2 = run_directory_download(
+            &pool2,
+            &registry,
+            "/dl-clean",
+            &dst,
+            &opts,
+            cancel2,
+            None,
+            None,
+        )
+        .await
+        .expect_err("取消大文件下载应返回 Cancelled");
+        assert!(is_transfer_cancelled(&err2));
+        assert!(!part_path.exists(), "终态取消后不得遗留本地 .hipssh-part");
+        assert!(!meta_path.exists(), "终态取消后不得遗留本地 .meta");
+        assert!(opts.resume_state.lock().unwrap().pending_part_files.is_empty());
+    }
+
+    #[test]
+    fn forwarding_sink_rewinds_parent_progress_on_resume_reset_without_overshoot() {
+        // 1) 目录续传预计 prior_bytes = 4_000 后, 单文件因尾块失配/缺 mtime 重置为 0,
+        //    父进度必须先扣回 4_000, 再重传 10_000 后精准收口于 10_000 (绝不超额至 14_000).
+        let parent = Arc::new(ProgressSink::noop(10_000));
+        parent.set_resume_offset(4_000);
+        let accounted = Arc::new(Mutex::new(4_000u64));
+        let child = make_forwarding_sink_with_accounted(10_000, Arc::clone(&accounted), Some(&parent));
+
+        child.set_resume_offset(0);
+        assert_eq!(parent.done_bytes(), 0, "续传重置为 0 时父目录进度应扣回预计续传字节");
+
+        child.add_bytes(10_000);
+        child.flush_now();
+        assert_eq!(parent.done_bytes(), 10_000);
+
+        // 2) 中途门控 3 回退重置 + 重试轮次基线低于上一轮上报字节, 均须精准扣回无超额.
+        let parent2 = Arc::new(ProgressSink::noop(10_000));
+        let accounted2 = Arc::new(Mutex::new(0u64));
+        let attempt1 =
+            make_forwarding_sink_with_accounted(10_000, Arc::clone(&accounted2), Some(&parent2));
+        attempt1.add_bytes(3_500);
+        attempt1.flush_now();
+        assert_eq!(parent2.done_bytes(), 3_500);
+
+        // 门控 3 FallbackReset 回退至 0.
+        attempt1.set_resume_offset(0);
+        assert_eq!(parent2.done_bytes(), 0);
+        attempt1.add_bytes(4_500);
+        attempt1.flush_now();
+        assert_eq!(parent2.done_bytes(), 4_500);
+
+        // 模拟重试轮次仅有 3_000 已落入连续断点: 共享 accounted2 自动扣回多报的 1_500.
+        let attempt2 =
+            make_forwarding_sink_with_accounted(10_000, Arc::clone(&accounted2), Some(&parent2));
+        attempt2.set_resume_offset(3_000);
+        assert_eq!(parent2.done_bytes(), 3_000);
+        attempt2.add_bytes(7_000);
+        attempt2.flush_now();
+        assert_eq!(parent2.done_bytes(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn fallback_primary_small_file_upload_caps_concurrency_reuses_channel_and_bounds_inflight() {
+        struct WritePaceSftp {
+            inner: Arc<MockSftp>,
+            write_delay: Duration,
+            cur_writes: Arc<AtomicUsize>,
+            peak_writes: Arc<AtomicUsize>,
+            cur_bytes: Arc<AtomicUsize>,
+            peak_bytes: Arc<AtomicUsize>,
+        }
+
+        impl SftpClient for WritePaceSftp {
+            fn limits(&self) -> SftpLimits {
+                self.inner.limits()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn open<'a>(
+                &'a self,
+                path: &'a str,
+                flags: SftpOpenFlags,
+                attrs: SftpAttrs,
+            ) -> super::super::sftp::SftpFuture<'a, SftpHandle> {
+                self.inner.open(path, flags, attrs)
+            }
+            fn close_handle<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.close_handle(handle)
+            }
+            fn read<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> super::super::sftp::SftpFuture<'a, Bytes> {
+                self.inner.read(handle, offset, len)
+            }
+            fn write<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                data: Bytes,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                let len = data.len();
+                let inner = Arc::clone(&self.inner);
+                let delay = self.write_delay;
+                let cur_w = Arc::clone(&self.cur_writes);
+                let peak_w = Arc::clone(&self.peak_writes);
+                let cur_b = Arc::clone(&self.cur_bytes);
+                let peak_b = Arc::clone(&self.peak_bytes);
+                let handle = handle.clone();
+                Box::pin(async move {
+                    let w = cur_w.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_w.fetch_max(w, Ordering::AcqRel);
+                    let b = cur_b.fetch_add(len, Ordering::AcqRel) + len;
+                    peak_b.fetch_max(b, Ordering::AcqRel);
+                    tokio::time::sleep(delay).await;
+                    let res = inner.write(&handle, offset, data).await;
+                    cur_w.fetch_sub(1, Ordering::AcqRel);
+                    cur_b.fetch_sub(len, Ordering::AcqRel);
+                    res
+                })
+            }
+            fn stat<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+                self.inner.stat(path)
+            }
+            fn lstat<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+                self.inner.lstat(path)
+            }
+            fn fstat<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+            ) -> super::super::sftp::SftpFuture<'a, SftpAttrs> {
+                self.inner.fstat(handle)
+            }
+            fn setstat<'a>(
+                &'a self,
+                path: &'a str,
+                attrs: SftpAttrs,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.setstat(path, attrs)
+            }
+            fn fsetstat<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                attrs: SftpAttrs,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.fsetstat(handle, attrs)
+            }
+            fn opendir<'a>(
+                &'a self,
+                path: &'a str,
+            ) -> super::super::sftp::SftpFuture<'a, SftpHandle> {
+                self.inner.opendir(path)
+            }
+            fn readdir<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+            ) -> super::super::sftp::SftpFuture<'a, Vec<SftpDirEntry>> {
+                self.inner.readdir(handle)
+            }
+            fn mkdir<'a>(
+                &'a self,
+                path: &'a str,
+                attrs: SftpAttrs,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.mkdir(path, attrs)
+            }
+            fn rmdir<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.rmdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(
+                &'a self,
+                old_path: &'a str,
+                new_path: &'a str,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.rename(old_path, new_path)
+            }
+            fn posix_rename<'a>(
+                &'a self,
+                old_path: &'a str,
+                new_path: &'a str,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.posix_rename(old_path, new_path)
+            }
+            fn realpath<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, String> {
+                self.inner.realpath(path)
+            }
+            fn readlink<'a>(&'a self, path: &'a str) -> super::super::sftp::SftpFuture<'a, String> {
+                self.inner.readlink(path)
+            }
+            fn symlink<'a>(
+                &'a self,
+                link_path: &'a str,
+                target_path: &'a str,
+            ) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.symlink(link_path, target_path)
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+            fn abort(&self) {
+                self.inner.abort()
+            }
+            fn close<'a>(&'a self) -> super::super::sftp::SftpFuture<'a, ()> {
+                self.inner.close()
+            }
+        }
+
+        struct FallbackOnlyDialer {
+            primary: Arc<TestDirLink>,
+        }
+
+        impl LinkDialer for FallbackOnlyDialer {
+            fn dial_transfer_link(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn PoolLinkHandle>, Error>> + Send + '_>>
+            {
+                Box::pin(async { Err(anyhow::anyhow!("dedicated links disabled")) })
+            }
+
+            fn can_dial_dedicated(&self) -> bool {
+                false
+            }
+
+            fn fallback_primary_link(&self) -> Option<Arc<dyn PoolLinkHandle>> {
+                Some(self.primary.clone() as Arc<dyn PoolLinkHandle>)
+            }
+        }
+
+        let tmp = TempDirGuard(unique_temp_dir("fb-small-pace"));
+        let src = tmp.0.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        for i in 0..4 {
+            std::fs::write(src.join(format!("small-{i}.bin")), &payload).unwrap();
+        }
+
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/remote");
+        let cur_writes = Arc::new(AtomicUsize::new(0));
+        let peak_writes = Arc::new(AtomicUsize::new(0));
+        let cur_bytes = Arc::new(AtomicUsize::new(0));
+        let peak_bytes = Arc::new(AtomicUsize::new(0));
+
+        let fs_c = fs.clone();
+        let cw = Arc::clone(&cur_writes);
+        let pw = Arc::clone(&peak_writes);
+        let cb = Arc::clone(&cur_bytes);
+        let pb = Arc::clone(&peak_bytes);
+        let factory: DirSftpFactory = Arc::new(move |_, _| {
+            Arc::new(WritePaceSftp {
+                inner: Arc::new(MockSftp::with_config(fs_c.clone(), openssh_cfg())),
+                write_delay: Duration::from_millis(8),
+                cur_writes: Arc::clone(&cw),
+                peak_writes: Arc::clone(&pw),
+                cur_bytes: Arc::clone(&cb),
+                peak_bytes: Arc::clone(&pb),
+            }) as Arc<dyn SftpClient>
+        });
+
+        let banner = "SSH-2.0-OpenSSH_9.6".to_owned();
+        let primary = Arc::new(TestDirLink {
+            meta: PoolLinkMeta {
+                link_id: 999,
+                via_proxy: false,
+                route_label: "直连",
+                remote_banner: banner.clone(),
+                supports_parallel_upload: supports_parallel_upload_banner(&banner),
+                write_stats: Arc::new(TransferWriteStats::new()),
+                max_channels: 8,
+            },
+            alive: AtomicBool::new(true),
+            open_seq: AtomicUsize::new(0),
+            factory,
+        });
+
+        let pool = fast_pool(
+            Arc::new(FallbackOnlyDialer {
+                primary: Arc::clone(&primary),
+            }),
+            5,
+        );
+        assert_eq!(pool.recommended_small_file_concurrency(6), 1);
+
+        let registry = PartOwnerRegistry::new();
+        let mut opts = DirectoryTransferOptions::new("fb-small-up", "s1", true);
+        opts.small_file_concurrency = 6;
+        opts.upload_inflight_semaphore = Some(Arc::new(Semaphore::new(2)));
+
+        let out = run_directory_upload(
+            &pool,
+            &registry,
+            &src,
+            "/remote/src",
+            &opts,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("主连接兜底目录上传应平滑成功");
+
+        assert_eq!(out.files_completed, 4);
+        assert_eq!(out.files_failed, 0);
+        assert_eq!(
+            primary.open_seq.load(Ordering::Acquire),
+            1,
+            "主连接兜底小文件上传并发收敛至 1 且复用单条 SFTP 通道, 不得出现 open_sftp 风暴"
+        );
+        assert!(
+            peak_bytes.load(Ordering::Acquire) <= 256 * 1024,
+            "主连接兜底单小文件在途写入字节不得超过 256 KiB 主连预算, 实际 {}",
+            peak_bytes.load(Ordering::Acquire)
+        );
+        assert_eq!(peak_writes.load(Ordering::Acquire), 1);
+        for i in 0..4 {
+            assert_eq!(
+                fs.lock()
+                    .unwrap()
+                    .read_file(&format!("/remote/src/small-{i}.bin")),
+                Some(payload.clone())
+            );
+        }
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+        assert!(primary.is_alive());
     }
 }

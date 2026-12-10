@@ -111,7 +111,7 @@ fn strip_windows_verbatim(text: &str) -> String {
     }
 }
 
-/// 规范化本地临时文件互斥注册键 (剥离 Windows `\\?\` 前缀、统一斜杠并在大小写不敏感平台上折叠小写).
+/// 规范化本地临时文件互斥注册键 (剥离 Windows `\\?\` 前缀、统一斜杠、macOS NFD 归一化并在大小写不敏感平台上折叠小写).
 pub fn normalize_local_part_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = if cfg!(windows) {
@@ -136,6 +136,10 @@ pub fn normalize_local_part_key(path: &Path) -> String {
     } else {
         segments.join("/")
     };
+    #[cfg(target_os = "macos")]
+    let normalized = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+        .normalize(&normalized)
+        .into_owned();
     let folded = if cfg!(any(windows, target_os = "macos")) {
         normalized.to_lowercase()
     } else {
@@ -697,15 +701,34 @@ impl TransferResumeMeta {
         Ok(meta)
     }
 
-    /// 原子落盘写入 `.meta` 文件 (先写同目录 `.tmp` 再改名替换, 防中途崩溃写坏断点文件).
+    /// 原子落盘写入 `.meta` 文件 (先写同目录 `.tmp` 再改名替换, Windows 含共享冲突重试).
     pub fn save_to_path(&self, meta_path: &Path) -> Result<()> {
         let json = self.to_json()?;
         let mut tmp_raw = meta_path.as_os_str().to_os_string();
         tmp_raw.push(".tmp");
         let tmp_path = PathBuf::from(tmp_raw);
-        std::fs::write(&tmp_path, json.as_bytes()).context("写入断点元数据临时文件失败")?;
-        if let Err(err) = std::fs::rename(&tmp_path, meta_path) {
-            let _ = std::fs::remove_file(&tmp_path);
+        retry_local_file_change_sync(|| std::fs::write(&tmp_path, json.as_bytes()))
+            .context("写入断点元数据临时文件失败")?;
+        if let Err(err) = retry_local_file_change_sync(|| std::fs::rename(&tmp_path, meta_path)) {
+            let _ = retry_local_file_change_sync(|| std::fs::remove_file(&tmp_path));
+            return Err(anyhow::Error::from(err).context("保存断点元数据失败"));
+        }
+        Ok(())
+    }
+
+    /// 异步原子落盘写入 `.meta` 文件 (通过 `tokio::fs` 卸载出异步工作线程, 并在 Windows 上重试共享冲突).
+    pub async fn save_to_path_async(&self, meta_path: &Path) -> Result<()> {
+        let json = self.to_json()?;
+        let mut tmp_raw = meta_path.as_os_str().to_os_string();
+        tmp_raw.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_raw);
+        retry_local_file_change(|| tokio::fs::write(&tmp_path, json.as_bytes()))
+            .await
+            .context("写入断点元数据临时文件失败")?;
+        if let Err(err) =
+            retry_local_file_change(|| tokio::fs::rename(&tmp_path, meta_path)).await
+        {
+            let _ = retry_local_file_change(|| tokio::fs::remove_file(&tmp_path)).await;
             return Err(anyhow::Error::from(err).context("保存断点元数据失败"));
         }
         Ok(())
@@ -750,6 +773,8 @@ pub struct TransferResume {
     pub completed: RangeSet,
     pub tail_offset: u64,
     pub tail_checksum_md5: Option<String>,
+    /// 本传输在同服务器身份下是否已通过并行上传门控 3 跨句柄实测 (避免续传时因远端已扩长至 total 被永久锁死单流).
+    pub parallel_upload_verified: bool,
 }
 
 impl TransferResume {
@@ -760,6 +785,7 @@ impl TransferResume {
             completed: RangeSet::new(),
             tail_offset: 0,
             tail_checksum_md5: None,
+            parallel_upload_verified: false,
         }
     }
 
@@ -770,6 +796,7 @@ impl TransferResume {
             completed: meta.completed,
             tail_offset: meta.tail_offset,
             tail_checksum_md5: meta.tail_checksum_md5,
+            parallel_upload_verified: false,
         }
     }
 
@@ -826,6 +853,7 @@ impl TransferResume {
         self.completed.clear();
         self.tail_offset = 0;
         self.tail_checksum_md5 = None;
+        self.parallel_upload_verified = false;
     }
 
     pub fn set_tail_checksum(&mut self, tail_offset: u64, tail_bytes: &[u8]) {
@@ -867,6 +895,11 @@ impl TransferResume {
     /// 将当前断点持久化到 `.hipssh-part.meta`.
     pub fn save_meta(&self, meta_path: &Path) -> Result<()> {
         self.to_meta().save_to_path(meta_path)
+    }
+
+    /// 异步将当前断点持久化到 `.hipssh-part.meta` (不阻塞 Tokio 工作线程).
+    pub async fn save_meta_async(&self, meta_path: &Path) -> Result<()> {
+        self.to_meta().save_to_path_async(meta_path).await
     }
 
     /// 尝试从磁盘 `.meta` 恢复断点: 仅当文件有效且匹配当前 `(total_size, source_mtime)` 时采用.
@@ -1139,6 +1172,52 @@ pub async fn verify_download_resume_tail(
 // 5. 统一原子提交 commit_upload 与 commit_download
 // ============================================================================
 
+/// 远端提交改名阶段连接异常/超时的结构化标记错误: 目标文件可能已就位也可能未提交, 严禁外层盲目自动重试.
+#[derive(Debug)]
+pub struct CommitUncertainError {
+    pub message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl CommitUncertainError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// 将底层原因包入独立的 `CommitUncertainError` 错误节点 (而非 `anyhow::ContextError`),
+    /// 确保即使再被外层 `.context(...)` 包装, `is_commit_uncertain` 仍可通过 `err.chain()` 稳定识别.
+    pub fn wrap(message: impl Into<String>, source: anyhow::Error) -> anyhow::Error {
+        let boxed: Box<dyn std::error::Error + Send + Sync + 'static> = source.into();
+        anyhow::Error::new(Self {
+            message: message.into(),
+            source: Some(boxed),
+        })
+    }
+}
+
+impl fmt::Display for CommitUncertainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommitUncertainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// 判断错误链中是否包含提交结果未知标记 (`CommitUncertainError`).
+pub fn is_commit_uncertain(err: &anyhow::Error) -> bool {
+    err.is::<CommitUncertainError>()
+        || err.chain().any(|cause| cause.is::<CommitUncertainError>())
+}
+
 /// 远端上传原子提交 (允许覆盖已有普通文件目标):
 /// 1. `stat(part_path)` 严格校验 `size == expected_size`, 杜绝截断或错长文件落地;
 /// 2. 改名前按需通过 `setstat` 恢复低 9 位权限 (服务端明确拒绝权限修改时静默忽略);
@@ -1204,9 +1283,12 @@ pub async fn commit_upload_with_options(
         Ok(Ok(())) => return Ok(()),
         Ok(Err(err)) => err,
         Err(timeout_err) => {
-            return Err(timeout_err.context(format!(
-                "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
-            )));
+            return Err(CommitUncertainError::wrap(
+                format!(
+                    "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
+                ),
+                timeout_err,
+            ));
         }
     };
 
@@ -1225,9 +1307,12 @@ pub async fn commit_upload_with_options(
     if err.is_definite() {
         return Err(anyhow::Error::from(err).context("远端目标已存在或无法改名"));
     }
-    Err(anyhow::Error::from(err).context(format!(
-        "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
-    )))
+    Err(CommitUncertainError::wrap(
+        format!(
+            "连接异常, 无法确认提交结果: 新文件可能已就位于 {final_path}, 也可能仍在 {part_path}, 请核对"
+        ),
+        anyhow::Error::from(err),
+    ))
 }
 
 async fn remote_path_present(sftp: &dyn SftpClient, path: &str) -> Option<bool> {
@@ -1252,9 +1337,12 @@ async fn backup_replace_remote(
 ) -> Result<()> {
     let backup_path = format!("{part_path}.old");
     let unknown_err = |err: anyhow::Error| {
-        err.context(format!(
-            "连接异常, 无法确认提交结果: 旧文件可能已改名为 {backup_path}, 新文件保留在 {part_path}, 请核对"
-        ))
+        CommitUncertainError::wrap(
+            format!(
+                "连接异常, 无法确认提交结果: 旧文件可能已改名为 {backup_path}, 新文件保留在 {part_path}, 请核对"
+            ),
+            err,
+        )
     };
 
     // 步骤 1: 旧目标移至备份名.
@@ -1286,9 +1374,12 @@ async fn backup_replace_remote(
             remote_path_present(sftp, final_path).await,
         ) {
             (Some(false), Some(true)) => {
-                return Err(base.context(format!(
-                    "无法确认提交结果: 新文件可能已就位于 {final_path}, 旧文件备份保留在 {backup_path}, 请核对后自行删除备份"
-                )));
+                return Err(CommitUncertainError::wrap(
+                    format!(
+                        "无法确认提交结果: 新文件可能已就位于 {final_path}, 旧文件备份保留在 {backup_path}, 请核对后自行删除备份"
+                    ),
+                    base,
+                ));
             }
             (_, Some(false)) => {
                 if let Err(restore_err) = rename_remote_timed(sftp, &backup_path, final_path).await
@@ -1306,6 +1397,26 @@ async fn backup_replace_remote(
     // 步骤 3: 尽力删除旧备份文件 (新文件已就位, 删备份失败不回滚成功结果).
     let _ = tokio::time::timeout(COMMIT_OP_TIMEOUT, sftp.remove(&backup_path)).await;
     Ok(())
+}
+
+fn retry_local_file_change_sync<F>(mut op: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let mut attempt = 0u64;
+    loop {
+        match op() {
+            Err(err)
+                if cfg!(windows)
+                    && attempt < 10
+                    && matches!(err.raw_os_error(), Some(5 | 32)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(50 * attempt));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Windows 上杀毒软件、索引或同步服务可能短暂占用刚关闭的文件, 改名与删除需对共享/拒绝冲突做短退避重试.
@@ -1404,7 +1515,14 @@ pub async fn commit_download_with_options(
         }
         if let Err(err) = retry_local_file_change(|| tokio::fs::rename(part_path, final_path)).await
         {
-            let _ = tokio::fs::remove_file(final_path).await;
+            if let Err(rm_err) =
+                retry_local_file_change(|| tokio::fs::remove_file(final_path)).await
+                && rm_err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(anyhow::Error::from(err).context(format!(
+                    "本地文件改名失败 (且清理占位文件失败: {rm_err})"
+                )));
+            }
             return Err(anyhow::Error::from(err).context("本地文件改名失败"));
         }
     } else if let Err(err) =
@@ -2054,5 +2172,71 @@ mod tests {
             writable.set_readonly(false);
             std::fs::set_permissions(&final_path, writable).expect("恢复可写");
         }
+    }
+
+    #[tokio::test]
+    async fn commit_upload_marks_transport_lost_as_commit_uncertain() {
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/uncertain");
+        fs.lock()
+            .unwrap()
+            .put_file("/uncertain/.a.part", b"hello-world".to_vec());
+
+        let sftp = MockSftp::with_config(
+            fs,
+            MockSftpConfig {
+                posix_rename: true,
+                ..MockSftpConfig::default()
+            },
+        );
+        sftp.inject_next_error(MockOpKind::PosixRename, SftpError::Closed);
+
+        let err = commit_upload(&sftp, "/uncertain/.a.part", "/uncertain/a.bin", 11, None)
+            .await
+            .expect_err("改名期间连接中断必须报错");
+        assert!(
+            is_commit_uncertain(&err),
+            "改名期间断连必须带有 CommitUncertainError 标记: {err:#}"
+        );
+        assert!(err.to_string().contains("无法确认提交结果"));
+        // 外层继续叠加 anyhow `.context(...)` 后仍必须保持可识别.
+        let nested = err.context("外层上传任务失败");
+        assert!(
+            is_commit_uncertain(&nested),
+            "叠加外层 context 后仍必须能识别 CommitUncertainError: {nested:#}"
+        );
+        // 兼容直接 `.context(CommitUncertainError::new(...))` 的调用方式.
+        let via_ctx = anyhow::Error::from(SftpError::Closed)
+            .context(CommitUncertainError::new("无法确认提交结果: test"));
+        assert!(is_commit_uncertain(&via_ctx));
+    }
+
+    #[tokio::test]
+    async fn transfer_resume_save_meta_async_roundtrip() {
+        let tmp = TempDirGuard(unique_temp_dir("meta-async"));
+        let part_path = local_part_path(&tmp.0.join("async.bin"), "12345678.abcdef012345");
+        let meta_path = part_meta_path(&part_path);
+
+        let mut resume = TransferResume::new(4096, Some(12345));
+        resume.completed.insert(0, 2048);
+        resume.save_meta_async(&meta_path).await.expect("异步保存断点元数据应成功");
+
+        let loaded = TransferResume::load_meta_if_matching(&meta_path, 4096, Some(12345))
+            .expect("异步保存后应能正常加载匹配断点");
+        assert_eq!(loaded.completed_bytes(), 2048);
+
+        let mut verified = loaded;
+        verified.parallel_upload_verified = true;
+        verified.reset();
+        assert!(!verified.parallel_upload_verified);
+        assert_eq!(verified.completed_bytes(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn normalize_local_part_key_folds_macos_nfd_and_nfc_equally() {
+        let nfc = Path::new("/Users/test/caf\u{00E9}.hipssh-part");
+        let nfd = Path::new("/Users/test/cafe\u{0301}.hipssh-part");
+        assert_eq!(normalize_local_part_key(nfc), normalize_local_part_key(nfd));
     }
 }
