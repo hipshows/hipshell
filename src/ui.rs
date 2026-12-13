@@ -1180,13 +1180,33 @@ pub fn run(
         }
         if c_method == "retain_views" { z_views.borrow_mut().retain(&z_ui); return; }
         if c_method == "edit_tab_connection" {
-            // 先取出连接 ID 并释放状态锁, 编辑回调内还要再锁同一份状态.
-            let l_id = z_view_snapshot.lock().ok().and_then(|c| {
-                array(&c, "sessions").iter().find(|l| string(l, "session_id") == z_arg).map(|l| string(l, "connection_id").to_owned())
-            });
-            match l_id.filter(|c| !c.is_empty()) {
-                Some(l_id) => z_ui.invoke_edit_connection(l_id.into()),
-                None => notify(&z_ui, NOTE_WARN, t("该标签没有对应的连接配置", "This tab has no saved host configuration")),
+            // 先取出连接 ID 并核对对应配置是否仍存在, 已删除配置时不再打开空白编辑框.
+            let (l_id, l_exists) = z_view_snapshot
+                .lock()
+                .ok()
+                .map(|c| {
+                    let l_cid = array(&c, "sessions")
+                        .iter()
+                        .find(|l| string(l, "session_id") == z_arg)
+                        .map(|l| string(l, "connection_id").to_owned())
+                        .filter(|l| !l.is_empty());
+                    let l_has = l_cid.as_deref().is_some_and(|l_id| {
+                        array(&c, "connections").iter().any(|l_conn| string(l_conn, "id") == l_id)
+                    });
+                    (l_cid, l_has)
+                })
+                .unwrap_or((None, false));
+            match (l_id, l_exists) {
+                (Some(l_id), true) => z_ui.invoke_edit_connection(l_id.into()),
+                (Some(_), false) => notify(
+                    &z_ui,
+                    NOTE_WARN,
+                    t(
+                        "该连接配置已删除, 当前标签可继续使用",
+                        "Host configuration was deleted; this tab remains usable",
+                    ),
+                ),
+                (None, _) => notify(&z_ui, NOTE_WARN, t("该标签没有对应的连接配置", "This tab has no saved host configuration")),
             }
             return;
         }
@@ -1299,7 +1319,28 @@ pub fn run(
             "close_terminal" => ("close_terminal", json!({"session_id":z_arg})),
             "input_admin_password" => ("input_admin_password", json!({"session_id":&z_session})),
             "disconnect_keep" => ("disconnect", json!({"session_id":z_arg,"keep_tab":true})),
-            "remove_connection" => ("remove_connection", json!({"connection_id":z_arg})),
+            "remove_connection" | "delete_connection_group" | "delete_proxy" | "delete_saved_command" | "delete_command_group" => {
+                open_delete_confirm(&z_ui, c_method.as_str(), &z_arg);
+                return;
+            }
+            "confirm_delete_execute" => {
+                if !z_ui.get_confirm_delete_open() || z_ui.get_confirm_delete_busy() {
+                    return;
+                }
+                let l_action = z_ui.get_confirm_delete_action().to_string();
+                let l_target = z_ui.get_confirm_delete_target().to_string();
+                let (l_method, l_args) = match l_action.as_str() {
+                    "remove_connection" => ("remove_connection", json!({"connection_id": l_target})),
+                    "delete_connection_group" => ("delete_connection_group", json!({"name": l_target})),
+                    "delete_proxy" => ("delete_proxy", json!({"proxy_id": l_target})),
+                    "delete_saved_command" => ("delete_saved_command", json!({"command_id": l_target, "session_id": &z_session})),
+                    "delete_command_group" => ("delete_command_group", json!({"name": l_target})),
+                    _ => return,
+                };
+                z_ui.set_confirm_delete_busy(true);
+                z_ui.set_confirm_delete_error("".into());
+                (l_method, l_args)
+            }
             "focus_session" => ("focus_session",json!({"session_id":z_arg})),
             "disconnect" => ("disconnect",json!({"session_id":z_arg})),
             // 带上界面展示的指纹和提示, 后台核对后才采用, 弹窗期间连接已更换时不会误用到新连接.
@@ -1409,7 +1450,6 @@ pub fn run(
             }
             "create_directory" | "create_file" => (c_method.as_str(),json!({"session_id":z_ui.get_create_session().to_string(),"path":z_ui.get_create_parent().to_string(),"name":z_ui.get_create_name().to_string()})),
             "save_command_group" => ("save_command_group",json!({"old_name":z_ui.get_group_old_name().to_string(),"name":z_ui.get_group_name().to_string()})),
-            "delete_command_group" => ("delete_command_group",json!({"name":z_arg})),
             "duplicate_file" => {
                 // 副本名: 名称-副本N.扩展名, 取当前目录中第一个未被占用的序号.
                 let l_names = z_ui.get_files().iter().map(|c| c.name.to_string()).collect::<std::collections::HashSet<_>>();
@@ -1424,7 +1464,6 @@ pub fn run(
                 ("copy_file",json!({"session_id":z_session,"path":z_arg,"new_path":format!("{l_parent}/{l_name}")}))
             }
             "save_connection_group" => ("save_connection_group",json!({"old_name":z_ui.get_group_old_name().to_string(),"name":z_ui.get_group_name().to_string()})),
-            "delete_connection_group" => ("delete_connection_group",json!({"name":z_arg})),
             // 参数为 "连接 ID\n代理 ID" 或 "分组名\n代理 ID", 代理 ID 为空表示直连.
             "proxy_connection" | "proxy_group" => {
                 let (l_target, l_proxy) = z_arg.split_once('\n').unwrap_or((z_arg.as_str(), ""));
@@ -1433,39 +1472,6 @@ pub fn run(
                 } else {
                     json!({"connection_ids":[l_target],"proxy_id":l_proxy})
                 })
-            }
-            "delete_proxy" => {
-                static DELETE_PROXY_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
-                let Some(l_guard) = AtomicFlagGuard::try_acquire(&DELETE_PROXY_DIALOG_OPEN) else {
-                    return;
-                };
-                // 删除前确认, 并说明使用它的服务器会改为直连.
-                let l_users = z_ui.get_connections().iter().filter(|c| c.proxy_id.as_str() == z_arg).count();
-                let (l_runtime, l_backend, l_weak, l_id) = (z_runtime.clone(), z_backend.clone(), z_weak.clone(), z_arg.clone());
-                z_runtime.spawn(async move {
-                    let l_text = if l_users > 0 {
-                        if is_en() {
-                            format!("{l_users} host(s) use this proxy and will switch to Direct.")
-                        } else {
-                            format!("有 {l_users} 台服务器在使用这个代理, 删除后它们改为直连.")
-                        }
-                    } else {
-                        t("删除这个代理?", "Delete this proxy?").to_owned()
-                    };
-                    let l_confirmed = confirm_dialog(
-                        &l_weak,
-                        t("删除代理", "Delete Proxy"),
-                        l_text,
-                        rfd::MessageLevel::Warning,
-                        t("删除", "Delete"),
-                    )
-                    .await;
-                    drop(l_guard);
-                    if l_confirmed {
-                        dispatch(&l_runtime, &l_backend, l_weak, "delete_proxy", json!({"proxy_id":l_id}));
-                    }
-                });
-                return;
             }
             "tree_toggle" => {
                 toggle_directory_tree(&z_runtime, &z_backend, z_weak.clone(), z_arg);
@@ -1478,7 +1484,7 @@ pub fn run(
                     | (u32::from(z_ui.get_other_read()) << 2) | (u32::from(z_ui.get_other_write()) << 1) | u32::from(z_ui.get_other_execute());
                 ("set_permissions",json!({"session_id":z_ui.get_permissions_session().to_string(),"path":z_arg,"permissions":l_mode}))
             }
-            "send_saved_command" | "delete_saved_command" => (c_method.as_str(),json!({"command_id":z_arg,"session_id":z_session})),
+            "send_saved_command" => ("send_saved_command",json!({"command_id":z_arg,"session_id":z_session})),
             "send_command" => ("send_command",json!({"session_id":z_session,"command":z_arg})),
             _ => return,
         };
@@ -3604,6 +3610,32 @@ fn complete(
                         },
                     );
                 }
+                if matches!(
+                    c_method.as_str(),
+                    "remove_connection" | "delete_connection_group" | "delete_proxy" | "delete_saved_command" | "delete_command_group"
+                ) {
+                    z_ui.set_confirm_delete_busy(false);
+                    z_ui.set_confirm_delete_open(false);
+                    z_ui.set_confirm_delete_error("".into());
+                    z_ui.set_form_error("".into());
+                }
+                if matches!(
+                    c_method.as_str(),
+                    "remove_connection"
+                        | "delete_connection_group"
+                        | "save_connection"
+                        | "save_connection_group"
+                        | "export_finalshell"
+                        | "import_finalshell"
+                        | "set_connection_proxy"
+                        | "move_connection"
+                        | "reorder_connection_groups"
+                ) {
+                    z_ui.set_manage_error("".into());
+                }
+                if matches!(c_method.as_str(), "delete_proxy" | "save_proxy") {
+                    z_ui.set_proxy_manage_error("".into());
+                }
                 match c_method.as_str() {
                     "save_connection" => {
                         z_ui.set_edit_password("".into());
@@ -3622,7 +3654,13 @@ fn complete(
                         z_ui.set_command_editing(false);
                         z_ui.set_saved_command_id(string(&z_value["command"], "id").into());
                     }
-                    "delete_saved_command" => z_ui.set_saved_command_id("".into()),
+                    "delete_saved_command" => {
+                        let l_deleted = z_ui.get_confirm_delete_target();
+                        if z_ui.get_saved_command_id() == l_deleted || z_ui.get_saved_command_id().is_empty() {
+                            z_ui.set_saved_command_id("".into());
+                            z_ui.set_command_text("".into());
+                        }
+                    }
                     "save_command_group" => {
                         z_ui.set_group_editing(false);
                         z_ui.set_selected_command_group(z_ui.get_group_name());
@@ -3630,6 +3668,7 @@ fn complete(
                     "delete_command_group" => {
                         z_ui.set_group_editing(false);
                         z_ui.set_saved_command_id("".into());
+                        z_ui.set_command_text("".into());
                     }
                     "save_proxy" => {
                         z_ui.set_proxy_edit_password("".into());
@@ -4026,12 +4065,52 @@ fn complete(
                 };
                 // 错误显示在仍打开的对话框里时不再发到状态栏, 免得对话框关闭后状态栏还留着同一条错误.
                 let mut z_in_dialog = false;
-                if c_method == "save_proxy" {
+                if matches!(
+                    c_method.as_str(),
+                    "remove_connection" | "delete_connection_group" | "delete_proxy" | "delete_saved_command" | "delete_command_group"
+                ) {
+                    z_ui.set_confirm_delete_busy(false);
+                    if z_ui.get_confirm_delete_open() {
+                        z_ui.set_confirm_delete_error(z_message.chars().take(200).collect::<String>().into());
+                        z_in_dialog = true;
+                    }
+                }
+                if !z_in_dialog && c_method == "save_proxy" {
                     z_ui.set_proxy_form_error(z_message.chars().take(200).collect::<String>().into());
                     z_in_dialog = z_ui.get_proxy_editing();
-                } else if matches!(c_method.as_str(), "save_connection" | "save_saved_command" | "save_command_group" | "save_connection_group") {
+                } else if !z_in_dialog
+                    && matches!(
+                        c_method.as_str(),
+                        "save_connection"
+                            | "save_saved_command"
+                            | "save_command_group"
+                            | "save_connection_group"
+                            | "delete_command_group"
+                            | "delete_connection_group"
+                    )
+                {
                     z_ui.set_form_error(z_message.chars().take(200).collect::<String>().into());
                     z_in_dialog = z_ui.get_editing() || z_ui.get_command_editing() || z_ui.get_group_editing();
+                }
+                if !z_in_dialog
+                    && z_ui.get_managing()
+                    && matches!(
+                        c_method.as_str(),
+                        "remove_connection"
+                            | "delete_connection_group"
+                            | "export_finalshell"
+                            | "import_finalshell"
+                            | "set_connection_proxy"
+                            | "move_connection"
+                            | "reorder_connection_groups"
+                    )
+                {
+                    z_ui.set_manage_error(z_message.chars().take(200).collect::<String>().into());
+                    z_in_dialog = true;
+                }
+                if !z_in_dialog && z_ui.get_proxy_managing() && c_method == "delete_proxy" {
+                    z_ui.set_proxy_manage_error(z_message.chars().take(200).collect::<String>().into());
+                    z_in_dialog = true;
                 }
                 if matches!(
                     c_method.as_str(),
@@ -4077,6 +4156,119 @@ fn complete(
     });
 }
 
+// 统一打开配置类删除确认框 (连接、连接分组、代理、常用命令、命令分组).
+fn open_delete_confirm(c_ui: &AppWindow, c_action: &str, c_target: &str) {
+    if c_target.is_empty() || c_ui.get_confirm_delete_busy() {
+        return;
+    }
+    let (z_title, z_item, z_detail): (&str, String, String) = match c_action {
+        "remove_connection" => {
+            let l_item = c_ui
+                .get_connections()
+                .iter()
+                .find(|c| c.id.as_str() == c_target)
+                .map(|c| {
+                    if c.host.is_empty() {
+                        c.name.to_string()
+                    } else {
+                        format!("{} · {}", c.name, c.host)
+                    }
+                })
+                .unwrap_or_default();
+            (
+                t("删除连接", "Delete Host"),
+                l_item,
+                t(
+                    "删除后仅移除保存的配置, 已打开的会话标签可继续使用, 断开或关闭后不再加载.",
+                    "Removes this host from your saved list. Open tabs keep working until closed or disconnected.",
+                )
+                .to_owned(),
+            )
+        }
+        "delete_connection_group" => {
+            let l_count = c_ui
+                .get_connections()
+                .iter()
+                .filter(|c| c.group.as_str() == c_target)
+                .count();
+            let l_detail = if l_count > 0 {
+                if is_en() {
+                    format!("{l_count} host(s) in this group will move to Default. Host configs will not be deleted.")
+                } else {
+                    format!("该分组内有 {l_count} 台服务器, 删除后它们将移至默认分组, 不会删除服务器配置.")
+                }
+            } else {
+                t("确定删除这个空连接分组?", "Delete this empty host group?").to_owned()
+            };
+            (t("删除连接分组", "Delete Host Group"), c_target.to_owned(), l_detail)
+        }
+        "delete_proxy" => {
+            let l_item = c_ui
+                .get_proxies()
+                .iter()
+                .find(|c| c.id.as_str() == c_target)
+                .map(|c| format!("{} · {}:{}", c.name, c.host, c.port))
+                .unwrap_or_default();
+            let l_users = c_ui
+                .get_connections()
+                .iter()
+                .filter(|c| c.proxy_id.as_str() == c_target)
+                .count();
+            let l_detail = if l_users > 0 {
+                if is_en() {
+                    format!("{l_users} host(s) use this proxy and will switch to Direct.")
+                } else {
+                    format!("有 {l_users} 台服务器在使用这个代理, 删除后它们改为直连.")
+                }
+            } else {
+                t("确定删除这个代理?", "Delete this proxy?").to_owned()
+            };
+            (t("删除代理", "Delete Proxy"), l_item, l_detail)
+        }
+        "delete_saved_command" => {
+            let l_item = c_ui
+                .get_quick_commands()
+                .iter()
+                .find(|c| c.id.as_str() == c_target)
+                .map(|c| c.label.to_string())
+                .unwrap_or_default();
+            (
+                t("删除常用命令", "Delete Command"),
+                l_item,
+                t("删除后无法恢复.", "This cannot be undone.").to_owned(),
+            )
+        }
+        "delete_command_group" => {
+            let l_count = c_ui
+                .get_quick_commands()
+                .iter()
+                .filter(|c| c.group.as_str() == c_target)
+                .count();
+            let l_detail = if l_count > 0 {
+                if is_en() {
+                    format!("{l_count} command(s) in this group will move to another group. Commands will not be deleted.")
+                } else {
+                    format!("该分组内有 {l_count} 条命令, 删除后它们将移至其他分组, 不会删除命令内容.")
+                }
+            } else {
+                t("确定删除这个空命令分组?", "Delete this empty command group?").to_owned()
+            };
+            (t("删除命令分组", "Delete Command Group"), c_target.to_owned(), l_detail)
+        }
+        _ => return,
+    };
+    c_ui.set_manage_error("".into());
+    c_ui.set_proxy_manage_error("".into());
+    c_ui.set_confirm_delete_error("".into());
+    c_ui.set_confirm_delete_busy(false);
+    c_ui.set_confirm_delete_action(c_action.into());
+    c_ui.set_confirm_delete_target(c_target.into());
+    c_ui.set_confirm_delete_title(z_title.into());
+    c_ui.set_confirm_delete_item(z_item.into());
+    c_ui.set_confirm_delete_detail(z_detail.into());
+    c_ui.set_confirm_delete_open(true);
+}
+
 // 切换语言后立即重建 Rust 侧已写入界面的状态文本与列表数据.
 fn refresh_language_ui(c_ui: &AppWindow, c_state: &Value, c_answers: &Arc<Mutex<Vec<String>>>) {
     if !c_state.is_null() {
@@ -4104,6 +4296,9 @@ fn refresh_language_ui(c_ui: &AppWindow, c_state: &Value, c_answers: &Arc<Mutex<
     c_ui.set_file_operation_error(z_relocalize(c_ui.get_file_operation_error()));
     c_ui.set_form_error(z_relocalize(c_ui.get_form_error()));
     c_ui.set_proxy_form_error(z_relocalize(c_ui.get_proxy_form_error()));
+    c_ui.set_confirm_delete_error(z_relocalize(c_ui.get_confirm_delete_error()));
+    c_ui.set_manage_error(z_relocalize(c_ui.get_manage_error()));
+    c_ui.set_proxy_manage_error(z_relocalize(c_ui.get_proxy_manage_error()));
     c_ui.set_mcp_error(z_relocalize(c_ui.get_mcp_error()));
     c_ui.set_file_time_label(localize_file_time_label(c_ui.get_file_time_label().as_str()).into());
     let z_files = c_ui.get_files();
@@ -4404,6 +4599,7 @@ fn apply_state(
                     SessionRow {
                         id: string(c_item, "session_id").into(),
                         name: string(c_item, "name").into(),
+                        host: string(c_item, "host").into(),
                         // 标签名不含分组, 界面按设置在前面加 [分组].
                         label: match l_state {
                             _ if boolean(c_item, "empty") => t("快速连接", "Quick Connect").into(),
@@ -7443,6 +7639,7 @@ pub(crate) mod tests {
 
     thread_local! {
         static TEST_SOFTWARE_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        static TEST_CLIPBOARD: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
     struct TestPlatform;
@@ -7452,6 +7649,17 @@ pub(crate) mod tests {
             Ok(TEST_SOFTWARE_WINDOW.with_borrow(|c| {
                 c.clone().unwrap_or_else(|| MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
             }))
+        }
+
+        fn set_clipboard_text(&self, c_text: &str, _c_clipboard: slint::platform::Clipboard) {
+            TEST_CLIPBOARD.with_borrow_mut(|c| {
+                c.clear();
+                c.push_str(c_text);
+            });
+        }
+
+        fn clipboard_text(&self, _c_clipboard: slint::platform::Clipboard) -> Option<String> {
+            Some(TEST_CLIPBOARD.with_borrow(Clone::clone))
         }
     }
 
@@ -8569,5 +8777,361 @@ pub(crate) mod tests {
         assert_eq!(strip_bracketed_paste_end("a\u{1b}[201~b"), "ab");
         assert_eq!(strip_bracketed_paste_end("a\u{1b}[\u{1b}[201~201~b"), "ab");
         assert_eq!(strip_bracketed_paste_end("a\u{1b}[\u{1b}[\u{1b}[201~201~201~b"), "ab");
+    }
+
+    #[test]
+    fn session_tab_context_menu_copies_host_and_state_exposes_host() {
+        // 1) 验证后端 state 快照在活动会话、断开保留标签和空标签下正确输出 host 字段.
+        let z_rt = tokio::runtime::Runtime::new().unwrap();
+        let z_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let z_dir = std::env::temp_dir().join(format!("hipshell-test-tab-host-{}-{z_nanos}", std::process::id()));
+        let z_store = Arc::new(crate::config::ConfigStore::load(z_dir.clone()).unwrap());
+        let z_backend = Backend::new(z_store.clone());
+        let z_saved = z_store
+            .save(
+                crate::model::Connection {
+                    id: String::new(),
+                    name: "prod-api".into(),
+                    host: "192.168.10.25".into(),
+                    port: 22,
+                    username: "root".into(),
+                    group: "默认".into(),
+                    auth: crate::model::AuthMethod::Password,
+                    private_key_path: None,
+                    mcp_allowed: false,
+                    proxy_id: None,
+                    admin_password: crate::model::AdminPassword::None,
+                },
+                Some("pass"),
+            )
+            .unwrap();
+        let z_state_val = z_rt.block_on(async {
+            let l_empty = z_backend.call("new_tab", json!({}), Actor::User).await.unwrap();
+            let l_empty_id = l_empty["session_id"].as_str().unwrap().to_owned();
+            let l_conn = z_backend
+                .call("connect", json!({"connection_id": z_saved.id}), Actor::User)
+                .await
+                .unwrap();
+            let l_sid = l_conn["session_id"].as_str().unwrap().to_owned();
+            let l_live_state = z_backend.call("state", json!({}), Actor::User).await.unwrap();
+            let l_live = array(&l_live_state, "sessions")
+                .iter()
+                .find(|c| string(c, "session_id") == l_sid)
+                .unwrap();
+            assert_eq!(string(l_live, "host"), "192.168.10.25");
+            let l_empty_row = array(&l_live_state, "sessions")
+                .iter()
+                .find(|c| string(c, "session_id") == l_empty_id)
+                .unwrap();
+            assert_eq!(string(l_empty_row, "host"), "");
+
+            let _ = z_backend
+                .call("disconnect", json!({"session_id": l_sid, "keep_tab": true}), Actor::User)
+                .await
+                .unwrap();
+            let l_disc_state = z_backend.call("state", json!({}), Actor::User).await.unwrap();
+            let l_disc = array(&l_disc_state, "sessions")
+                .iter()
+                .find(|c| string(c, "session_id") == l_sid)
+                .unwrap();
+            assert_eq!(string(l_disc, "host"), "192.168.10.25");
+            l_disc_state
+        });
+        let _ = std::fs::remove_dir_all(&z_dir);
+
+        // 2) 验证 apply_state 回填 SessionRow.host, 且右键点击标签的"复制服务器名称"和"复制主机地址"均写入剪贴板.
+        let (z_ui, z_window) = init_test_window(1200, 760);
+        let z_answers = Arc::new(Mutex::new(Vec::<String>::new()));
+        apply_state(&z_ui, &z_state_val, None, &z_answers);
+        let z_found_row = z_ui
+            .get_sessions()
+            .iter()
+            .find(|c| c.name.as_str() == "prod-api")
+            .expect("应包含已映射的会话标签");
+        assert_eq!(z_found_row.host.as_str(), "192.168.10.25");
+
+        z_ui.set_sessions(ModelRc::new(VecModel::from(vec![SessionRow {
+            id: "s1".into(),
+            name: "prod-api".into(),
+            host: "192.168.10.25".into(),
+            label: "prod-api".into(),
+            group: "默认".into(),
+            empty: false,
+            connected: true,
+            state: 2,
+        }])));
+        z_ui.set_active_session("s1".into());
+        let mut z_buf = vec![slint::platform::software_renderer::Rgb565Pixel(0); 1200 * 760];
+        let mut z_render = || {
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                z_window.draw_if_needed(|renderer| {
+                    renderer.render(&mut z_buf, 1200);
+                });
+            }
+        };
+        z_render();
+
+        let z_tab_pos = slint::LogicalPosition::new(80.0, 28.0);
+        let mut z_click_menu = |c_dy: f32| -> String {
+            TEST_CLIPBOARD.with_borrow_mut(String::clear);
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: z_tab_pos });
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: z_tab_pos,
+                button: slint::platform::PointerEventButton::Right,
+            });
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: z_tab_pos,
+                button: slint::platform::PointerEventButton::Right,
+            });
+            z_render();
+            let l_item = slint::LogicalPosition::new(z_tab_pos.x + 40.0, z_tab_pos.y + c_dy);
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: l_item });
+            z_render();
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                position: l_item,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                position: l_item,
+                button: slint::platform::PointerEventButton::Left,
+            });
+            z_render();
+            TEST_CLIPBOARD.with_borrow(Clone::clone)
+        };
+
+        assert_eq!(z_click_menu(126.0), "prod-api");
+        assert_eq!(z_click_menu(158.0), "192.168.10.25");
+    }
+
+    #[test]
+    fn delete_confirm_dialog_and_right_click_selection_work() {
+        let (z_ui, z_window) = init_test_window(1200, 760);
+        let mut z_buf = vec![slint::platform::software_renderer::Rgb565Pixel(0); 1200 * 760];
+        let mut z_render = || {
+            for _ in 0..3 {
+                slint::platform::update_timers_and_animations();
+                z_window.draw_if_needed(|renderer| {
+                    renderer.render(&mut z_buf, 1200);
+                });
+            }
+        };
+
+        // 1) 连接管理未先左键点选直接右键服务器行, 应先选中该行再弹菜单.
+        z_ui.set_connections(ModelRc::new(VecModel::from(vec![
+            ConnectionRow {
+                id: "c1".into(),
+                label: "[默认] srv1".into(),
+                name: "srv1".into(),
+                auth: "密码".into(),
+                proxy: "代理A".into(),
+                proxy_id: "p1".into(),
+                host: "10.0.0.1".into(),
+                port: "22".into(),
+                username: "root".into(),
+                group: "默认".into(),
+            },
+            ConnectionRow {
+                id: "c2".into(),
+                label: "[工作] srv2".into(),
+                name: "srv2".into(),
+                auth: "密码".into(),
+                proxy: "直连".into(),
+                proxy_id: "".into(),
+                host: "10.0.0.2".into(),
+                port: "22".into(),
+                username: "root".into(),
+                group: "工作".into(),
+            },
+        ])));
+        z_ui.set_proxies(ModelRc::new(VecModel::from(vec![ProxyRow {
+            id: "p1".into(),
+            name: "代理A".into(),
+            kind: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: "1080".into(),
+            username: "".into(),
+            has_password: false,
+            users: 1,
+        }])));
+        z_ui.set_connection_groups(ModelRc::new(VecModel::from(vec![
+            SharedString::from("默认"),
+            SharedString::from("工作"),
+        ])));
+        z_ui.set_expanded_connection_groups(ModelRc::new(VecModel::from(vec![SharedString::from("默认")])));
+        apply_connection_tree(&z_ui);
+        z_ui.set_selected_connection("".into());
+        z_ui.set_selected_connection_group("工作".into());
+        z_ui.set_managing(true);
+        z_render();
+
+        // 连接管理面板 740x520 居中 (x=230, y=120), 列表第 0 行为"默认"分组, 第 1 行为 srv1 (y 约 250..286).
+        let z_srv1_pos = slint::LogicalPosition::new(360.0, 268.0);
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: z_srv1_pos });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: z_srv1_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: z_srv1_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_render();
+        assert_eq!(z_ui.get_selected_connection().as_str(), "c1");
+        assert_eq!(z_ui.get_selected_connection_group().as_str(), "默认");
+        // 关闭上一步右键弹出的上下文菜单, 避免残留浮层截走后续事件.
+        let z_esc: SharedString = slint::platform::Key::Escape.into();
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: z_esc.clone() });
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: z_esc.clone() });
+        z_render();
+
+        // 2) 验证 5 类配置删除均通过统一界面内确认框展示准确对象与说明, Esc 可取消.
+        z_ui.set_quick_commands(ModelRc::new(VecModel::from(vec![QuickCommandRow {
+            id: "cmd1".into(),
+            label: "查看磁盘".into(),
+            group: "运维".into(),
+            command: "df -h".into(),
+        }])));
+        open_delete_confirm(&z_ui, "remove_connection", "");
+        assert!(!z_ui.get_confirm_delete_open());
+
+        open_delete_confirm(&z_ui, "remove_connection", "c1");
+        assert!(z_ui.get_confirm_delete_open());
+        assert!(z_ui.get_modal_open());
+        assert_eq!(z_ui.get_confirm_delete_action().as_str(), "remove_connection");
+        assert_eq!(z_ui.get_confirm_delete_target().as_str(), "c1");
+        assert!(z_ui.get_confirm_delete_item().contains("10.0.0.1"));
+
+        open_delete_confirm(&z_ui, "delete_connection_group", "工作");
+        assert_eq!(z_ui.get_confirm_delete_item().as_str(), "工作");
+        assert!(z_ui.get_confirm_delete_detail().contains('1'));
+
+        open_delete_confirm(&z_ui, "delete_proxy", "p1");
+        assert!(z_ui.get_confirm_delete_item().contains("127.0.0.1:1080"));
+        assert!(z_ui.get_confirm_delete_detail().contains('1'));
+
+        open_delete_confirm(&z_ui, "delete_saved_command", "cmd1");
+        assert_eq!(z_ui.get_confirm_delete_item().as_str(), "查看磁盘");
+
+        open_delete_confirm(&z_ui, "delete_command_group", "运维");
+        assert_eq!(z_ui.get_confirm_delete_item().as_str(), "运维");
+        assert!(z_ui.get_confirm_delete_detail().contains('1'));
+
+        z_render();
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: z_esc.clone() });
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: z_esc.clone() });
+        z_render();
+        assert!(!z_ui.get_confirm_delete_open());
+
+        // 3) 验证远端文件列表直接右键文件行先更新选区 (避免重命名/权限置灰).
+        z_ui.set_managing(false);
+        z_ui.set_active_session("s1".into());
+        z_ui.set_active_session_empty(false);
+        z_ui.set_active_state(2);
+        z_ui.set_active_connected(true);
+        z_ui.set_remote_ready(true);
+        z_ui.set_browse_path("/data".into());
+        z_ui.set_bottom_collapsed(false);
+        z_ui.set_bottom_height(240.0);
+        z_ui.set_bottom_page(0);
+        z_ui.set_selected_files_count(0);
+        z_ui.set_files(ModelRc::new(VecModel::from(vec![FileRow {
+            path: "/data/a.txt".into(),
+            label: "a.txt".into(),
+            directory: false,
+            selected: false,
+            name: "a.txt".into(),
+            icon: 3,
+            size_text: "10 B".into(),
+            size_bytes: "10".into(),
+            kind_text: "文本".into(),
+            modified_text: "12:00".into(),
+            permissions: "644".into(),
+            mode: 0o644,
+            owner: "root/root".into(),
+        }])));
+        let z_selected_hits: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let z_hits_cb = z_selected_hits.clone();
+        let z_ui_weak = z_ui.as_weak();
+        z_ui.on_file_selection(move |c_file, _c_toggle, _c_range, c_context| {
+            z_hits_cb.borrow_mut().push((c_file.path.to_string(), c_context));
+            if let Some(l_ui) = z_ui_weak.upgrade() {
+                l_ui.set_selected_files_count(1);
+            }
+        });
+        z_render();
+        // 底部面板高度 240px (y=468..708), 标题 40px + 内边距 10px + 表头 28px 后第 0 行位于 y=546..572.
+        let z_file_pos = slint::LogicalPosition::new(420.0, 559.0);
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: z_file_pos });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: z_file_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: z_file_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_render();
+        assert_eq!(z_ui.get_selected_files_count(), 1);
+        assert!(z_selected_hits.borrow().iter().any(|(p, ctx)| p == "/data/a.txt" && *ctx));
+
+        // 关掉文件右键菜单后, 验证常用命令分组与命令列表直接右键均能先切换选中项.
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: z_esc.clone() });
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: z_esc.clone() });
+        z_render();
+        z_ui.set_bottom_page(1);
+        z_ui.set_command_groups(ModelRc::new(VecModel::from(vec![
+            SharedString::from("默认"),
+            SharedString::from("运维"),
+        ])));
+        z_ui.set_selected_command_group("默认".into());
+        z_ui.set_visible_commands(ModelRc::new(VecModel::from(vec![QuickCommandRow {
+            id: "cmd1".into(),
+            label: "查看磁盘".into(),
+            group: "运维".into(),
+            command: "df -h".into(),
+        }])));
+        z_ui.set_saved_command_id("".into());
+        z_ui.set_command_text("".into());
+        let z_actions: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let z_actions_cb = z_actions.clone();
+        z_ui.on_action(move |c_method, c_arg| {
+            z_actions_cb.borrow_mut().push((c_method.to_string(), c_arg.to_string()));
+        });
+        z_render();
+        // 分组第 1 行 ("运维") 位于 x=22..202, y 约 568..598.
+        let z_folder_pos = slint::LogicalPosition::new(100.0, 583.0);
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: z_folder_pos });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: z_folder_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: z_folder_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_render();
+        assert!(z_actions.borrow().iter().any(|(m, a)| m == "select_command_group" && a == "运维"));
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: z_esc.clone() });
+        z_window.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: z_esc });
+        z_render();
+
+        // 命令列表第 0 行位于 x=212..472, y 约 538..568.
+        let z_cmd_pos = slint::LogicalPosition::new(260.0, 553.0);
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: z_cmd_pos });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: z_cmd_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_window.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: z_cmd_pos,
+            button: slint::platform::PointerEventButton::Right,
+        });
+        z_render();
+        assert_eq!(z_ui.get_saved_command_id().as_str(), "cmd1");
+        assert_eq!(z_ui.get_command_text().as_str(), "df -h");
     }
 }

@@ -67,13 +67,21 @@ Download prebuilt binaries from [GitHub Releases](https://github.com/hipshows/hi
 | **Windows (x64)** | `HiPShell-Ver.<x.y.z>-windows-x64.zip` | Portable build; extract to any user-writable folder and run `hipshell.exe` |
 
 > [!IMPORTANT]
-> **macOS first-launch warning ("Apple could not verify HiPShell.app")**:
-> Release `.dmg` packages use ad-hoc signing (`codesign --sign -`, without paid Apple Developer notarization), so macOS Gatekeeper blocks the first launch of binaries downloaded via a browser. Click **Done** (not **Move to Trash**), then allow it once using either method:
-> 1. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway**.
-> 2. After dragging `HiPShell.app` into **Applications**, clear the browser quarantine flag in Terminal:
->    ```sh
->    xattr -cr /Applications/HiPShell.app
->    ```
+> **First-launch security warnings (macOS / Windows)**
+>
+> Prebuilt GitHub Releases are not signed with paid developer certificates yet (macOS uses local ad-hoc signing `codesign --sign -`, and Windows builds are unsigned). Browsers attach an internet download quarantine flag to downloaded archives, which triggers a first-run security prompt on both systems. This is normal for unsigned open-source software and does **not** mean the file is infected or corrupted (you can verify checksums against `SHA256SUMS.txt` in each release or build locally from source below).
+>
+> - **macOS** ("Apple could not verify HiPShell.app" or "**HiPShell.app is damaged and can't be opened**" on Apple Silicon):
+>   Click **Done** (not **Move to Trash**), then allow it once using either method:
+>   1. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** (macOS 15 Sequoia+ removed the direct right-click **Open** bypass).
+>   2. After dragging `HiPShell.app` into **Applications**, clear the quarantine attribute once in Terminal:
+>      ```sh
+>      xattr -cr /Applications/HiPShell.app
+>      ```
+> - **Windows** (Microsoft Defender SmartScreen — "**Windows protected your PC**"):
+>   Allow it once using either method:
+>   1. Click **More info → Run anyway** in the SmartScreen dialog.
+>   2. Before extracting, right-click the downloaded `.zip` → **Properties** → check **Unblock** → **OK**, then extract and run (or run `Unblock-File .\hipshell.exe` in PowerShell).
 
 Windows portable builds store config files in a sibling `config\` folder next to `hipshell.exe`; avoid read-only directories like `C:\Program Files`.
 

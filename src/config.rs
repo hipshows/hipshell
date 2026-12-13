@@ -687,7 +687,13 @@ impl ConfigStore {
         retry_windows_io(|| fs::remove_file(&z_path)).context("删除连接配置失败")?;
         self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
         self.state.lock().unwrap_or_else(PoisonError::into_inner).connections = None;
-        self.clear_recent_locked(Some(c_id))
+        self.update_settings_locked(|c| {
+            let l_recent = c.recent_connections.len();
+            let l_order = c.connection_order.len();
+            c.recent_connections.retain(|l| l != c_id);
+            c.connection_order.retain(|l| l != c_id);
+            c.recent_connections.len() != l_recent || c.connection_order.len() != l_order
+        })
     }
 
     pub fn import_finalshell(&self, c_path: &Path, c_group: Option<&str>) -> Result<(Vec<Connection>, Vec<String>)> {

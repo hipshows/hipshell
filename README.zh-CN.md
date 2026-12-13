@@ -67,13 +67,21 @@
 | **Windows (x64)** | `HiPShell-Ver.<x.y.z>-windows-x64.zip` | 免安装绿色版，解压到任意用户可写目录后运行 `hipshell.exe` |
 
 > [!IMPORTANT]
-> **macOS 首次打开提示“无法验证 / 未打开 HiPShell.app”**：
-> 发布包采用本地自签名（`codesign --sign -`，未做付费 Apple Developer 公证），通过浏览器从 GitHub 下载后 macOS 会拦截首次启动，属于开源软件常见现象。在弹窗中点 **完成**（不要点“移到废纸篓”），任选以下一种方式放行一次即可：
-> 1. 打开 **系统设置 → 隐私与安全性**，滑到「安全性」一栏点击 **仍要打开**；
-> 2. 将 `HiPShell.app` 拖入「应用程序」后，在终端执行一次清除下载隔离属性的命令：
->    ```sh
->    xattr -cr /Applications/HiPShell.app
->    ```
+> **首次打开弹出系统安全提示说明（macOS / Windows）**
+>
+> 当前 GitHub Releases 预编译包尚未购买付费代码签名证书（macOS 仅本地 `ad-hoc` 签名、Windows 未做商业签名）。通过浏览器从 GitHub 下载后，系统会自动附带网络来源隔离标记，首次运行可能弹出拦截提示，这属于开源软件的常见现象，**并非病毒或文件损坏**（可对照 Release 中的 `SHA256SUMS.txt` 校验哈希，或按下方步骤从源码本机编译）。
+>
+> - **macOS**（提示「无法验证开发者 / 未打开」或在 Apple Silicon 机型上提示「**HiPShell 已损坏，无法打开**」）：
+>   在弹窗中点 **完成**（不要点“移到废纸篓”），任选以下一种方式放行一次即可：
+>   1. 打开 **系统设置 → 隐私与安全性**，滑到「安全性」一栏点击 **仍要打开**（macOS 15 Sequoia 起不再支持直接右键「打开」绕过）；
+>   2. 将 `HiPShell.app` 拖入「应用程序」后，在终端执行一次清除下载隔离属性的命令：
+>      ```sh
+>      xattr -cr /Applications/HiPShell.app
+>      ```
+> - **Windows**（弹出 Microsoft Defender SmartScreen「**Windows 已保护你的电脑 / 无法识别的应用**」）：
+>   任选以下一种方式放行即可：
+>   1. 在蓝色提示弹窗中点击 **更多信息 → 仍要运行**；
+>   2. 解压前右键点击下载的 `.zip` 压缩包 → **属性** → 勾选底部的 **解除锁定** → 点击确定，再解压运行（或在 PowerShell 中对已解压程序执行 `Unblock-File .\hipshell.exe`）。
 
 Windows 免安装版配置保存在 `hipshell.exe` 同级的 `config\` 目录，请勿直接放在 `C:\Program Files` 等普通用户无写权限的位置。
 

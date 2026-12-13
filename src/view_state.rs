@@ -240,6 +240,7 @@ mod tests {
             SessionRow {
                 id: "s1".into(),
                 name: "host1".into(),
+                host: "10.0.0.1".into(),
                 label: "host1".into(),
                 group: "默认".into(),
                 empty: false,
@@ -249,6 +250,7 @@ mod tests {
             SessionRow {
                 id: "s2".into(),
                 name: "host2".into(),
+                host: "10.0.0.2".into(),
                 label: "host2".into(),
                 group: "默认".into(),
                 empty: false,

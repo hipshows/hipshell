@@ -2068,14 +2068,18 @@ impl Backend {
     fn remove_connection(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
         let z_id = required_string(&c_args, "connection_id")?;
-        ensure!(
-            !self.state.lock().unwrap_or_else(PoisonError::into_inner)
-                .sessions
-                .values()
-                .any(|s| s.connection.id == z_id),
-            "连接正在使用，断开后再删除"
-        );
+        // 删除仅移除本地保存的连接配置, 与已打开的活动会话解耦; 正在使用的标签继续运行直到断开或关闭.
         self.store.remove(z_id)?;
+        // 撤销该连接上正在运行的 MCP 任务, 不影响用户的活动会话.
+        self.cancel_revoked_mcp_tasks();
+        // 已断开只剩空壳的离线标签清掉已删连接引用, 回到快速连接空标签.
+        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let State { tabs, sessions, .. } = &mut *z_state;
+        for l_tab in tabs {
+            if l_tab.connection_id.as_deref() == Some(z_id) && !sessions.contains_key(&l_tab.id) {
+                l_tab.connection_id = None;
+            }
+        }
         Ok(json!({"removed": true}))
     }
 
@@ -3773,7 +3777,11 @@ impl Backend {
     async fn input_admin_password(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         let _z_session_id = required_string(&c_args, "session_id")?;
         let z_session = self.session_args(&c_args, c_actor)?;
-        let z_conn = self.store.get(&z_session.connection.id)?;
+        // 若连接配置已删除但当前会话仍在线, 回退使用会话内快照以继续支持沿用内存登录密码.
+        let z_conn = self
+            .store
+            .get(&z_session.connection.id)
+            .unwrap_or_else(|_| z_session.connection.clone());
         let mut z_data = match z_conn.admin_password {
             AdminPassword::None => bail!("此连接未设置管理员密码, 可在编辑连接中设置"),
             // 优先用本次登录实际使用的密码 (含连接时临时输入的), 其次是连接中保存的密码.
@@ -3853,9 +3861,14 @@ impl Backend {
         } else {
             // 已断开只剩标签: MCP 只能处理已授权连接的标签 (重连或关闭).
             if c_actor == Actor::Mcp {
-                ensure!(z_connection_id.and_then(|c| self.store.get(&c).ok()).is_some_and(|c| c.mcp_allowed), "此连接未授权 MCP");
+                ensure!(z_connection_id.as_deref().and_then(|c| self.store.get(c).ok()).is_some_and(|c| c.mcp_allowed), "此连接未授权 MCP");
             }
         }
+        // 若连接配置已删除且此次保留标签, 断开后清掉该标签的旧连接引用, 回到干净的快速连接空标签.
+        let z_config_exists = !c_close_tab
+            && z_connection_id
+                .as_deref()
+                .is_some_and(|c| self.store.get(c).is_ok());
         // 并发重连可能已在同一标签装入新会话: 只断开时不动它和它的任务; 关闭标签时连同新会话一并关闭.
         let (z_newer, z_removed) = {
             let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3885,6 +3898,10 @@ impl Backend {
                 if z_state.active_session_id.as_deref() == Some(c_id) {
                     z_state.active_session_id = z_state.tabs.last().map(|c| c.id.clone());
                 }
+            } else if z_newer.is_none() && !z_config_exists
+                && let Some(l_tab) = z_state.tabs.iter_mut().find(|c| c.id == c_id)
+            {
+                l_tab.connection_id = None;
             }
             (z_newer.filter(|_| c_close_tab), z_removed)
         };
@@ -6010,9 +6027,10 @@ impl Backend {
                     .connection_id
                     .as_deref()
                     .and_then(|c| z_conn_map.get(c).copied());
+                let z_empty = z_conn.is_none();
                 // 已断开只剩标签的会话: MCP 也能看到已授权连接的标签, 才能用 reconnect 在原标签重连.
                 if c_actor == Actor::User || z_conn.is_some_and(|c| c.mcp_allowed) {
-                    sessions.push(json!({"session_id":z_tab.id,"connection_id":z_tab.connection_id,"name":z_conn.map(|c|c.name.as_str()).unwrap_or("快速连接"),"group":z_conn.map(|c|c.group.as_str()).unwrap_or(""),"status":if z_tab.connection_id.is_none(){"empty"}else{"disconnected"},"empty":z_tab.connection_id.is_none()}));
+                    sessions.push(json!({"session_id":z_tab.id,"connection_id":z_conn.map(|c|c.id.as_str()),"name":z_conn.map(|c|c.name.as_str()).unwrap_or("快速连接"),"host":z_conn.map(|c|c.host.as_str()).unwrap_or(""),"group":z_conn.map(|c|c.group.as_str()).unwrap_or(""),"status":if z_empty{"empty"}else{"disconnected"},"empty":z_empty}));
                 }
                 continue;
             };
@@ -6062,7 +6080,7 @@ impl Backend {
             let z_disconnect_detail = (c_actor == Actor::User).then(|| session.main_link.detail()).flatten();
             let z_reconnect = session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let z_cwd = session.cwd.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail,"reconnecting":z_reconnect.active,"reconnect_attempt":z_reconnect.attempt,"reconnect_max":z_reconnect.max_attempts,"reconnect_next_ms":z_reconnect.next_retry_at_ms,"cwd":z_cwd}));
+            sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"host":session.connection.host,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail,"reconnecting":z_reconnect.active,"reconnect_attempt":z_reconnect.attempt,"reconnect_max":z_reconnect.max_attempts,"reconnect_next_ms":z_reconnect.next_retry_at_ms,"cwd":z_cwd}));
         }
         let mut tasks: Vec<(Instant, Value)> = z_task_arcs
             .iter()
@@ -11014,5 +11032,110 @@ mod tests {
         let mut z_line = (0usize, false, String::new());
         line_pending(&mut z_line, "echo hi\u{1b}\r", true);
         assert_eq!(z_line.0, 0, "Esc 后紧跟回车应正常清零未提交计数");
+    }
+
+    #[test]
+    fn remove_connection_decoupled_from_active_session_and_cleans_offline_tab() {
+        use crate::config::ConfigStore;
+        use crate::model::{Actor, AdminPassword, AuthMethod, Connection};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let z_rt = tokio::runtime::Runtime::new().unwrap();
+        let z_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let z_dir = std::env::temp_dir().join(format!(
+            "hipshell-test-remove-decoupled-{}-{z_nanos}",
+            std::process::id()
+        ));
+        let z_store = Arc::new(ConfigStore::load(z_dir.clone()).unwrap());
+        let z_backend = Backend::new(z_store.clone());
+        let z_saved = z_store
+            .save(
+                Connection {
+                    id: String::new(),
+                    name: "prod-web".into(),
+                    host: "192.168.10.99".into(),
+                    port: 1,
+                    username: "root".into(),
+                    group: "生产".into(),
+                    auth: AuthMethod::Password,
+                    private_key_path: None,
+                    mcp_allowed: true,
+                    proxy_id: None,
+                    admin_password: AdminPassword::None,
+                },
+                Some("pass"),
+            )
+            .unwrap();
+        z_store
+            .move_connection(&z_saved.id, "生产", vec![z_saved.id.clone()])
+            .unwrap();
+
+        z_rt.block_on(async {
+            // 1) 标签 1 保持活动会话, 标签 2 断开并保留标签.
+            let l_live = z_backend
+                .call("connect", json!({"connection_id": z_saved.id}), Actor::User)
+                .await
+                .unwrap();
+            let l_live_id = l_live["session_id"].as_str().unwrap().to_owned();
+            let l_off = z_backend
+                .call("connect", json!({"connection_id": z_saved.id}), Actor::User)
+                .await
+                .unwrap();
+            let l_off_id = l_off["session_id"].as_str().unwrap().to_owned();
+            let _ = z_backend
+                .call("disconnect", json!({"session_id": l_off_id, "keep_tab": true}), Actor::User)
+                .await
+                .unwrap();
+
+            // 2) 活动会话存在时直接删除连接配置应成功.
+            let l_removed = z_backend
+                .call("remove_connection", json!({"connection_id": z_saved.id}), Actor::User)
+                .await
+                .unwrap();
+            assert_eq!(l_removed["removed"], json!(true));
+
+            // 3) 列表、排序表与最近记录已移除; 标签 1 活动会话保留名称与主机继续使用; 标签 2 离线标签回落为空标签.
+            let l_user_state = z_backend.call("state", json!({}), Actor::User).await.unwrap();
+            assert!(l_user_state["connections"].as_array().unwrap().is_empty());
+            let l_settings = z_store.settings().unwrap();
+            assert!(!l_settings.recent_connections.contains(&z_saved.id));
+            assert!(!l_settings.connection_order.contains(&z_saved.id));
+
+            let l_sessions = l_user_state["sessions"].as_array().unwrap();
+            let l_tab1 = l_sessions.iter().find(|c| c["session_id"] == l_live_id).unwrap();
+            assert_eq!(l_tab1["empty"], json!(false));
+            assert_eq!(l_tab1["name"], json!("prod-web"));
+            assert_eq!(l_tab1["host"], json!("192.168.10.99"));
+
+            let l_tab2 = l_sessions.iter().find(|c| c["session_id"] == l_off_id).unwrap();
+            assert_eq!(l_tab2["empty"], json!(true));
+            assert_eq!(l_tab2["status"], json!("empty"));
+            assert!(l_tab2["connection_id"].is_null());
+
+            // 4) MCP 侧立即撤销权限, 不再可见已删连接的会话.
+            let l_mcp_state = z_backend.call("state", json!({}), Actor::Mcp).await.unwrap();
+            assert!(l_mcp_state["sessions"].as_array().unwrap().is_empty());
+
+            // 5) 活动标签后续断开并保留标签时, 自动转为干净空标签而非脏引用.
+            let _ = z_backend
+                .call("disconnect", json!({"session_id": l_live_id, "keep_tab": true}), Actor::User)
+                .await
+                .unwrap();
+            let l_after = z_backend.call("state", json!({}), Actor::User).await.unwrap();
+            let l_tab1_after = l_after["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["session_id"] == l_live_id)
+                .unwrap();
+            assert_eq!(l_tab1_after["empty"], json!(true));
+            assert_eq!(l_tab1_after["status"], json!("empty"));
+            assert!(l_tab1_after["connection_id"].is_null());
+        });
+        let _ = std::fs::remove_dir_all(&z_dir);
     }
 }
