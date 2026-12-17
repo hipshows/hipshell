@@ -389,6 +389,7 @@ struct LinkSlot {
     last_upload_sample: Option<(u64, Instant)>,
     lemon: bool,
     last_used_at: Instant,
+    shared_bidir: Arc<AtomicBool>,
 }
 
 impl LinkSlot {
@@ -415,6 +416,7 @@ impl LinkSlot {
             last_upload_sample: None,
             lemon: false,
             last_used_at: now,
+            shared_bidir: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -485,11 +487,17 @@ impl LinkSlot {
         self.has_upload() && self.has_download()
     }
 
+    fn sync_shared_bidir(&self) {
+        self.shared_bidir
+            .store(self.is_shared_bidirectional(), Ordering::Release);
+    }
+
     fn inc_busy(&mut self, lane: TransferLane) {
         match lane {
             TransferLane::Upload => self.upload_busy = self.upload_busy.saturating_add(1),
             TransferLane::Download => self.download_busy = self.download_busy.saturating_add(1),
         }
+        self.sync_shared_bidir();
     }
 
     fn dec_busy(&mut self, lane: TransferLane) {
@@ -497,6 +505,7 @@ impl LinkSlot {
             TransferLane::Upload => self.upload_busy = self.upload_busy.saturating_sub(1),
             TransferLane::Download => self.download_busy = self.download_busy.saturating_sub(1),
         }
+        self.sync_shared_bidir();
     }
 
     fn inc_reserved(&mut self, lane: TransferLane) {
@@ -506,6 +515,7 @@ impl LinkSlot {
                 self.reserved_download = self.reserved_download.saturating_add(1)
             }
         }
+        self.sync_shared_bidir();
     }
 
     fn dec_reserved(&mut self, lane: TransferLane) {
@@ -515,6 +525,7 @@ impl LinkSlot {
                 self.reserved_download = self.reserved_download.saturating_sub(1)
             }
         }
+        self.sync_shared_bidir();
     }
 
     fn drain_idle_into(&mut self, out: &mut Vec<Arc<dyn SftpClient>>) -> usize {
@@ -602,6 +613,7 @@ struct PoolInner {
     fallback_opening: usize,
     fallback_max_channels: usize,
     fallback_idle_channel: Option<IdleChannel>,
+    fallback_shared_bidir: Arc<AtomicBool>,
 }
 
 impl PoolInner {
@@ -626,7 +638,35 @@ impl PoolInner {
             fallback_opening: 0,
             fallback_max_channels: FALLBACK_PRIMARY_MAX_CHANNELS,
             fallback_idle_channel: None,
+            fallback_shared_bidir: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn inc_fallback_busy(&mut self, lane: TransferLane) -> bool {
+        match lane {
+            TransferLane::Upload => {
+                self.fallback_upload_busy = self.fallback_upload_busy.saturating_add(1);
+            }
+            TransferLane::Download => {
+                self.fallback_download_busy = self.fallback_download_busy.saturating_add(1);
+            }
+        }
+        let shared = self.fallback_upload_busy > 0 && self.fallback_download_busy > 0;
+        self.fallback_shared_bidir.store(shared, Ordering::Release);
+        shared
+    }
+
+    fn dec_fallback_busy(&mut self, lane: TransferLane) {
+        match lane {
+            TransferLane::Upload => {
+                self.fallback_upload_busy = self.fallback_upload_busy.saturating_sub(1);
+            }
+            TransferLane::Download => {
+                self.fallback_download_busy = self.fallback_download_busy.saturating_sub(1);
+            }
+        }
+        let shared = self.fallback_upload_busy > 0 && self.fallback_download_busy > 0;
+        self.fallback_shared_bidir.store(shared, Ordering::Release);
     }
 
     fn fallback_in_use(&self) -> usize {
@@ -1425,6 +1465,7 @@ impl TransferPool {
             let draining = std::mem::take(&mut inner.draining_slots);
             for mut slot in slots.into_iter().chain(draining.into_iter()) {
                 slot.retired = true;
+                slot.shared_bidir.store(false, Ordering::Release);
                 slot.drain_idle_into(&mut to_abort);
                 to_force_close.push(slot.link);
             }
@@ -1590,6 +1631,16 @@ impl TransferPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .force_closed
+    }
+
+    /// 零分配快速判断池内是否存在活跃或排空中的独立传输专连 (供高频进度回调判定主连兜底态).
+    pub fn has_dedicated_links(&self) -> bool {
+        let inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !inner.slots.is_empty() || !inner.draining_slots.is_empty()
     }
 
     /// 导出连接池实时快照, 供遥测与诊断报告读取.
@@ -2207,6 +2258,7 @@ impl TransferPool {
             slot.inc_busy(lane);
             slot.last_used_at = now;
             let degraded_shared = slot.is_shared_bidirectional();
+            let shared_bidir = Arc::clone(&slot.shared_bidir);
             let meta = slot.meta.clone();
             return AcquirePlan::ImmediateLease(ChannelLease {
                 shared: self.shared.clone(),
@@ -2214,6 +2266,7 @@ impl TransferPool {
                 meta,
                 lane,
                 degraded_shared,
+                shared_bidir,
                 reused_idle: true,
                 fallback_primary: false,
                 healthy: AtomicBool::new(true),
@@ -2383,6 +2436,7 @@ impl TransferPool {
                     slot.suspect = false;
                 }
                 let degraded_shared = slot.is_shared_bidirectional();
+                let shared_bidir = Arc::clone(&slot.shared_bidir);
                 reserve.disarm();
                 Ok(ChannelLease {
                     shared: self.shared.clone(),
@@ -2390,6 +2444,7 @@ impl TransferPool {
                     meta,
                     lane,
                     degraded_shared,
+                    shared_bidir,
                     reused_idle,
                     fallback_primary: false,
                     healthy: AtomicBool::new(true),
@@ -2520,6 +2575,7 @@ impl TransferPool {
             Reused {
                 sftp: Arc<dyn SftpClient>,
                 degraded_shared: bool,
+                shared_bidir: Arc<AtomicBool>,
             },
             Open(FallbackReserveGuard),
             Wait(Duration),
@@ -2580,6 +2636,8 @@ impl TransferPool {
                     } else {
                         if inner.fallback_link_id != Some(meta.link_id) {
                             inner.drain_fallback_idle(&mut to_abort);
+                            inner.fallback_shared_bidir.store(false, Ordering::Release);
+                            inner.fallback_shared_bidir = Arc::new(AtomicBool::new(false));
                             inner.fallback_link_id = Some(meta.link_id);
                             let cap = if meta.max_channels == 0 {
                                 FALLBACK_PRIMARY_MAX_CHANNELS
@@ -2593,21 +2651,12 @@ impl TransferPool {
                         let cap = inner.fallback_max_channels.max(1);
                         if inner.fallback_in_use() < cap {
                             if let Some(idle) = inner.fallback_idle_channel.take() {
-                                match lane {
-                                    TransferLane::Upload => {
-                                        inner.fallback_upload_busy =
-                                            inner.fallback_upload_busy.saturating_add(1);
-                                    }
-                                    TransferLane::Download => {
-                                        inner.fallback_download_busy =
-                                            inner.fallback_download_busy.saturating_add(1);
-                                    }
-                                }
-                                let degraded_shared = inner.fallback_upload_busy > 0
-                                    && inner.fallback_download_busy > 0;
+                                let degraded_shared = inner.inc_fallback_busy(lane);
+                                let shared_bidir = Arc::clone(&inner.fallback_shared_bidir);
                                 FallbackStep::Reused {
                                     sftp: idle.sftp,
                                     degraded_shared,
+                                    shared_bidir,
                                 }
                             } else {
                                 inner.fallback_opening = inner.fallback_opening.saturating_add(1);
@@ -2638,6 +2687,7 @@ impl TransferPool {
                 FallbackStep::Reused {
                     sftp,
                     degraded_shared,
+                    shared_bidir,
                 } => {
                     return Ok(Some(ChannelLease {
                         shared: self.shared.clone(),
@@ -2645,6 +2695,7 @@ impl TransferPool {
                         meta,
                         lane,
                         degraded_shared,
+                        shared_bidir,
                         reused_idle: true,
                         fallback_primary: true,
                         healthy: AtomicBool::new(true),
@@ -2737,23 +2788,18 @@ impl TransferPool {
                         } else {
                             reserve.disarm();
                             inner.fallback_opening = inner.fallback_opening.saturating_sub(1);
-                            inner.fallback_link_id = Some(meta.link_id);
-                            match lane {
-                                TransferLane::Upload => {
-                                    inner.fallback_upload_busy =
-                                        inner.fallback_upload_busy.saturating_add(1);
-                                }
-                                TransferLane::Download => {
-                                    inner.fallback_download_busy =
-                                        inner.fallback_download_busy.saturating_add(1);
-                                }
+                            if inner.fallback_link_id != Some(meta.link_id) {
+                                inner.fallback_shared_bidir.store(false, Ordering::Release);
+                                inner.fallback_shared_bidir = Arc::new(AtomicBool::new(false));
+                                inner.fallback_link_id = Some(meta.link_id);
                             }
-                            Ok(inner.fallback_upload_busy > 0 && inner.fallback_download_busy > 0)
+                            let degraded_shared = inner.inc_fallback_busy(lane);
+                            Ok((degraded_shared, Arc::clone(&inner.fallback_shared_bidir)))
                         }
                     };
 
                     match commit_res {
-                        Ok(degraded_shared) => {
+                        Ok((degraded_shared, shared_bidir)) => {
                             self.shared.state_notify.notify_waiters();
                             return Ok(Some(ChannelLease {
                                 shared: self.shared.clone(),
@@ -2761,6 +2807,7 @@ impl TransferPool {
                                 meta,
                                 lane,
                                 degraded_shared,
+                                shared_bidir,
                                 reused_idle: false,
                                 fallback_primary: true,
                                 healthy: AtomicBool::new(true),
@@ -2876,6 +2923,7 @@ pub struct ChannelLease {
     pub meta: PoolLinkMeta,
     pub lane: TransferLane,
     pub degraded_shared: bool,
+    shared_bidir: Arc<AtomicBool>,
     reused_idle: bool,
     fallback_primary: bool,
     healthy: AtomicBool,
@@ -2914,15 +2962,10 @@ impl ChannelLease {
         self.fallback_primary
     }
 
-    /// 实时判断本租约所在连接当前是否存在双向共连 (供运行中下载流动态压低在途预算至 `<= 512 KiB`,
+    /// 无锁实时判断本租约所在连接当前是否存在双向共连 (供运行中下载流动态压低在途预算至 `<= 512 KiB`,
     /// 对向任务结束后即刻恢复 `false`, 避免下载在上传完成后继续被限流).
     pub fn is_shared_bidirectional(&self) -> bool {
-        let inner = self
-            .shared
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        inner.is_link_shared_bidirectional(self.meta.link_id)
+        self.shared_bidir.load(Ordering::Acquire)
     }
 
     /// 上报本租约所在专连在当前方向上的近期实测吞吐速率 (bytes/s), 透传给连接池执行 ECMP 劣质连接检测.
@@ -2998,15 +3041,7 @@ impl ChannelLease {
                     .inner
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                match self.lane {
-                    TransferLane::Upload => {
-                        inner.fallback_upload_busy = inner.fallback_upload_busy.saturating_sub(1);
-                    }
-                    TransferLane::Download => {
-                        inner.fallback_download_busy =
-                            inner.fallback_download_busy.saturating_sub(1);
-                    }
-                }
+                inner.dec_fallback_busy(self.lane);
                 inner.prune_fallback_idle(
                     now,
                     self.shared.config.idle_channel_ttl,
@@ -3264,16 +3299,7 @@ fn is_cancelled(rx: &watch::Receiver<bool>) -> bool {
     *rx.borrow()
 }
 
-async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow_and_update() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow_and_update() {
-            return;
-        }
-    }
-}
+use super::telemetry::wait_cancelled as wait_watch_true;
 
 fn abort_all(clients: Vec<Arc<dyn SftpClient>>) {
     for client in clients {
@@ -5213,5 +5239,41 @@ mod tests {
         drop(l_ded);
         drop(f2);
         drop(f1);
+    }
+
+    #[tokio::test]
+    async fn has_dedicated_links_and_lock_free_shared_bidirectional_stay_synced() {
+        let dialer = FakeDialer::new();
+        let cfg = PoolConfig {
+            max_conns: 1,
+            single_dir_max_conns: 1,
+            expand_gap: Duration::ZERO,
+            ..PoolConfig::default()
+        };
+        let pool = TransferPool::with_config(dialer, cfg);
+        assert!(!pool.has_dedicated_links());
+
+        let (_tx, cancel_rx) = watch::channel(false);
+        let dl = pool
+            .acquire_channel(TransferLane::Download, &cancel_rx)
+            .await
+            .unwrap();
+        assert!(pool.has_dedicated_links());
+        assert!(!dl.is_shared_bidirectional());
+        assert!(!pool.is_link_shared_bidirectional(dl.link_id()));
+
+        let ul = pool
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(dl.link_id(), ul.link_id());
+        assert!(dl.is_shared_bidirectional());
+        assert!(ul.is_shared_bidirectional());
+        assert!(pool.is_link_shared_bidirectional(dl.link_id()));
+
+        drop(ul);
+        assert!(!dl.is_shared_bidirectional());
+        assert!(!pool.is_link_shared_bidirectional(dl.link_id()));
+        drop(dl);
     }
 }

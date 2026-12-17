@@ -1169,16 +1169,7 @@ impl Drop for PendingWriteGuard {
     }
 }
 
-async fn wait_closed(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow_and_update() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow_and_update() {
-            return;
-        }
-    }
-}
+use super::telemetry::wait_cancelled as wait_closed;
 
 /// 基于 `russh 0.65.4` `Channel::split()` 的高性能零拷贝 SFTP v3 客户端.
 ///

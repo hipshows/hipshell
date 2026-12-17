@@ -1,5 +1,5 @@
 use crate::{
-    backend::{Backend, TerminalColor, TerminalView, local_file_name, local_name_key},
+    backend::{Backend, TerminalColor, TerminalRunData, TerminalView, UserStateSnapshot, local_file_name, local_name_key},
     i18n::{self, is_en, localize_error as friendly_error, t},
     model::Actor,
 };
@@ -8,6 +8,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     rc::Rc,
     sync::{
         Arc, Mutex, PoisonError,
@@ -67,6 +68,8 @@ thread_local! {
     static SELECTION_SPANS_BASELINE: RefCell<Option<String>> = const { RefCell::new(None) };
     // 文件列表选区追踪器: 缓存 path -> 行索引与有序已选索引集合, 支持 O(1) 原地更新变更行.
     static FILE_SELECTION: RefCell<FileSelectionTracker> = RefCell::default();
+    // 终态任务行缓存: 结合后端不可变 Arc<Value> 做 O(1) 指针命中复用, 避免 500ms 轮询重复格式化已完成任务.
+    static TASK_CACHE: RefCell<TaskRowCache> = RefCell::default();
 }
 
 pub(crate) fn rendered_history_base() -> Option<u64> {
@@ -88,31 +91,14 @@ fn clear_terminal_selection_ui(c_ui: &AppWindow) {
 }
 
 pub(crate) fn set_file_rows(c_ui: &AppWindow, c_rows: Vec<FileRow>) {
-    let z_len = c_rows.len();
-    let z_first = c_rows.first().map(|c| c.path.clone()).unwrap_or_default();
-    let z_last = c_rows.last().map(|c| c.path.clone()).unwrap_or_default();
-    let mut z_paths = Vec::with_capacity(z_len);
-    let mut z_path_to_idx = HashMap::with_capacity(z_len);
-    let mut z_selected = BTreeSet::new();
-    for (i, l_row) in c_rows.iter().enumerate() {
-        if l_row.selected {
-            z_selected.insert(i);
-        }
-        z_path_to_idx.insert(l_row.path.clone(), i);
-        z_paths.push(l_row.path.clone());
-    }
-    let z_model = Rc::new(VecModel::from(c_rows));
-    let z_ptr = Rc::as_ptr(&z_model) as usize;
-    FILE_SELECTION.with_borrow_mut(|c| {
-        c.model_ptr = z_ptr;
-        c.row_count = z_len;
-        c.first_path = z_first;
-        c.last_path = z_last;
-        c.path_to_idx = z_path_to_idx;
-        c.paths = z_paths;
-        c.selected = z_selected;
-    });
-    c_ui.set_files(ModelRc::from(z_model));
+    // 选区索引延后至首次点击/全选/清除时懒同步, 避免浏览或切换大目录时预构建 HashMap.
+    FILE_SELECTION.with_borrow_mut(FileSelectionTracker::reset);
+    c_ui.set_files(ModelRc::new(VecModel::from(c_rows)));
+}
+
+pub(crate) fn restore_file_rows(c_ui: &AppWindow, c_model: ModelRc<FileRow>) {
+    FILE_SELECTION.with_borrow_mut(FileSelectionTracker::reset);
+    c_ui.set_files(c_model);
 }
 
 pub(crate) fn clear_file_rows(c_ui: &AppWindow) {
@@ -295,26 +281,32 @@ pub fn run(
     c_backend: Arc<Backend>,
     c_runtime: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
+    let z_settings = c_backend.settings_raw();
+    // 建窗与首份状态快照并发执行, 避免首屏等待 250ms 定时器才出现连接与标签.
+    let (z_init_tx, mut z_init_rx) = tokio::sync::oneshot::channel();
+    {
+        let l_backend = c_backend.clone();
+        c_runtime.spawn_blocking(move || {
+            let _ = z_init_tx.send(l_backend.state_snapshot());
+        });
+    }
     let z_ui = AppWindow::new()?;
     // 对外显示完整版本号, 如 Ver.1.9.1; 版本号只在 Cargo.toml 维护.
     z_ui.set_app_version(concat!("Ver.", env!("CARGO_PKG_VERSION")).into());
-    let z_settings = c_runtime.block_on(c_backend.call("get_settings", json!({}), Actor::User))?;
-    let z_lang = i18n::from_code(string(&z_settings, "language"));
+    let z_lang = i18n::from_code(&z_settings.language);
     i18n::set(z_lang);
     z_ui.set_language_index(z_lang as i32);
-    let z_dark = z_settings
-        .get("dark_theme")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let z_dark = z_settings.dark_theme;
     z_ui.set_theme_index(if z_dark { 0 } else { 1 });
     // 窗口已就绪时立即同步系统标题栏外观 (首次建窗后 native_drop::install 还会补调一次).
     crate::native_drop::apply_window_theme(z_ui.window(), !z_dark);
     z_ui.set_is_macos(cfg!(target_os = "macos"));
-    restore_layout(&z_ui, z_settings.get("layout").unwrap_or(&Value::Null));
-    // 启动时同步把恢复后的监控侧栏展开状态告知后台 (监控仅在展开时运行), 避免异步无序到达.
+    restore_layout(&z_ui, &z_settings.layout);
+    // 桌面界面启动即开启监控 (无论侧栏是否展开, 保证折叠态竖条实时更新且展开立即可见历史曲线;
+    // 后台仍只采集当前活跃且带终端的标签, 窗口最小化时自动暂停并保留快照).
     {
         let _l_guard = c_runtime.enter();
-        c_backend.set_monitor_enabled(z_ui.get_monitor_expanded());
+        c_backend.set_monitor_enabled(true);
     }
     // 恢复默认布局 (面板已在界面复位): 取消最大化, 窗口回到默认大小并在当前显示器居中, 保存的布局清为默认.
     let (z_backend, z_runtime, z_weak) = (c_backend.clone(), c_runtime.clone(), z_ui.as_weak());
@@ -378,8 +370,8 @@ pub fn run(
     });
     apply_mcp_settings(
         &z_ui,
-        z_settings.get("mcp_enabled").and_then(Value::as_bool).unwrap_or(true),
-        z_settings.get("mcp_port").and_then(Value::as_u64).unwrap_or(u64::from(crate::mcp::DEFAULT_PORT)),
+        z_settings.mcp_enabled,
+        u64::from(z_settings.mcp_port),
         &c_runtime.block_on(c_backend.mcp_status()),
     );
     let z_backend = c_backend.clone();
@@ -434,9 +426,28 @@ pub fn run(
             });
         });
     });
+    let z_font = if z_settings.terminal_font.is_empty() {
+        if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" }
+    } else {
+        z_settings.terminal_font.as_str()
+    };
     let z_font_dir = crate::fonts::directory(c_backend.data_dir());
-    crate::fonts::register_downloaded(&z_font_dir);
-    apply_fonts(&z_ui);
+    // 启动仅按需注册当前选用的非系统字体, 全量等宽字体枚举与字体目录扫描延后至首次打开设置页.
+    crate::fonts::register_startup_font(&z_font_dir, z_font);
+    z_ui.set_terminal_font(z_font.into());
+    z_ui.set_term_font_size(f64::from(z_settings.terminal_font_size).clamp(9.0, 28.0) as f32);
+    let z_fonts_loaded = Rc::new(Cell::new(false));
+    let z_weak = z_ui.as_weak();
+    let z_prepare_dir = z_font_dir.clone();
+    z_ui.on_prepare_fonts(move || {
+        if z_fonts_loaded.replace(true) {
+            return;
+        }
+        if let Some(l_ui) = z_weak.upgrade() {
+            crate::fonts::register_downloaded(&z_prepare_dir);
+            apply_fonts(&l_ui);
+        }
+    });
     // 状态栏按关键字区分错误提示, 错误保留更久并标红.
     let z_weak = z_ui.as_weak();
     z_ui.on_font_index(move |c_name| {
@@ -488,31 +499,30 @@ pub fn run(
             });
         });
     });
-    let z_font = string(&z_settings, "terminal_font");
-    z_ui.set_terminal_font(
-        if z_font.is_empty() {
-            if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" }
-        } else {
-            z_font
-        }
-        .into(),
-    );
-    z_ui.set_term_font_size(number(&z_settings, "terminal_font_size").clamp(9.0, 28.0) as f32);
     let z_backend = c_backend.clone();
     let z_runtime = c_runtime.clone();
     let z_weak = z_ui.as_weak();
     z_ui.on_terminal_font_changed(move |c_family, c_size| {
         dispatch(&z_runtime, &z_backend, z_weak.clone(), "set_terminal_font", json!({"family":c_family.as_str(),"size":c_size}));
     });
-    z_ui.set_tab_show_group(z_settings.get("tab_show_group").and_then(Value::as_bool).unwrap_or(true));
+    z_ui.set_tab_show_group(z_settings.tab_show_group);
     // 已保存的目录可能被移除, 保留设置并在下载时创建.
-    let z_download_dir = Some(string(&z_settings, "download_dir")).filter(|c| std::path::Path::new(c).is_absolute()).map(str::to_owned);
+    let z_download_dir = (!z_settings.download_dir.is_empty() && std::path::Path::new(&z_settings.download_dir).is_absolute())
+        .then(|| z_settings.download_dir.clone());
     z_ui.set_download_dir(z_download_dir.unwrap_or_else(desktop_dir).into());
     SHOW_GROUP.set(z_ui.get_tab_show_group());
     // 连接管理列宽: 配置中个数不对时用默认; 拖动松开后整组保存.
-    let z_columns = z_settings.get("connection_columns").and_then(Value::as_array).filter(|c| c.len() == 5)
-        .map(|c| c.iter().map(|l| l.as_u64().unwrap_or(80) as i32).collect::<Vec<_>>())
-        .unwrap_or_else(|| crate::config::CONNECTION_COLUMNS.iter().map(|c| *c as i32).collect());
+    let z_columns: [i32; 5] = if z_settings.connection_columns.len() == 5 {
+        [
+            z_settings.connection_columns[0] as i32,
+            z_settings.connection_columns[1] as i32,
+            z_settings.connection_columns[2] as i32,
+            z_settings.connection_columns[3] as i32,
+            z_settings.connection_columns[4] as i32,
+        ]
+    } else {
+        crate::config::CONNECTION_COLUMNS.map(|c| c as i32)
+    };
     z_ui.set_conn_col_host(z_columns[0]);
     z_ui.set_conn_col_port(z_columns[1]);
     z_ui.set_conn_col_user(z_columns[2]);
@@ -526,15 +536,15 @@ pub fn run(
         let z_columns = [z_ui.get_conn_col_host(), z_ui.get_conn_col_port(), z_ui.get_conn_col_user(), z_ui.get_conn_col_auth(), z_ui.get_conn_col_proxy()];
         dispatch(&z_runtime, &z_backend, z_weak.clone(), "set_connection_columns", json!({"columns":z_columns}));
     });
-    z_ui.set_terminal_history_limit(number(&z_settings, "terminal_scrollback") as i32);
+    z_ui.set_terminal_history_limit(z_settings.terminal_scrollback as i32);
     let z_backend = c_backend.clone();
     let z_runtime = c_runtime.clone();
     let z_weak = z_ui.as_weak();
     z_ui.on_terminal_history_changed(move |c_lines| {
         dispatch(&z_runtime, &z_backend, z_weak.clone(), "set_terminal_scrollback", json!({"lines":c_lines}));
     });
-    let z_concurrency = (number(&z_settings, "transfer_concurrency") as u32).clamp(1, crate::config::MAX_TRANSFER_CONCURRENCY);
-    let z_batch = (number(&z_settings, "transfer_batch") as u32).clamp(1, crate::config::MAX_TRANSFER_BATCH);
+    let z_concurrency = z_settings.transfer_concurrency.clamp(1, crate::config::MAX_TRANSFER_CONCURRENCY);
+    let z_batch = z_settings.transfer_batch.clamp(1, crate::config::MAX_TRANSFER_BATCH);
     z_ui.set_transfer_concurrency(z_concurrency as i32);
     z_ui.set_transfer_batch_limit(z_batch as i32);
     let (z_limits_tx, mut z_limits_rx) = tokio::sync::watch::channel((z_concurrency, z_batch));
@@ -566,7 +576,7 @@ pub fn run(
             }
         }
     });
-    let z_state = Arc::new(Mutex::new(Value::Null));
+    let z_state: Arc<Mutex<Option<UserStateSnapshot>>> = Arc::new(Mutex::new(None));
     // 已渲染的终端画面: (会话, 序号, 滚动偏移).
     let z_sequence = Arc::new(Mutex::new((String::new(), u64::MAX, -1)));
     // 空闲早退上次已确认的终端元数据快照: (会话, 连接代次, 元数据序号, 目标行, 目标列).
@@ -636,40 +646,36 @@ pub fn run(
             return;
         };
         let z_active = z_ui.get_active_session();
-        let z_session = array(&z_state, "sessions")
-            .iter()
-            .find(|c| string(c, "session_id") == z_active.as_str());
+        let z_session = z_state.as_ref().and_then(|c| {
+            json_array(&c.sessions)
+                .iter()
+                .find(|l| string(l, "session_id") == z_active.as_str())
+        });
         apply_monitor_processes(&z_ui, z_session);
         apply_monitor_history(&z_ui, z_session);
     });
+    // 侧栏收起时后台监控照常运行以驱动折叠栏 MiniBar, 仅跳过曲线/进程/MCP 详情渲染; 展开瞬间从快照立即补刷.
     let z_snapshot = z_state.clone();
     let z_weak = z_ui.as_weak();
-    let (z_backend, z_runtime) = (c_backend.clone(), c_runtime.clone());
     z_ui.on_monitor_toggled(move |c_expanded| {
-        // 同步按点击顺序通知后台, 避免快速展开/收起时并发 spawn 乱序导致前后端开关反转.
-        {
-            let _l_guard = z_runtime.enter();
-            z_backend.set_monitor_enabled(c_expanded);
+        if !c_expanded {
+            return;
         }
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
-        if !c_expanded {
-            // 收起停流后立即归零折叠栏 MiniBar, 避免残留停流前的占用率.
-            apply_monitor_usage(&z_ui, None);
-            return;
-        }
         let Ok(z_state) = z_snapshot.lock() else {
             return;
         };
-        if z_state.is_null() {
+        let Some(z_state) = z_state.as_ref() else {
             return;
-        }
+        };
         let z_active = z_ui.get_active_session();
-        let z_session = array(&z_state, "sessions")
+        let z_session = json_array(&z_state.sessions)
             .iter()
             .find(|c| string(c, "session_id") == z_active.as_str());
-        apply_mcp_status(&z_ui, &z_state["mcp_status"]);
+        apply_mcp_status(&z_ui, &z_state.mcp_status);
+        apply_monitor_usage(&z_ui, z_session);
         apply_monitor_history(&z_ui, z_session);
         apply_monitor_processes(&z_ui, z_session);
     });
@@ -684,7 +690,7 @@ pub fn run(
         i18n::set(z_next);
         if let Some(z_ui) = z_weak.upgrade() {
             let l_state = z_lang_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            refresh_language_ui(&z_ui, &l_state, &z_lang_answers);
+            refresh_language_ui(&z_ui, l_state.as_ref(), &z_lang_answers);
         }
         let _ = z_lang_tx.send(z_next);
     });
@@ -716,9 +722,9 @@ pub fn run(
     z_ui.on_tab_show_group_changed(move |c_show| {
         SHOW_GROUP.set(c_show);
         if let Some(z_ui) = z_weak.upgrade() {
-            let l_state = z_last_state.lock().unwrap().clone();
-            if !l_state.is_null() {
-                apply_state(&z_ui, &l_state, None, &z_group_answers);
+            let l_state = z_last_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(l_snap) = l_state.as_ref() {
+                apply_state_snapshot(&z_ui, l_snap, None, &z_group_answers);
             }
         }
         dispatch(&z_runtime, &z_backend, z_weak.clone(), "set_tab_show_group", json!({"show":c_show}));
@@ -835,7 +841,7 @@ pub fn run(
                 l_tx
             });
             if z_worker.try_send((z_msg, z_epoch)).is_err() {
-                show_notice(z_weak.clone(), NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again").into());
+                show_notice(z_weak.clone(), NOTE_WARN, input_queue_full_notice().into());
             }
         }
     });
@@ -859,9 +865,7 @@ pub fn run(
             };
             let z_session = z_ui.get_active_session().to_string();
             if !z_confirm {
-                if !enqueue_input(&z_tx, z_session, z_encode(&z_ui, z_text), 0) {
-                    notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
-                }
+                enqueue_or_warn(&z_ui, &z_tx, z_session, TerminalInputMsg::Text(z_encode(&z_ui, z_text)), 0);
                 return;
             }
             static PASTE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
@@ -870,10 +874,19 @@ pub fn run(
             };
             // 弹窗期间标签可能已重连、终端重开 (界面或 MCP 发起) 或切到别的标签: 记下会话代次、终端代次与输入代次,
             // 确认时不一致就不发送; 终端代次再随输入交给后台核对, 覆盖界面状态尚未刷新的间隙.
-            let z_link = |c_state: &Mutex<Value>, c_id: &str| array(&c_state.lock().unwrap(), "sessions").iter()
-                .find(|c| string(c, "session_id") == c_id)
-                .map(|c| (number(c, "link"), c.get("terminal").and_then(Value::as_u64).unwrap_or(0)))
-                .unwrap_or_default();
+            let z_link = |c_state: &Mutex<Option<UserStateSnapshot>>, c_id: &str| {
+                c_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|c| {
+                        json_array(&c.sessions)
+                            .iter()
+                            .find(|l| string(l, "session_id") == c_id)
+                            .map(|l| (number(l, "link"), l.get("terminal").and_then(Value::as_u64).unwrap_or(0)))
+                    })
+                    .unwrap_or_default()
+            };
             let z_mark = (z_link(&z_paste_state, &z_session), z_tx.1.lock().unwrap().get(&z_session).copied().unwrap_or(0));
             let (z_tx, z_weak, z_paste_state) = (z_tx.clone(), z_weak.clone(), z_paste_state.clone());
             z_runtime.spawn(async move {
@@ -898,9 +911,7 @@ pub fn run(
                             notify(&c_ui, NOTE_WARN, t("终端已切换或重新连接, 粘贴已取消", "Terminal changed or reconnected; paste cancelled"));
                             return;
                         }
-                        if !enqueue_input(&z_tx, z_session, z_encode(&c_ui, z_text), z_mark.0.1) {
-                            notify(&c_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
-                        }
+                        enqueue_or_warn(&c_ui, &z_tx, z_session, TerminalInputMsg::Text(z_encode(&c_ui, z_text)), z_mark.0.1);
                     });
                 }
             });
@@ -911,9 +922,7 @@ pub fn run(
     z_ui.on_terminal_wheel(move |c_lines, c_row, c_col, c_modifiers| {
         let Some(z_ui) = z_weak.upgrade() else { return false; };
         let z_msg = terminal_wheel_payload(c_lines, c_row, c_col, c_modifiers, z_ui.get_mouse_mode(), z_ui.get_application_cursor());
-        if !enqueue_input_msg(&z_tx, z_ui.get_active_session().to_string(), z_msg, 0) {
-            notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
-        }
+        enqueue_or_warn(&z_ui, &z_tx, z_ui.get_active_session().to_string(), z_msg, 0);
         true
     });
     let z_weak = z_ui.as_weak();
@@ -946,9 +955,7 @@ pub fn run(
             TerminalKeyAction::Pass => 0,
             TerminalKeyAction::Swallow => 2,
             TerminalKeyAction::Send(z_data) => {
-                if !enqueue_input(&z_tx, z_ui.get_active_session().to_string(), z_data, 0) {
-                    notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
-                }
+                enqueue_or_warn(&z_ui, &z_tx, z_ui.get_active_session().to_string(), TerminalInputMsg::Text(z_data), 0);
                 1
             }
         }
@@ -960,11 +967,15 @@ pub fn run(
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
-        let z_state = z_snapshot.lock().unwrap();
-        let z_connection = array(&z_state, "connections")
-            .iter()
-            .find(|c_item| string(c_item, "id") == c_id.as_str())
-            .cloned()
+        let z_state = z_snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_connection = z_state
+            .as_ref()
+            .and_then(|c| {
+                json_array(&c.connections)
+                    .iter()
+                    .find(|c_item| string(c_item, "id") == c_id.as_str())
+                    .cloned()
+            })
             .unwrap_or(json!({}));
         z_ui.set_edit_id(c_id.clone());
         z_ui.set_edit_name(string(&z_connection, "name").into());
@@ -1093,10 +1104,12 @@ pub fn run(
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
-        let z_state = z_snapshot.lock().unwrap();
-        let z_command = array(&z_state, "quick_commands")
-            .iter()
-            .find(|c| string(c, "id") == c_id.as_str());
+        let z_state = z_snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_command = z_state.as_ref().and_then(|c| {
+            json_array(&c.quick_commands)
+                .iter()
+                .find(|l| string(l, "id") == c_id.as_str())
+        });
         z_ui.set_saved_command_id(c_id);
         z_ui.set_saved_command_name(z_command.map(|c| string(c, "name")).unwrap_or("").into());
         let z_group = z_command
@@ -1162,10 +1175,11 @@ pub fn run(
                 // 从最近状态快照立即回填连接 ID、断开原因与监控元数据 (try_lock 避开 apply_state 重入死锁);
                 // 新建标签尚未进入快照时清空旧标签的监控曲线、进程与 MiniBar, 防止残留上一服务器数据.
                 if let Ok(l_state) = z_view_snapshot.try_lock()
-                    && !l_state.is_null()
+                    && let Some(l_snap) = l_state.as_ref()
                 {
-                    if array(&l_state, "sessions").iter().any(|c| string(c, "session_id") == z_arg) {
-                        apply_active_session(&z_ui, &l_state, &z_arg);
+                    let l_sessions = json_array(&l_snap.sessions);
+                    if l_sessions.iter().any(|c| string(c, "session_id") == z_arg) {
+                        apply_active_session(&z_ui, l_sessions, json_array(&l_snap.connections), &z_arg, None);
                     } else {
                         apply_monitor_usage(&z_ui, None);
                         if z_ui.get_monitor_expanded() {
@@ -1184,16 +1198,17 @@ pub fn run(
             let (l_id, l_exists) = z_view_snapshot
                 .lock()
                 .ok()
-                .map(|c| {
-                    let l_cid = array(&c, "sessions")
+                .and_then(|c| {
+                    let l_snap = c.as_ref()?;
+                    let l_cid = json_array(&l_snap.sessions)
                         .iter()
                         .find(|l| string(l, "session_id") == z_arg)
                         .map(|l| string(l, "connection_id").to_owned())
                         .filter(|l| !l.is_empty());
                     let l_has = l_cid.as_deref().is_some_and(|l_id| {
-                        array(&c, "connections").iter().any(|l_conn| string(l_conn, "id") == l_id)
+                        json_array(&l_snap.connections).iter().any(|l_conn| string(l_conn, "id") == l_id)
                     });
-                    (l_cid, l_has)
+                    Some((l_cid, l_has))
                 })
                 .unwrap_or((None, false));
             match (l_id, l_exists) {
@@ -1288,9 +1303,7 @@ pub fn run(
         }
         if matches!(c_method.as_str(), "terminal_enter" | "terminal_clear" | "terminal_interrupt") {
             let z_data = match c_method.as_str() { "terminal_clear" => "\u{c}", "terminal_interrupt" => "\u{3}", _ => "\r" };
-            if !enqueue_input(&z_action_tx, z_session, z_data.into(), 0) {
-                notify(&z_ui, NOTE_WARN, t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again"));
-            }
+            enqueue_or_warn(&z_ui, &z_action_tx, z_session, TerminalInputMsg::Text(z_data.into()), 0);
             return;
         }
         if matches!(c_method.as_str(), "set_permissions" | "rename_file" | "delete_files" | "delete_files_fast" | "create_directory" | "create_file") {
@@ -1635,15 +1648,7 @@ pub fn run(
                 let z_plan = match l_prep {
                     Ok(Ok(l_plan)) => l_plan,
                     Ok(Err(l_name)) => {
-                        show_notice(
-                            z_weak,
-                            NOTE_ERROR,
-                            if is_en() {
-                                format!("Unable to generate a unique filename for {l_name}; download cancelled")
-                            } else {
-                                format!("无法为 {l_name} 生成可用的不重名目标, 已取消下载")
-                            },
-                        );
+                        show_notice(z_weak, NOTE_ERROR, unique_name_error(&l_name, false));
                         return;
                     }
                     Err(_) => {
@@ -1687,15 +1692,7 @@ pub fn run(
                                     }
                                 }
                                 Ok(Err(l_name)) => {
-                                    show_notice(
-                                        z_weak,
-                                        NOTE_ERROR,
-                                        if is_en() {
-                                            format!("Unable to generate a unique filename for {l_name}; download cancelled")
-                                        } else {
-                                            format!("无法为 {l_name} 生成可用的不重名目标, 已取消下载")
-                                        },
-                                    );
+                                    show_notice(z_weak, NOTE_ERROR, unique_name_error(&l_name, false));
                                     return;
                                 }
                                 Err(_) => {
@@ -1797,6 +1794,14 @@ pub fn run(
     let z_active_resize_timer = z_resize_timer.clone();
     let z_active_backend = c_backend.clone();
     let z_active_runtime = c_runtime.clone();
+    let z_init_backend = c_backend.clone();
+    let z_init_runtime = c_runtime.clone();
+    let z_init_state = z_state.clone();
+    let z_init_answers = z_answers.clone();
+    let z_init_input = z_input.clone();
+    let z_init_poll_clock = z_poll_clock.clone();
+    let z_init_state_rev = z_last_state_rev.clone();
+    let z_init_mcp_refresh = z_last_mcp_refresh_ms.clone();
     let z_tick_input = z_input.clone();
     let z_weak = z_ui.as_weak();
     // 定时器负责状态轮询、尺寸和滚动同步 (活跃时 250ms, 最小化暂停); 终端新输出与尺寸防抖另由即时通知/单次定时器唤醒.
@@ -1831,8 +1836,10 @@ pub fn run(
             let (l_needs_files, l_day_changed, l_has_pending_refresh) = {
                 let l_cached = z_state.lock().unwrap_or_else(PoisonError::into_inner);
                 let l_active = z_ui.get_active_session();
-                let l_active_connected = array(&l_cached, "sessions").iter().any(|c| {
-                    string(c, "session_id") == l_active.as_str() && string(c, "status") == "connected"
+                let l_active_connected = l_cached.as_ref().is_some_and(|c| {
+                    json_array(&c.sessions).iter().any(|l| {
+                        string(l, "session_id") == l_active.as_str() && string(l, "status") == "connected"
+                    })
                 });
                 let l_needs_files = if l_active_connected {
                     z_ui.get_remote_listed_session() != l_active
@@ -1844,36 +1851,22 @@ pub fn run(
                         || !z_ui.get_tree_loading().is_empty()
                         || !z_ui.get_remote_listed_session().is_empty()
                 };
-                let l_day_changed = !array(&l_cached, "tasks").is_empty() && LAST_LOCAL_DAY.get() != local_today();
+                let l_day_changed = l_cached.as_ref().is_some_and(|c| !c.tasks.is_empty())
+                    && LAST_LOCAL_DAY.get() != local_today();
                 let l_pending = PENDING_UPLOAD_REFRESH.with_borrow(|c| !c.is_empty());
                 (l_needs_files, l_day_changed, l_pending)
             };
             let l_need_state = l_state_rev_changed || l_needs_files || l_day_changed || l_has_pending_refresh;
             if !l_need_state && !l_need_task {
                 if let Ok(l_cached) = z_state.try_lock()
-                    && !l_cached.is_null()
+                    && let Some(l_snap) = l_cached.as_ref()
                 {
-                    let l_active = z_ui.get_active_session();
-                    if let Some(l_session) = array(&l_cached, "sessions")
-                        .iter()
-                        .find(|c| string(c, "session_id") == l_active.as_str())
-                        && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
-                    {
-                        let (l_text, l_waiting) = format_reconnect_status(l_session);
-                        z_ui.set_active_reconnect_waiting(l_waiting);
-                        z_ui.set_active_reconnect_text(l_text.into());
-                    }
-                    let l_now_ms = unix_now_ms();
-                    if z_ui.get_monitor_expanded()
-                        && mcp_relative_time_due(
-                            &l_cached["mcp_status"],
-                            z_last_mcp_refresh_ms.load(Ordering::Acquire),
-                            l_now_ms,
-                        )
-                    {
-                        z_last_mcp_refresh_ms.store(l_now_ms, Ordering::Release);
-                        apply_mcp_status(&z_ui, &l_cached["mcp_status"]);
-                    }
+                    refresh_idle_timers(
+                        &z_ui,
+                        json_array(&l_snap.sessions),
+                        &l_snap.mcp_status,
+                        &z_last_mcp_refresh_ms,
+                    );
                 }
                 z_state_busy.store(false, Ordering::Release);
             } else {
@@ -1882,7 +1875,7 @@ pub fn run(
                 let (
                     z_backend,
                     z_weak,
-                    z_state_busy,
+                    z_state_guard,
                     z_state,
                     z_answers,
                     z_refresh_runtime,
@@ -1894,7 +1887,7 @@ pub fn run(
                 ) = (
                     c_backend.clone(),
                     z_weak.clone(),
-                    z_state_busy.clone(),
+                    AtomicReleaseGuard(z_state_busy.clone()),
                     z_state.clone(),
                     z_answers.clone(),
                     c_runtime.clone(),
@@ -1905,34 +1898,21 @@ pub fn run(
                     z_last_mcp_refresh_ms.clone(),
                 );
                 c_runtime.spawn(async move {
-                    // 后台调用放进子任务: 万一 panic, 这里仍能释放忙标志.
-                    let z_calls = {
-                        let (z_backend, z_selected_task) = (z_backend.clone(), z_selected_task.clone());
-                        tokio::spawn(async move {
-                            let z_new_state = if l_need_state {
-                                Some(z_backend.call("state", json!({}), Actor::User).await)
-                            } else {
-                                None
-                            };
-                            let z_task = if l_need_task {
-                                Some(z_backend.call("get_task", json!({"task_id":z_selected_task}), Actor::User).await)
-                            } else {
-                                None
-                            };
-                            (z_new_state, z_task)
-                        })
+                    // RAII 守卫横跨异步与事件循环回投, 消除嵌套 tokio::spawn 并防 panic 泄漏.
+                    let z_state_guard = z_state_guard;
+                    let z_new_state = l_need_state.then(|| z_backend.state_snapshot());
+                    let z_task = if l_need_task {
+                        Some(z_backend.call("get_task", json!({"task_id":z_selected_task}), Actor::User).await)
+                    } else {
+                        None
                     };
-                    let Ok((z_new_state, z_task)) = z_calls.await else {
-                        z_state_busy.store(false, Ordering::Release);
-                        return;
-                    };
-                    let z_busy_fallback = z_state_busy.clone();
-                    if slint::invoke_from_event_loop(move || {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let _l_guard = z_state_guard;
                         // A→B→A 时会话ID仍相同, 也不能应用切换前取到的旧状态; 无论是否应用都要释放忙标志.
                         if let Some(z_ui) = z_weak.upgrade().filter(|_| z_view_generation.load(Ordering::Relaxed) == z_generation) {
                             if let Some(l_res) = z_new_state {
-                                if l_res.is_ok() {
-                                    z_state_rev_slot.store(l_state_rev, Ordering::Release);
+                                if let Ok(l_snap) = &l_res {
+                                    z_state_rev_slot.store(l_snap.rev, Ordering::Release);
                                 }
                                 apply_polled_state(
                                     &z_ui,
@@ -1956,12 +1936,7 @@ pub fn run(
                                 }
                             }
                         }
-                        z_state_busy.store(false, Ordering::Release);
-                    })
-                    .is_err()
-                    {
-                        z_busy_fallback.store(false, Ordering::Release);
-                    }
+                    });
                 });
             }
         }
@@ -2087,32 +2062,38 @@ pub fn run(
         let z_scroll_usize = z_scroll.max(0) as usize;
         let z_events_only = z_selection || !z_read_view;
         let z_include_text = z_state_code == 3 || z_ui.get_selection_spans().row_count() > 0;
-        if z_resize
+        if z_state_code == 2
             && let Some(l_terminal) = c_backend.try_resize_and_read_terminal_view(
                 &z_session,
-                Some((z_target_rows, z_target_cols)),
+                z_resize.then_some((z_target_rows, z_target_cols)),
                 z_scroll_usize,
                 z_after_seq,
                 z_events_only,
                 z_include_text,
             )
         {
-            match l_terminal {
-                Ok(l_view) => {
-                    if let Some(l_text) = l_view.clipboard.as_deref() {
-                        z_ui.invoke_copy_text(l_text.into());
-                    }
-                    if (l_view.rows, l_view.cols) != (z_target_rows, z_target_cols) {
-                        z_resize_failed.store(true, Ordering::Release);
-                    }
-                    if apply_polled_terminal(&z_ui, &l_view, &z_session, z_scroll, &z_sequence) {
-                        z_rerun.store(true, Ordering::Release);
-                    }
-                }
-                Err(_) => {
-                    z_resize_failed.store(true, Ordering::Release);
-                }
+            if let Ok(l_view) = &l_terminal
+                && let Some(l_text) = l_view.clipboard.as_deref()
+            {
+                z_ui.invoke_copy_text(l_text.into());
             }
+            apply_terminal_poll_result(
+                &z_ui,
+                l_terminal,
+                &z_session,
+                z_state_code,
+                z_scroll,
+                z_selection,
+                z_resize,
+                z_resize_debouncing,
+                z_target_rows,
+                z_target_cols,
+                z_seen_key,
+                &z_sequence,
+                &z_last_seen,
+                &z_rerun,
+                &z_resize_failed,
+            );
             z_busy.store(false, Ordering::Release);
             if z_rerun.swap(false, Ordering::AcqRel) {
                 let l_weak = z_weak.clone();
@@ -2124,7 +2105,7 @@ pub fn run(
         }
         let z_backend = c_backend.clone();
         let z_weak = z_weak.clone();
-        let z_busy = z_busy.clone();
+        let z_busy_guard = AtomicReleaseGuard(z_busy.clone());
         let z_sequence = z_sequence.clone();
         let z_last_seen = z_last_seen.clone();
         let z_view_generation = z_view_generation.clone();
@@ -2132,33 +2113,19 @@ pub fn run(
         let z_resize_failed = z_resize_failed.clone();
         let z_session_bg = z_session.clone();
         c_runtime.spawn(async move {
-            // 后台调用放进子任务: 万一 panic, 这里仍能释放忙标志, 画面刷新不会就此停住.
-            let z_calls = tokio::spawn(async move {
-                if z_resize
-                    && z_backend
-                        .call("resize_terminal", json!({"session_id":z_size.0,"rows":z_size.1,"cols":z_size.2}), Actor::User)
-                        .await
-                        .is_err()
-                {
-                    z_resize_failed.store(true, Ordering::Release);
-                }
-                let z_terminal = z_backend.read_terminal_view(&z_session_bg, z_scroll_usize, z_after_seq, z_events_only, z_include_text);
-                // 后台终端尺寸与界面不符 (同标签重连后新会话沿用了旧尺寸、调整落到了旧会话等) 时重新同步; 拖拽防抖中暂不触发立即重同步.
-                if z_state_code == 2
-                    && !z_resize_debouncing
-                    && let Ok(l_view) = &z_terminal
-                    && (l_view.rows, l_view.cols) != (z_target_rows, z_target_cols)
-                {
-                    z_resize_failed.store(true, Ordering::Release);
-                }
-                z_terminal
-            });
-            let Ok(z_terminal) = z_calls.await else {
-                z_busy.store(false, Ordering::Release);
-                return;
-            };
-            let z_busy_fallback = z_busy.clone();
-            if slint::invoke_from_event_loop(move || {
+            // RAII 守卫横跨异步与事件循环回投, 任一阶段 panic 或丢弃都会释放忙标志.
+            let z_busy_guard = z_busy_guard;
+            if z_resize
+                && z_backend
+                    .call("resize_terminal", json!({"session_id":z_size.0,"rows":z_size.1,"cols":z_size.2}), Actor::User)
+                    .await
+                    .is_err()
+            {
+                z_resize_failed.store(true, Ordering::Release);
+            }
+            let z_terminal = z_backend.read_terminal_view(&z_session_bg, z_scroll_usize, z_after_seq, z_events_only, z_include_text);
+            let _ = slint::invoke_from_event_loop(move || {
+                let l_guard = z_busy_guard;
                 // 远端程序 (vim、tmux) 的复制请求已从后台取走, 同一标签内画面因代次变化被丢弃时也要写入剪贴板, 否则就此丢失;
                 // 已切到别的标签时不写入, 免得后台标签迟到的复制覆盖用户刚复制的内容.
                 if let (Some(z_ui), Ok(z_view)) = (z_weak.upgrade(), &z_terminal)
@@ -2169,40 +2136,31 @@ pub fn run(
                 }
                 // A→B→A 时会话ID仍相同, 也不能应用切换前取到的旧画面; 无论是否应用都要释放忙标志.
                 if let Some(z_ui) = z_weak.upgrade().filter(|_| z_view_generation.load(Ordering::Relaxed) == z_generation) {
-                    match z_terminal {
-                        Ok(z_view) => {
-                            if apply_polled_terminal(&z_ui, &z_view, &z_session, z_scroll, &z_sequence) {
-                                *z_last_seen.lock().unwrap() = None;
-                                z_rerun.store(true, Ordering::Release);
-                            } else if z_state_code == 2
-                                && !z_selection
-                                && !z_resize
-                                && !z_resize_debouncing
-                                && z_ui.get_active_session().as_str() == z_session
-                                && z_ui.get_terminal_scroll_offset() == z_scroll
-                                && !z_ui.get_selection_dragging()
-                                && (z_view.unchanged
-                                    || (z_view.scroll_offset as i32 == z_scroll
-                                        && (z_view.rows, z_view.cols) == (z_target_rows, z_target_cols)))
-                                && let Some(l_key) = z_seen_key
-                            {
-                                *z_last_seen.lock().unwrap() = Some(l_key);
-                            }
-                        }
-                        Err(_) => {
-                            *z_last_seen.lock().unwrap() = None;
-                        }
-                    }
+                    apply_terminal_poll_result(
+                        &z_ui,
+                        z_terminal,
+                        &z_session,
+                        z_state_code,
+                        z_scroll,
+                        z_selection,
+                        z_resize,
+                        z_resize_debouncing,
+                        z_target_rows,
+                        z_target_cols,
+                        z_seen_key,
+                        &z_sequence,
+                        &z_last_seen,
+                        &z_rerun,
+                        &z_resize_failed,
+                    );
                 }
-                z_busy.store(false, Ordering::Release);
-                if z_rerun.swap(false, Ordering::AcqRel) {
-                    if let Some(l_ui) = z_weak.upgrade() { l_ui.invoke_terminal_refresh(); }
+                drop(l_guard);
+                if z_rerun.swap(false, Ordering::AcqRel)
+                    && let Some(l_ui) = z_weak.upgrade()
+                {
+                    l_ui.invoke_terminal_refresh();
                 }
-            })
-            .is_err()
-            {
-                z_busy_fallback.store(false, Ordering::Release);
-            }
+            });
         });
     });
     let z_timer = Rc::new(slint::Timer::default());
@@ -2243,6 +2201,54 @@ pub fn run(
             tokio::time::sleep(Duration::from_millis(16)).await;
         }
     });
+    // 首份状态快照若在建窗期间已就绪, 在首帧渲染前同步应用; 否则到达瞬间直接推送事件循环, 不等 250ms 定时器.
+    match z_init_rx.try_recv() {
+        Ok(l_res) => {
+            z_init_poll_clock.set(Instant::now());
+            if let Ok(l_snap) = &l_res {
+                z_init_state_rev.store(l_snap.rev, Ordering::Release);
+            }
+            apply_polled_state(
+                &z_ui,
+                l_res,
+                &z_init_state,
+                &z_init_answers,
+                &z_init_runtime,
+                &z_init_backend,
+                &z_init_input,
+                &z_init_mcp_refresh,
+            );
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+            let l_weak = z_ui.as_weak();
+            let l_spawn_runtime = z_init_runtime.clone();
+            l_spawn_runtime.spawn(async move {
+                if let Ok(l_res) = z_init_rx.await {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if z_init_state_rev.load(Ordering::Acquire) != u64::MAX {
+                            return;
+                        }
+                        if let Some(l_ui) = l_weak.upgrade() {
+                            if let Ok(l_snap) = &l_res {
+                                z_init_state_rev.store(l_snap.rev, Ordering::Release);
+                            }
+                            apply_polled_state(
+                                &l_ui,
+                                l_res,
+                                &z_init_state,
+                                &z_init_answers,
+                                &z_init_runtime,
+                                &z_init_backend,
+                                &z_init_input,
+                                &z_init_mcp_refresh,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+    }
     z_ui.run()?;
     if !z_layout_saved.load(Ordering::Acquire) {
         save_layout(&z_ui, &z_exit_runtime, &z_exit_backend);
@@ -2252,55 +2258,49 @@ pub fn run(
 
 fn save_layout(c_ui: &AppWindow, c_runtime: &tokio::runtime::Handle, c_backend: &Arc<Backend>) {
     // 最大化时沿用上次保存的普通窗口位置大小, 取消最大化后回到原来的大小.
-    let z_saved = c_runtime.block_on(c_backend.call("get_settings", json!({}), Actor::User)).ok().and_then(|c| c.get("layout").cloned()).unwrap_or(Value::Null);
+    let z_saved = c_backend.settings_raw().layout;
     if let Err(err) = c_runtime.block_on(c_backend.call("set_layout", json!({"layout": current_layout(c_ui, &z_saved)}), Actor::User)) {
         eprintln!("保存窗口布局失败: {err:#}");
     }
 }
 
 // 启动时恢复上次的窗口与面板布局. 窗口在显示前设置, 位置落在已拔掉的显示器上时由 native_drop 移回屏幕内.
-fn restore_layout(c_ui: &AppWindow, c_layout: &Value) {
-    let z_number = |c_key: &str| c_layout.get(c_key).and_then(Value::as_f64);
+fn restore_layout(c_ui: &AppWindow, c_layout: &crate::config::WindowLayout) {
     // 尺寸低于下限 (旧版本在最小化时保存等) 时整组忽略, 用默认窗口; 位置为最小化坐标时交给系统摆放.
-    if let (Some(l_width), Some(l_height)) = (
-        z_number("width").filter(|c| *c >= f64::from(MIN_WINDOW_WIDTH)),
-        z_number("height").filter(|c| *c >= f64::from(MIN_WINDOW_HEIGHT)),
-    ) {
-        c_ui.window().set_size(slint::LogicalSize::new(l_width as f32, l_height as f32));
-        if let (Some(l_x), Some(l_y)) = (z_number("x").filter(|c| *c > -30000.0), z_number("y").filter(|c| *c > -30000.0)) {
-            c_ui.window().set_position(slint::PhysicalPosition::new(l_x as i32, l_y as i32));
+    if c_layout.width as f32 >= MIN_WINDOW_WIDTH && c_layout.height as f32 >= MIN_WINDOW_HEIGHT {
+        c_ui.window().set_size(slint::LogicalSize::new(c_layout.width as f32, c_layout.height as f32));
+        if c_layout.x > -30000 && c_layout.y > -30000 {
+            c_ui.window().set_position(slint::PhysicalPosition::new(c_layout.x, c_layout.y));
         }
     }
-    if boolean(c_layout, "maximized") {
+    if c_layout.maximized {
         c_ui.window().set_maximized(true);
     }
-    if c_layout.is_object() {
-        c_ui.set_monitor_expanded(boolean(c_layout, "monitor_expanded"));
-        c_ui.set_bottom_collapsed(boolean(c_layout, "bottom_collapsed"));
-        c_ui.set_bottom_page(number(c_layout, "bottom_page") as i32);
-    }
-    if let Some(l_width) = z_number("monitor_width") { c_ui.set_monitor_width(l_width as f32); }
-    let z_groups = array(c_layout, "expanded_groups").iter().filter_map(Value::as_str).map(SharedString::from).collect::<Vec<_>>();
+    c_ui.set_monitor_expanded(c_layout.monitor_expanded);
+    c_ui.set_bottom_collapsed(c_layout.bottom_collapsed);
+    c_ui.set_bottom_page(c_layout.bottom_page);
+    c_ui.set_monitor_width(c_layout.monitor_width as f32);
+    let z_groups = c_layout.expanded_groups.iter().map(|c| SharedString::from(c.as_str())).collect::<Vec<_>>();
     c_ui.set_expanded_connection_groups(ModelRc::new(VecModel::from(z_groups)));
-    if let Some(l_height) = z_number("bottom_height") { c_ui.set_bottom_height(l_height as f32); }
+    c_ui.set_bottom_height(c_layout.bottom_height as f32);
 }
 
 // 关闭时的布局; 最大化时窗口位置大小沿用 c_saved (上次保存的普通窗口), 取消最大化后仍是原来的大小.
-fn current_layout(c_ui: &AppWindow, c_saved: &Value) -> Value {
+fn current_layout(c_ui: &AppWindow, c_saved: &crate::config::WindowLayout) -> Value {
     let z_window = c_ui.window();
     let z_position = z_window.position();
     let z_size = z_window.size().to_logical(z_window.scale_factor());
     // 最小化时 (Windows 上位置为 -32000, 尺寸可能为 0) 或尺寸异常时不记录当前窗口, 沿用上次保存的位置大小与最大化状态.
     let z_abnormal = z_window.is_minimized() || z_position.x <= -30000 || z_position.y <= -30000
         || z_size.width < MIN_WINDOW_WIDTH || z_size.height < MIN_WINDOW_HEIGHT;
-    let z_maximized = if z_abnormal && !z_window.is_maximized() { boolean(c_saved, "maximized") } else { z_window.is_maximized() };
+    let z_maximized = if z_abnormal && !z_window.is_maximized() { c_saved.maximized } else { z_window.is_maximized() };
     let (z_x, z_y, z_width, z_height) = if z_maximized || z_abnormal {
-        (number(c_saved, "x"), number(c_saved, "y"), number(c_saved, "width"), number(c_saved, "height"))
+        (c_saved.x, c_saved.y, c_saved.width, c_saved.height)
     } else {
-        (f64::from(z_position.x), f64::from(z_position.y), f64::from(z_size.width), f64::from(z_size.height))
+        (z_position.x, z_position.y, z_size.width.round() as u32, z_size.height.round() as u32)
     };
     json!({
-        "x": z_x as i32, "y": z_y as i32, "width": z_width.round() as u32, "height": z_height.round() as u32, "maximized": z_maximized,
+        "x": z_x, "y": z_y, "width": z_width, "height": z_height, "maximized": z_maximized,
         "monitor_expanded": c_ui.get_monitor_expanded(), "monitor_width": c_ui.get_monitor_width().round() as u32,
         "bottom_collapsed": c_ui.get_bottom_collapsed(), "bottom_height": c_ui.get_bottom_height().round() as u32,
         "bottom_page": c_ui.get_bottom_page(), "expanded_groups": current_expanded_groups(c_ui),
@@ -2321,16 +2321,16 @@ fn current_expanded_groups(c_ui: &AppWindow) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 fn apply_polled_state(
     c_ui: &AppWindow,
-    c_result: anyhow::Result<Value>,
-    c_state: &Mutex<Value>,
+    c_result: anyhow::Result<UserStateSnapshot>,
+    c_state: &Mutex<Option<UserStateSnapshot>>,
     c_answers: &Arc<Mutex<Vec<String>>>,
     c_runtime: &tokio::runtime::Handle,
     c_backend: &Arc<Backend>,
     c_input: &InputQueue,
     c_mcp_refresh_ms: &AtomicU64,
 ) {
-    let z_value = match c_result {
-        Ok(l_value) => l_value,
+    let z_snap = match c_result {
+        Ok(l_snap) => l_snap,
         Err(err) => {
             // 状态每 500ms 轮询一次, 同一错误不重复刷新, 让消息能按时淡出.
             let l_text = if is_en() {
@@ -2344,9 +2344,10 @@ fn apply_polled_state(
             return;
         }
     };
+    let z_sessions = json_array(&z_snap.sessions);
     let z_prev = {
         let mut l_old = c_state.lock().unwrap_or_else(PoisonError::into_inner);
-        let l_active_connected = array(&z_value, "sessions").iter().any(|c| string(c, "session_id") == c_ui.get_active_session().as_str() && string(c, "status") == "connected");
+        let l_active_connected = z_sessions.iter().any(|c| string(c, "session_id") == c_ui.get_active_session().as_str() && string(c, "status") == "connected");
         let l_needs_files = if l_active_connected {
             c_ui.get_remote_listed_session() != c_ui.get_active_session()
         } else {
@@ -2354,54 +2355,54 @@ fn apply_polled_state(
                 || !c_ui.get_file_loading_path().is_empty() || !c_ui.get_tree_loading().is_empty()
                 || !c_ui.get_remote_listed_session().is_empty()
         };
-        let l_day_changed = !array(&z_value, "tasks").is_empty() && LAST_LOCAL_DAY.get() != local_today();
-        if *l_old == z_value && !l_needs_files && !l_day_changed && PENDING_UPLOAD_REFRESH.with_borrow(|c| c.is_empty()) {
+        let l_day_changed = !z_snap.tasks.is_empty() && LAST_LOCAL_DAY.get() != local_today();
+        let l_same_snapshot = l_old.as_ref().is_some_and(|c| {
+            c.connections_rev == z_snap.connections_rev
+                && c.proxies_rev == z_snap.proxies_rev
+                && c.settings_rev == z_snap.settings_rev
+                && c.commands_rev == z_snap.commands_rev
+                && c.sessions_rev == z_snap.sessions_rev
+                && c.tasks_rev == z_snap.tasks_rev
+                && c.mcp_status_rev == z_snap.mcp_status_rev
+                && c.active_session_id == z_snap.active_session_id
+        });
+        if l_same_snapshot && !l_needs_files && !l_day_changed && PENDING_UPLOAD_REFRESH.with_borrow(|c| c.is_empty()) {
             drop(l_old);
-            // 状态快照未变但当前标签处于退避自动重连中时, 仍按 500ms 刷新剩余倒计时秒数.
-            let l_active = c_ui.get_active_session();
-            if let Some(l_session) = array(&z_value, "sessions").iter().find(|c| string(c, "session_id") == l_active.as_str())
-                && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
-            {
-                let (l_text, l_waiting) = format_reconnect_status(l_session);
-                c_ui.set_active_reconnect_waiting(l_waiting);
-                c_ui.set_active_reconnect_text(l_text.into());
-            }
-            let l_now_ms = unix_now_ms();
-            if c_ui.get_monitor_expanded()
-                && mcp_relative_time_due(&z_value["mcp_status"], c_mcp_refresh_ms.load(Ordering::Acquire), l_now_ms)
-            {
-                c_mcp_refresh_ms.store(l_now_ms, Ordering::Release);
-                apply_mcp_status(c_ui, &z_value["mcp_status"]);
-            }
+            refresh_idle_timers(c_ui, z_sessions, &z_snap.mcp_status, c_mcp_refresh_ms);
             return;
         }
-        // 在调用任何界面回调前更新快照并释放锁, 避免同步重入 (如 show_session) 时锁冲突.
-        std::mem::replace(&mut *l_old, z_value.clone())
+        // 在调用任何界面回调前更新快照并释放锁 (O(1) Arc 共享), 避免同步重入 (如 show_session) 时锁冲突.
+        std::mem::replace(&mut *l_old, Some(z_snap.clone()))
     };
-    let z_mcp_changed = z_prev.is_null() || z_prev.get("mcp_status") != z_value.get("mcp_status");
+    let z_mcp_changed = z_prev.as_ref().is_none_or(|c| c.mcp_status_rev != z_snap.mcp_status_rev);
     let z_now_ms = unix_now_ms();
     if c_ui.get_monitor_expanded() {
         if z_mcp_changed
-            || mcp_relative_time_due(&z_value["mcp_status"], c_mcp_refresh_ms.load(Ordering::Acquire), z_now_ms)
+            || mcp_relative_time_due(&z_snap.mcp_status, c_mcp_refresh_ms.load(Ordering::Acquire), z_now_ms)
         {
             c_mcp_refresh_ms.store(z_now_ms, Ordering::Release);
-            apply_mcp_status(c_ui, &z_value["mcp_status"]);
+            apply_mcp_status(c_ui, &z_snap.mcp_status);
         }
     } else if z_mcp_changed {
-        c_ui.set_mcp_running(boolean(&z_value["mcp_status"], "running"));
+        c_ui.set_mcp_running(boolean(&z_snap.mcp_status, "running"));
     }
-    let z_sessions_changed = z_prev.is_null() || z_prev.get("sessions") != z_value.get("sessions");
-    let z_tasks_changed = z_prev.is_null() || z_prev.get("tasks") != z_value.get("tasks");
+    let z_sessions_changed = z_prev.as_ref().is_none_or(|c| c.sessions_rev != z_snap.sessions_rev);
+    let z_tasks_changed = z_prev.as_ref().is_none_or(|c| c.tasks_rev != z_snap.tasks_rev);
     let z_prev_sessions: HashMap<&str, &Value> = if z_sessions_changed {
-        array(&z_prev, "sessions")
-            .iter()
-            .map(|c| (string(c, "session_id"), c))
-            .collect()
+        z_prev
+            .as_ref()
+            .map(|c| {
+                json_array(&c.sessions)
+                    .iter()
+                    .map(|l| (string(l, "session_id"), l))
+                    .collect()
+            })
+            .unwrap_or_default()
     } else {
         HashMap::new()
     };
     if z_sessions_changed {
-        let z_session_ids = array(&z_value, "sessions")
+        let z_session_ids = z_sessions
             .iter()
             .map(|c| string(c, "session_id"))
             .collect::<Vec<_>>();
@@ -2409,13 +2410,15 @@ fn apply_polled_state(
         prune_closed_sessions(&z_prev_ids, &z_session_ids, c_input);
         MANUAL_BROWSE.with_borrow_mut(|c| c.retain(|l| z_session_ids.contains(&l.as_str())));
         SYNC_CWD_SESSIONS.with_borrow_mut(|c| c.retain(|l| z_session_ids.contains(&l.as_str())));
-        let z_connected_ids = array(&z_value, "sessions").iter()
+        let z_connected_ids = z_sessions
+            .iter()
             .filter(|c| string(c, "status") == "connected")
-            .map(|c| string(c, "session_id")).collect::<Vec<_>>();
+            .map(|c| string(c, "session_id"))
+            .collect::<Vec<_>>();
         FILE_CACHE.with_borrow_mut(|c| c.retain(|c| z_connected_ids.contains(&c.0.0.as_str())));
         TREE_CACHE.with_borrow_mut(|c| c.retain(|c, _| z_connected_ids.contains(&c.0.as_str()) && c.0 == c_ui.get_active_session().as_str()));
         // 同一标签重连沿用会话 ID, 两次轮询之间完成的重连看不到断开; 会话代次变了就作废旧列表, 下面按原目录重新读取.
-        for l_session in array(&z_value, "sessions") {
+        for l_session in z_sessions {
             let l_id = string(l_session, "session_id");
             if let Some(l_terminal) = l_session.get("terminal").and_then(Value::as_u64) {
                 TERMINAL_GEN.lock().unwrap_or_else(PoisonError::into_inner).insert(l_id.to_owned(), l_terminal);
@@ -2436,13 +2439,13 @@ fn apply_polled_state(
         let z_browse_now = c_ui.get_browse_path().to_string();
         let z_upload_running = |c_status: &str| matches!(c_status, "queued" | "preparing" | "running" | "retrying");
         // 仅统计当前目录的同目录在途上传 (不含 cancelling 和无关 MCP 相对路径任务); 节流时登记待补刷标记, 避免后续失败/取消导致漏刷.
-        let z_more_uploads_here = array(&z_value, "tasks").iter().any(|c_task| {
+        let z_more_uploads_here = z_snap.tasks.iter().any(|c_task| {
             string(c_task, "kind") == "upload"
                 && z_upload_running(string(c_task, "status"))
                 && string(c_task, "session_id") == z_active_now
                 && parent_dir(string(c_task, "label")) == z_browse_now
         });
-        let z_more_rel_uploads = array(&z_value, "tasks").iter().any(|c_task| {
+        let z_more_rel_uploads = z_snap.tasks.iter().any(|c_task| {
             string(c_task, "kind") == "upload"
                 && z_upload_running(string(c_task, "status"))
                 && string(c_task, "session_id") == z_active_now
@@ -2450,8 +2453,16 @@ fn apply_polled_state(
         });
         if z_tasks_changed {
             // 单次 O(T) 建立 task_id -> prev_status 索引, 根除 2500 任务场景下嵌套遍历的 O(T^2) 主线程卡顿.
-            let z_prev_task_statuses = build_prev_task_statuses(&z_prev);
-            for l_task in array(&z_value, "tasks") {
+            let z_prev_task_statuses: HashMap<&str, &str> = z_prev
+                .as_ref()
+                .map(|c| {
+                    c.tasks
+                        .iter()
+                        .map(|l| (string(l, "task_id"), string(l, "status")))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for l_task in z_snap.tasks.iter() {
                 let l_kind = string(l_task, "kind");
                 let l_status = string(l_task, "status");
                 let l_prev_status = z_prev_task_statuses.get(string(l_task, "task_id")).copied();
@@ -2543,7 +2554,7 @@ fn apply_polled_state(
     // 状态栏分工: 左侧为事件消息 (含连接失败原因与重试), 中间只显示当前会话的简短状态, 右侧为传输.
     // 会话刚变为失败时在左侧提示一次.
     if z_sessions_changed {
-        for l_session in array(&z_value, "sessions") {
+        for l_session in z_sessions {
             let l_status = string(l_session, "status");
             let l_reason = session_error(l_status);
             let l_id = string(l_session, "session_id");
@@ -2564,9 +2575,9 @@ fn apply_polled_state(
             }
         }
     }
-    apply_state(c_ui, &z_value, (!z_prev.is_null()).then_some(&z_prev), c_answers);
+    apply_state_snapshot(c_ui, &z_snap, z_prev.as_ref(), c_answers);
     let z_active = c_ui.get_active_session().to_string();
-    let z_active_session = array(&z_value, "sessions")
+    let z_active_session = z_sessions
         .iter()
         .find(|c| string(c, "session_id") == z_active);
     let z_connected = z_active_session.is_some_and(|c| string(c, "status") == "connected");
@@ -3152,15 +3163,7 @@ fn upload_paths(
         for (z_name, &z_is_dir) in z_names.iter_mut().zip(&z_is_dirs) {
             if !z_seen.insert(z_name.clone()) {
                 let Some(l_unique) = try_unique_name(z_name, z_is_dir, |c| z_seen.contains(c) || z_inflight.contains(c)) else {
-                    show_notice(
-                        c_weak,
-                        NOTE_ERROR,
-                        if is_en() {
-                            format!("Unable to generate a unique filename for {z_name}; upload cancelled")
-                        } else {
-                            format!("无法为 {z_name} 生成可用的不重名目标, 已取消上传")
-                        },
-                    );
+                    show_notice(c_weak, NOTE_ERROR, unique_name_error(z_name, true));
                     return;
                 };
                 *z_name = l_unique;
@@ -3245,15 +3248,7 @@ fn upload_paths(
                         for ((z_name, &z_is_dir), &z_rename) in z_names.iter_mut().zip(&z_is_dirs).zip(&z_need_rename) {
                             if z_rename {
                                 let Some(l_unique) = try_unique_name(z_name, z_is_dir, |c| z_taken.contains(c) || z_seen.contains(c)) else {
-                                    show_notice(
-                                        c_weak,
-                                        NOTE_ERROR,
-                                        if is_en() {
-                                            format!("Unable to generate a unique filename for {z_name}; upload cancelled")
-                                        } else {
-                                            format!("无法为 {z_name} 生成可用的不重名目标, 已取消上传")
-                                        },
-                                    );
+                                    show_notice(c_weak, NOTE_ERROR, unique_name_error(z_name, true));
                                     return;
                                 };
                                 *z_name = l_unique;
@@ -3298,13 +3293,7 @@ fn upload_paths(
                                         format!("探测远端可用文件名失败: {l_text}")
                                     }
                                 }
-                                RemoteUniqueError::Exhausted(l_name) => {
-                                    if is_en() {
-                                        format!("Unable to generate a unique filename for {l_name}; upload cancelled")
-                                    } else {
-                                        format!("无法为 {l_name} 生成可用的不重名目标, 已取消上传")
-                                    }
-                                }
+                                RemoteUniqueError::Exhausted(l_name) => unique_name_error(&l_name, true),
                             };
                             show_notice(c_weak, NOTE_ERROR, l_msg);
                             return;
@@ -3501,25 +3490,28 @@ fn tree_expired() -> Instant {
     Instant::now().checked_sub(TREE_CACHE_TTL).unwrap_or_else(Instant::now)
 }
 
-fn refresh_directory_children(c_ui: &AppWindow, c_path: &str, c_entries: &[Value]) {
+fn refresh_directory_children_in_vec(
+    c_session: &str,
+    c_nodes: &mut Vec<DirectoryRow>,
+    c_path: &str,
+    c_entries: &[Value],
+) -> bool {
     TREE_LOADED.with_borrow_mut(|c| {
         // 只保留当前会话的记录, 数量随目录树节点上限.
-        let z_session = c_ui.get_active_session().to_string();
-        c.retain(|c, _| c.0 == z_session);
+        c.retain(|c, _| c.0 == c_session);
         if c.len() >= MAX_TREE_NODES { c.clear(); }
-        c.insert((z_session, c_path.to_owned()), Instant::now());
+        c.insert((c_session.to_owned(), c_path.to_owned()), Instant::now());
     });
-    let mut z_nodes = c_ui.get_directory_tree().iter().collect::<Vec<_>>();
-    let Some(z_index) = z_nodes.iter().position(|c| c.path.as_str() == c_path) else { return; };
-    let z_depth = z_nodes[z_index].depth + 1;
-    let z_end = z_nodes.iter().enumerate().skip(z_index + 1)
-        .find(|(_, c)| c.depth < z_depth).map(|(i, _)| i).unwrap_or(z_nodes.len());
-    let z_previous = z_nodes.drain(z_index + 1..z_end).collect::<Vec<_>>();
+    let Some(z_index) = c_nodes.iter().position(|c| c.path.as_str() == c_path) else { return false; };
+    let z_depth = c_nodes[z_index].depth + 1;
+    let z_end = c_nodes.iter().enumerate().skip(z_index + 1)
+        .find(|(_, c)| c.depth < z_depth).map(|(i, _)| i).unwrap_or(c_nodes.len());
+    let z_previous = c_nodes.drain(z_index + 1..z_end).collect::<Vec<_>>();
     let mut z_previous_by_path = HashMap::new();
     for l_subtree in z_previous.chunk_by(|_, c| c.depth > z_depth) {
         z_previous_by_path.entry(l_subtree[0].path.as_str()).or_insert(l_subtree);
     }
-    let z_available = MAX_TREE_NODES.saturating_sub(z_nodes.len());
+    let z_available = MAX_TREE_NODES.saturating_sub(c_nodes.len());
     let mut z_children = Vec::new();
     for z_entry in c_entries.iter().filter(|c| boolean(c, "is_dir")) {
         if z_children.len() >= z_available { break; }
@@ -3530,9 +3522,17 @@ fn refresh_directory_children(c_ui: &AppWindow, c_path: &str, c_entries: &[Value
             z_children.push(DirectoryRow { path: z_path.into(), name: string(z_entry, "name").into(), depth: z_depth, expanded: false });
         }
     }
-    z_nodes[z_index].expanded = true;
-    z_nodes.splice(z_index + 1..z_index + 1, z_children);
-    c_ui.set_directory_tree(ModelRc::new(VecModel::from(z_nodes)));
+    c_nodes[z_index].expanded = true;
+    c_nodes.splice(z_index + 1..z_index + 1, z_children);
+    true
+}
+
+fn refresh_directory_children(c_ui: &AppWindow, c_path: &str, c_entries: &[Value]) {
+    let z_session = c_ui.get_active_session().to_string();
+    let mut z_nodes = c_ui.get_directory_tree().iter().collect::<Vec<_>>();
+    if refresh_directory_children_in_vec(&z_session, &mut z_nodes, c_path, c_entries) {
+        c_ui.set_directory_tree(ModelRc::new(VecModel::from(z_nodes)));
+    }
 }
 
 // 目录的行中心放到约 2/5 高度处, 上方留出父目录; 靠近两端时停在列表边界, 不露空白. 行高 25.
@@ -3884,29 +3884,31 @@ fn complete(
                         z_ui.set_selected_remote("".into());
                         z_ui.set_selected_files_count(0);
                         z_ui.set_selected_file_paths("".into());
-                        // 先写目录树并定位, 再填文件列表: 同一次回包内完成, 不再逐级等待.
-                        if z_ui.get_directory_tree().row_count() == 0 {
-                            z_ui.set_directory_tree(ModelRc::new(VecModel::from(vec![
-                                DirectoryRow {
-                                    path: "/".into(),
-                                    name: "/".into(),
-                                    depth: 0,
-                                    expanded: false,
-                                },
-                            ])));
+                        // 先在单个 Vec 内一次性合并根节点、全部祖先与目标目录, 最终仅提交一次 directory_tree 模型.
+                        let mut z_nodes = z_ui.get_directory_tree().iter().collect::<Vec<_>>();
+                        if z_nodes.is_empty() {
+                            z_nodes.push(DirectoryRow {
+                                path: "/".into(),
+                                name: "/".into(),
+                                depth: 0,
+                                expanded: false,
+                            });
                         }
                         // 文件列表已经提供该目录的最新子目录, 不再接受较早发出的树回包.
                         if z_ui.get_tree_loading().as_str() == z_path {
                             z_ui.set_tree_loading("".into());
                             TREE_REQUEST.with(|c| c.set(c.get().wrapping_add(1)));
                         }
+                        let z_session_id = z_ui.get_active_session().to_string();
                         let z_ancestors = array(&z_value, "tree_ancestors");
                         for l_ancestor in z_ancestors {
-                            refresh_directory_children(&z_ui, string(l_ancestor, "path"), array(l_ancestor, "entries"));
+                            refresh_directory_children_in_vec(&z_session_id, &mut z_nodes, string(l_ancestor, "path"), array(l_ancestor, "entries"));
                         }
-                        refresh_directory_children(&z_ui, z_path, array(&z_value, "entries"));
+                        refresh_directory_children_in_vec(&z_session_id, &mut z_nodes, z_path, array(&z_value, "entries"));
+                        let z_tree_len = z_nodes.len();
+                        z_ui.set_directory_tree(ModelRc::new(VecModel::from(z_nodes)));
                         scroll_tree_to(&z_ui, z_path);
-                        if z_ui.get_directory_tree().row_count() >= MAX_TREE_NODES || z_ancestors.iter().any(|c| boolean(c, "truncated")) {
+                        if z_tree_len >= MAX_TREE_NODES || z_ancestors.iter().any(|c| boolean(c, "truncated")) {
                             notify(&z_ui, NOTE_WARN, t("目录树列表已截断, 可直接输入目录路径", "Directory tree truncated; enter a path directly"));
                         }
                         let z_rows = array(&z_value, "entries")
@@ -4270,10 +4272,10 @@ fn open_delete_confirm(c_ui: &AppWindow, c_action: &str, c_target: &str) {
 }
 
 // 切换语言后立即重建 Rust 侧已写入界面的状态文本与列表数据.
-fn refresh_language_ui(c_ui: &AppWindow, c_state: &Value, c_answers: &Arc<Mutex<Vec<String>>>) {
-    if !c_state.is_null() {
-        apply_state(c_ui, c_state, None, c_answers);
-        apply_mcp_status(c_ui, &c_state["mcp_status"]);
+fn refresh_language_ui(c_ui: &AppWindow, c_state: Option<&UserStateSnapshot>, c_answers: &Arc<Mutex<Vec<String>>>) {
+    if let Some(l_snap) = c_state {
+        apply_state_snapshot(c_ui, l_snap, None, c_answers);
+        apply_mcp_status(c_ui, &l_snap.mcp_status);
     } else if c_ui.get_editing() {
         refresh_edit_proxy_choices(c_ui);
     }
@@ -4395,7 +4397,123 @@ fn prune_closed_sessions(c_prev_ids: &[&str], c_active_ids: &[&str], c_input: &I
     }
 }
 
+// 统一刷新未变更状态下的重连退避倒计时与 MCP 活动相对时间.
+fn refresh_reconnect_countdown(c_ui: &AppWindow, c_sessions: &[Value]) {
+    let l_active = c_ui.get_active_session();
+    if let Some(l_session) = c_sessions
+        .iter()
+        .find(|c| string(c, "session_id") == l_active.as_str())
+        && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
+    {
+        let (l_text, l_waiting) = format_reconnect_status(l_session);
+        c_ui.set_active_reconnect_waiting(l_waiting);
+        c_ui.set_active_reconnect_text(l_text.into());
+    }
+}
+
+fn refresh_idle_timers(
+    c_ui: &AppWindow,
+    c_sessions: &[Value],
+    c_mcp_status: &Value,
+    c_mcp_refresh_ms: &AtomicU64,
+) {
+    refresh_reconnect_countdown(c_ui, c_sessions);
+    let l_now_ms = unix_now_ms();
+    if c_ui.get_monitor_expanded()
+        && mcp_relative_time_due(c_mcp_status, c_mcp_refresh_ms.load(Ordering::Acquire), l_now_ms)
+    {
+        c_mcp_refresh_ms.store(l_now_ms, Ordering::Release);
+        apply_mcp_status(c_ui, c_mcp_status);
+    }
+}
+
+fn json_array(c_value: &Value) -> &[Value] {
+    c_value.as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+
+#[derive(Clone, Copy)]
+enum TaskListSlice<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Values(&'a [Value]),
+    Arcs(&'a [Arc<Value>]),
+}
+
+impl<'a> TaskListSlice<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Values(c) => c.len(),
+            Self::Arcs(c) => c.len(),
+        }
+    }
+
+    fn get(self, c_idx: usize) -> Option<&'a Value> {
+        match self {
+            Self::Values(c) => c.get(c_idx),
+            Self::Arcs(c) => c.get(c_idx).map(Arc::as_ref),
+        }
+    }
+}
+
+struct CachedTaskRow {
+    // 持有 Arc<Value> 防止原对象释放后的地址复用 (ABA), 以 Arc::ptr_eq 做 O(1) 命中判定.
+    source: Arc<Value>,
+    row: TaskRow,
+}
+
+#[derive(Default)]
+struct TaskRowCache {
+    lang: Option<i18n::Lang>,
+    show_group: bool,
+    today: (i32, u32, u32),
+    connections_rev: u64,
+    entries: HashMap<String, CachedTaskRow>,
+}
+
+struct StateSlice<'a> {
+    connections: &'a [Value],
+    proxies: &'a [Value],
+    settings: &'a Value,
+    quick_commands: &'a [Value],
+    command_groups: &'a [Value],
+    quick_commands_error: &'a str,
+    sessions: &'a [Value],
+    active_session_id: &'a str,
+    tasks: TaskListSlice<'a>,
+}
+
+impl<'a> StateSlice<'a> {
+    fn from_snapshot(c_snap: &'a UserStateSnapshot) -> Self {
+        Self {
+            connections: json_array(&c_snap.connections),
+            proxies: json_array(&c_snap.proxies),
+            settings: &c_snap.settings,
+            quick_commands: json_array(&c_snap.quick_commands),
+            command_groups: json_array(&c_snap.command_groups),
+            quick_commands_error: &c_snap.quick_commands_error,
+            sessions: json_array(&c_snap.sessions),
+            active_session_id: c_snap.active_session_id.as_deref().unwrap_or(""),
+            tasks: TaskListSlice::Arcs(&c_snap.tasks),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_value(c_state: &'a Value) -> Self {
+        Self {
+            connections: array(c_state, "connections"),
+            proxies: array(c_state, "proxies"),
+            settings: &c_state["settings"],
+            quick_commands: array(c_state, "quick_commands"),
+            command_groups: array(c_state, "command_groups"),
+            quick_commands_error: string(c_state, "quick_commands_error"),
+            sessions: array(c_state, "sessions"),
+            active_session_id: c_state.get("active_session_id").and_then(Value::as_str).unwrap_or(""),
+            tasks: TaskListSlice::Values(array(c_state, "tasks")),
+        }
+    }
+}
+
 // 单次 O(T) 提取上轮快照中各 task_id 的状态, 供状态轮询 O(1) 判定任务完成/失败迁移.
+#[cfg(test)]
 fn build_prev_task_statuses(c_prev: &Value) -> HashMap<&str, &str> {
     array(c_prev, "tasks")
         .iter()
@@ -4438,7 +4556,40 @@ struct StateSections {
     tasks: bool,
 }
 
+// 基于后端 7 分区原子修订号做 O(1) 增量分段判定, 消除全量 JSON 深比较.
+fn diff_snapshot_sections(
+    c_prev: Option<&UserStateSnapshot>,
+    c_next: &UserStateSnapshot,
+    c_day_changed: bool,
+) -> StateSections {
+    let Some(z_prev) = c_prev else {
+        return StateSections {
+            connections: true,
+            commands: true,
+            sessions: true,
+            tasks: true,
+        };
+    };
+    let z_conns_changed = z_prev.connections_rev != c_next.connections_rev;
+    let z_proxies_changed = z_prev.proxies_rev != c_next.proxies_rev;
+    let z_settings_changed = z_prev.settings_rev != c_next.settings_rev;
+    let z_commands_changed = z_prev.commands_rev != c_next.commands_rev;
+    let z_sessions_changed = z_prev.sessions_rev != c_next.sessions_rev
+        || z_prev.active_session_id != c_next.active_session_id
+        || z_conns_changed;
+    let z_tasks_changed = z_prev.tasks_rev != c_next.tasks_rev
+        || z_conns_changed
+        || c_day_changed;
+    StateSections {
+        connections: z_conns_changed || z_proxies_changed || z_settings_changed,
+        commands: z_commands_changed,
+        sessions: z_sessions_changed,
+        tasks: z_tasks_changed,
+    }
+}
+
 // 区分静态段 (connections/proxies/settings, quick_commands) 与动态段 (sessions, tasks), 仅重建实际变更的分段.
+#[cfg(test)]
 fn diff_state_sections(c_prev: Option<&Value>, c_next: &Value, c_day_changed: bool) -> StateSections {
     let Some(z_prev) = c_prev.filter(|c| !c.is_null()) else {
         return StateSections {
@@ -4468,22 +4619,219 @@ fn diff_state_sections(c_prev: Option<&Value>, c_next: &Value, c_day_changed: bo
     }
 }
 
+fn apply_state_snapshot(
+    c_ui: &AppWindow,
+    c_state: &UserStateSnapshot,
+    c_prev: Option<&UserStateSnapshot>,
+    c_answers: &Arc<Mutex<Vec<String>>>,
+) {
+    let z_today = local_today();
+    let z_day_changed = !c_state.tasks.is_empty() && LAST_LOCAL_DAY.get() != z_today;
+    let z_sections = diff_snapshot_sections(c_prev, c_state, z_day_changed);
+    let z_prev_sessions = c_prev.map(|c| json_array(&c.sessions));
+    apply_state_slice(
+        c_ui,
+        StateSlice::from_snapshot(c_state),
+        z_prev_sessions,
+        z_sections,
+        z_today,
+        c_state.connections_rev,
+        c_answers,
+    );
+}
+
+#[cfg(test)]
 fn apply_state(
     c_ui: &AppWindow,
     c_state: &Value,
     c_prev: Option<&Value>,
     c_answers: &Arc<Mutex<Vec<String>>>,
 ) {
-    if matches!(c_ui.get_status().as_str(), "正在加载连接..." | "Loading hosts...") {
-        notify(c_ui, NOTE_INFO, t("就绪", "Ready"));
-    }
     let z_today = local_today();
     let z_tasks = array(c_state, "tasks");
     let z_day_changed = !z_tasks.is_empty() && LAST_LOCAL_DAY.get() != z_today;
     let z_sections = diff_state_sections(c_prev, c_state, z_day_changed);
-    if z_sections.connections {
-        let z_proxies = array(c_state, "proxies");
-        let z_conns = array(c_state, "connections");
+    let z_prev_sessions = c_prev.filter(|c| !c.is_null()).map(|c| array(c, "sessions"));
+    apply_state_slice(
+        c_ui,
+        StateSlice::from_value(c_state),
+        z_prev_sessions,
+        z_sections,
+        z_today,
+        0,
+        c_answers,
+    );
+}
+
+fn build_task_row(
+    c_item: &Value,
+    c_connections: &HashMap<&str, &Value>,
+    c_today: (i32, u32, u32),
+) -> TaskRow {
+    let l_id = string(c_item, "task_id");
+    let l_total = number(c_item, "total");
+    let l_bytes = number(c_item, "bytes");
+    let l_status = string(c_item, "status");
+    let l_connection = c_connections.get(string(c_item, "connection_id")).copied();
+    let l_machine = l_connection.map(server_label).unwrap_or_else(|| t("连接已删除", "Deleted host").into());
+    let l_command = string(c_item, "kind") == "command";
+    let l_exit = c_item.get("exit_code").and_then(Value::as_i64);
+    let l_directory = boolean(c_item, "directory");
+    let l_files = number(c_item, "files_total");
+    let l_files_done = number(c_item, "files_done") + number(c_item, "files_failed");
+    let l_file_bytes = number(c_item, "file_bytes");
+    let l_file_total = number(c_item, "file_total");
+    let l_ratio = if l_total > 0.0 {
+        (l_bytes / l_total).clamp(0.0, 1.0)
+    } else if l_directory && l_files > 0.0 {
+        // 全 0 字节文件夹按文件数回退进度, 避免一直停在 0% 且无进度条.
+        (l_files_done / l_files).clamp(0.0, 1.0)
+    } else {
+        -1.0
+    };
+    // 传输进行中/重试中在最终提交完成前上限显示 99%, 配合后端提交前 < total 钳位, 避免 flush/close/rename 期间提前显 100% 假卡死.
+    let l_pct = transfer_display_percent(l_status, l_ratio);
+    let l_speed = if !l_command && l_status == "running" {
+        sanitize_transfer_speed(number(c_item, "speed_bytes_per_sec"))
+    } else {
+        0.0
+    };
+    let l_time: SharedString = if task_active(l_status) {
+        SharedString::default()
+    } else {
+        c_item
+            .get("finished_at_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| c_item.get("created_at_ms").and_then(Value::as_u64))
+            .map(|c| format_task_time(c, c_today))
+            .unwrap_or_default()
+            .into()
+    };
+    TaskRow {
+        id: l_id.into(),
+        // 传输只显示文件名 (方向由图标表示), 完整路径在右侧详情中; 去掉目录末尾斜杠避免空标题.
+        title: if l_command {
+            string(c_item, "label").lines().next().unwrap_or_default().into()
+        } else {
+            let l_label = string(c_item, "label");
+            let l_trimmed = l_label.trim_end_matches('/');
+            if l_trimmed.is_empty() { l_label } else { l_trimmed.rsplit('/').next().unwrap_or(l_trimmed) }.into()
+        },
+        server: l_machine.into(),
+        ai: string(c_item, "source") == "mcp",
+        // AI 任务显示发起的客户端名称, 多个 AI 同时工作时可区分.
+        source: match (string(c_item, "source"), string(c_item, "client")) {
+            ("mcp", "") => "LLM".into(),
+            ("mcp", l_client) => i18n::display_client(l_client).chars().take(16).collect::<String>().into(),
+            _ => t("用户", "User").into(),
+        },
+        kind: match string(c_item, "kind") { "upload" => 1, "download" => 2, _ => 0 },
+        // 0 进行中/排队, 1 成功, 2 失败 (含非零退出码), 3 已取消.
+        state: match l_status {
+            "completed" if l_exit.is_some_and(|c| c != 0) => 2,
+            "completed" => 1,
+            "failed" => 2,
+            "cancelled" => 3,
+            _ => 0,
+        },
+        status: match l_exit {
+            Some(l_code) if l_command => format!("{} · {} {l_code}", status_label(l_status), t("退出码", "Exit")),
+            _ if !l_command && l_status == "running" && boolean(c_item, "main_link") => {
+                format!("{} · {}", status_label(l_status), t("主连接", "Main Link"))
+            }
+            _ => status_label(l_status).to_string(),
+        }
+        .into(),
+        detail: match l_status {
+            _ if l_command => SharedString::default(),
+            "failed" => {
+                let l_err = friendly_error(string(c_item, "error"));
+                l_err.lines().next().unwrap_or_default().chars().take(120).collect::<String>().into()
+            }
+            "completed" => format!(
+                "{}{}{}",
+                if l_directory {
+                    if is_en() { format!("{l_files:.0} files · ") } else { format!("{l_files:.0} 个文件 · ") }
+                } else {
+                    String::new()
+                },
+                format_bytes(l_bytes),
+                completed_transfer_note(l_directory, number(c_item, "stderr_bytes") > 0.0),
+            ).into(),
+            "queued" | "preparing" if l_directory && l_files == 0.0 => SharedString::default(),
+            "queued" | "preparing" if l_directory => format!(
+                "{}{}",
+                if is_en() { format!("{l_files:.0} files") } else { format!("{l_files:.0} 个文件") },
+                if l_total > 0.0 { format!(" · {}", format_bytes(l_total)) } else { String::new() }
+            ).into(),
+            "queued" | "preparing" if l_total > 0.0 => format_bytes(l_total).into(),
+            "running" if l_directory && l_files == 0.0 => {
+                if l_speed > 0.0 { format!("{}/s", format_bytes(l_speed)).into() } else { SharedString::default() }
+            }
+            "running" if l_directory => {
+                let l_eta = if l_speed > 0.0 && l_total > l_bytes {
+                    let l_t = format_eta((l_total - l_bytes) / l_speed);
+                    if is_en() { format!(" · {l_t} left") } else { format!(" · 剩 {l_t}") }
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{:.0}/{l_files:.0} · {}{l_pct:.0}%{l_eta}",
+                    (l_files_done + 1.0).min(l_files),
+                    if l_speed > 0.0 { format!("{}/s · ", format_bytes(l_speed)) } else { String::new() },
+                ).into()
+            }
+            "retrying" if l_total > 0.0 => format!("{l_pct:.0}%").into(),
+            "retrying" if l_bytes > 0.0 => format_bytes(l_bytes).into(),
+            "running" if l_speed > 0.0 && l_total > l_bytes => {
+                let l_eta = format_eta((l_total - l_bytes) / l_speed);
+                if is_en() {
+                    format!("{l_pct:.0}% · {}/s · {l_eta} left", format_bytes(l_speed))
+                } else {
+                    format!("{l_pct:.0}% · {}/s · 剩 {l_eta}", format_bytes(l_speed))
+                }
+                .into()
+            }
+            "running" if l_total > 0.0 => format!("{l_pct:.0}% · {}", format_bytes(l_total)).into(),
+            "running" if l_speed > 0.0 => format!("{} · {}/s", format_bytes(l_bytes), format_bytes(l_speed)).into(),
+            "running" => format_bytes(l_bytes).into(),
+            _ => SharedString::default(),
+        },
+        time: l_time,
+        ratio: if l_directory {
+            // 文件夹进度条与百分比统一按整体字节计算 (全 0 字节时回退文件数或单文件进度), 避免遇 0 字节文件抖动或卡 0%.
+            if l_status == "running" {
+                if l_ratio >= 0.0 { l_ratio as f32 } else if l_file_total > 0.0 { (l_file_bytes / l_file_total).clamp(0.0, 1.0) as f32 } else { -1.0 }
+            } else {
+                -1.0
+            }
+        } else if l_command {
+            -1.0
+        } else {
+            l_ratio as f32
+        },
+        running_plain: l_status == "running" && !boolean(c_item, "main_link"),
+        cancellable: task_active(l_status) && l_status != "cancelling",
+        local: string(c_item, "local").into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_state_slice(
+    c_ui: &AppWindow,
+    c_state: StateSlice<'_>,
+    c_prev_sessions: Option<&[Value]>,
+    c_sections: StateSections,
+    c_today: (i32, u32, u32),
+    c_connections_rev: u64,
+    c_answers: &Arc<Mutex<Vec<String>>>,
+) {
+    if matches!(c_ui.get_status().as_str(), "正在加载连接..." | "Loading hosts...") {
+        notify(c_ui, NOTE_INFO, t("就绪", "Ready"));
+    }
+    if c_sections.connections {
+        let z_proxies = c_state.proxies;
+        let z_conns = c_state.connections;
         let mut z_proxy_users: HashMap<&str, i32> = HashMap::new();
         for l_conn in z_conns {
             let l_pid = string(l_conn, "proxy_id");
@@ -4549,14 +4897,14 @@ fn apply_state(
             .iter()
             .map(|c| (c.id.as_str(), c))
             .collect();
-        let z_recent_rows = array(&c_state["settings"], "recent_connections")
+        let z_recent_rows = array(c_state.settings, "recent_connections")
             .iter()
             .filter_map(|c| c.as_str().and_then(|c_id| z_conn_by_id.get(c_id).copied().cloned()))
             .take(20)
             .collect::<Vec<_>>();
         c_ui.set_connections(update_rows(c_ui.get_connections(), z_conn_rows));
         // 分组按保存的顺序排列 (可拖动调整); 未记录的分组按名称排在后面, 默认分组未记录时置顶.
-        let z_saved = array(&c_state["settings"], "connection_groups").iter().filter_map(Value::as_str).filter(|c| !c.is_empty()).collect::<Vec<_>>();
+        let z_saved = array(c_state.settings, "connection_groups").iter().filter_map(Value::as_str).filter(|c| !c.is_empty()).collect::<Vec<_>>();
         let z_extra = z_conns
             .iter()
             .map(|c| string(c, "group"))
@@ -4583,15 +4931,14 @@ fn apply_state(
         apply_connection_tree(c_ui);
         c_ui.set_recent_connections(update_rows(c_ui.get_recent_connections(), z_recent_rows));
     }
-    let z_id = c_state
-        .get("active_session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let z_apply_sessions = z_sections.sessions || c_ui.get_active_session().as_str() != z_id;
+    let z_id = c_state.active_session_id;
+    let z_active_changed = c_ui.get_active_session().as_str() != z_id;
+    let z_apply_sessions = c_sections.sessions || z_active_changed;
     if z_apply_sessions {
         c_ui.set_sessions(update_rows(
             c_ui.get_sessions(),
-            array(c_state, "sessions")
+            c_state
+                .sessions
                 .iter()
                 .map(|c_item| {
                     let l_status = string(c_item, "status");
@@ -4621,27 +4968,24 @@ fn apply_state(
                 .collect::<Vec<_>>(),
         ));
         c_ui.invoke_action("retain_views".into(), "".into());
-        if c_ui.get_active_session().as_str() != z_id {
+        if z_active_changed {
             c_ui.invoke_action("show_session".into(), z_id.into());
         }
         let z_active = c_ui.get_active_session();
-        apply_active_session(c_ui, c_state, z_active.as_str());
+        let z_prev_active = if z_active_changed {
+            None
+        } else {
+            c_prev_sessions.and_then(|c| c.iter().find(|l| string(l, "session_id") == z_active.as_str()))
+        };
+        apply_active_session(c_ui, c_state.sessions, c_state.connections, z_active.as_str(), z_prev_active);
     } else {
-        // 会话快照未变但当前标签处于退避自动重连中时, 仍按 500ms 刷新剩余倒计时秒数.
-        let l_active = c_ui.get_active_session();
-        if let Some(l_session) = array(c_state, "sessions")
-            .iter()
-            .find(|c| string(c, "session_id") == l_active.as_str())
-            && (boolean(l_session, "reconnecting") || string(l_session, "status") == "reconnecting")
-        {
-            let (l_text, l_waiting) = format_reconnect_status(l_session);
-            c_ui.set_active_reconnect_waiting(l_waiting);
-            c_ui.set_active_reconnect_text(l_text.into());
-        }
+        refresh_reconnect_countdown(c_ui, c_state.sessions);
     }
-    if z_sections.commands {
-        c_ui.set_quick_commands(update_rows(c_ui.get_quick_commands(),
-            array(c_state, "quick_commands")
+    if c_sections.commands {
+        c_ui.set_quick_commands(update_rows(
+            c_ui.get_quick_commands(),
+            c_state
+                .quick_commands
                 .iter()
                 .map(|c_item| QuickCommandRow {
                     id: string(c_item, "id").into(),
@@ -4651,15 +4995,16 @@ fn apply_state(
                 })
                 .collect::<Vec<_>>(),
         ));
-        c_ui.set_command_groups(update_rows(c_ui.get_command_groups(),
-            array(c_state, "command_groups").iter().filter_map(Value::as_str).map(SharedString::from).collect(),
+        c_ui.set_command_groups(update_rows(
+            c_ui.get_command_groups(),
+            c_state.command_groups.iter().filter_map(Value::as_str).map(SharedString::from).collect(),
         ));
         if !c_ui.get_command_groups().iter().any(|c| c == c_ui.get_selected_command_group()) {
             c_ui.set_selected_command_group(c_ui.get_command_groups().row_data(0).unwrap_or_default());
         }
         apply_visible_commands(c_ui);
-        if !string(c_state, "quick_commands_error").is_empty() {
-            let l_err = string(c_state, "quick_commands_error");
+        if !c_state.quick_commands_error.is_empty() {
+            let l_err = c_state.quick_commands_error;
             let l_text = if is_en() {
                 format!("Failed to load commands: {l_err}")
             } else {
@@ -4670,166 +5015,70 @@ fn apply_state(
             }
         }
     }
-    if z_sections.tasks {
-        LAST_LOCAL_DAY.set(z_today);
-        let z_task_connections = array(c_state, "connections").iter().map(|c| (string(c, "id"), c)).collect::<HashMap<_, _>>();
-        c_ui.set_tasks(update_rows(c_ui.get_tasks(),
-            z_tasks
-                .iter()
-                .map(|c_item| {
-                    let l_id = string(c_item, "task_id");
-                    let l_total = number(c_item, "total");
-                    let l_bytes = number(c_item, "bytes");
-                    let l_status = string(c_item, "status");
-                    let l_connection = z_task_connections.get(string(c_item, "connection_id")).copied();
-                    let l_machine = l_connection.map(server_label).unwrap_or_else(|| t("连接已删除", "Deleted host").into());
-                    let l_command = string(c_item, "kind") == "command";
-                    let l_exit = c_item.get("exit_code").and_then(Value::as_i64);
-                    let l_directory = boolean(c_item, "directory");
-                    let l_files = number(c_item, "files_total");
-                    let l_files_done = number(c_item, "files_done") + number(c_item, "files_failed");
-                    let l_file_bytes = number(c_item, "file_bytes");
-                    let l_file_total = number(c_item, "file_total");
-                    let l_ratio = if l_total > 0.0 {
-                        (l_bytes / l_total).clamp(0.0, 1.0)
-                    } else if l_directory && l_files > 0.0 {
-                        // 全 0 字节文件夹按文件数回退进度, 避免一直停在 0% 且无进度条.
-                        (l_files_done / l_files).clamp(0.0, 1.0)
-                    } else {
-                        -1.0
-                    };
-                    // 传输进行中/重试中在最终提交完成前上限显示 99%, 配合后端提交前 < total 钳位, 避免 flush/close/rename 期间提前显 100% 假卡死.
-                    let l_pct = transfer_display_percent(l_status, l_ratio);
-                    let l_speed = if !l_command && l_status == "running" {
-                        sanitize_transfer_speed(number(c_item, "speed_bytes_per_sec"))
-                    } else {
-                        0.0
-                    };
-                    let l_time: SharedString = if task_active(l_status) {
-                        SharedString::default()
-                    } else {
-                        c_item
-                            .get("finished_at_ms")
-                            .and_then(Value::as_u64)
-                            .or_else(|| c_item.get("created_at_ms").and_then(Value::as_u64))
-                            .map(|c| format_task_time(c, z_today))
-                            .unwrap_or_default()
-                            .into()
-                    };
-                    TaskRow {
-                        id: l_id.into(),
-                        // 传输只显示文件名 (方向由图标表示), 完整路径在右侧详情中; 去掉目录末尾斜杠避免空标题.
-                        title: if l_command {
-                            string(c_item, "label").lines().next().unwrap_or_default().into()
-                        } else {
-                            let l_label = string(c_item, "label");
-                            let l_trimmed = l_label.trim_end_matches('/');
-                            if l_trimmed.is_empty() { l_label } else { l_trimmed.rsplit('/').next().unwrap_or(l_trimmed) }.into()
-                        },
-                        server: l_machine.into(),
-                        ai: string(c_item, "source") == "mcp",
-                        // AI 任务显示发起的客户端名称, 多个 AI 同时工作时可区分.
-                        source: match (string(c_item, "source"), string(c_item, "client")) {
-                            ("mcp", "") => "LLM".into(),
-                            ("mcp", l_client) => i18n::display_client(l_client).chars().take(16).collect::<String>().into(),
-                            _ => t("用户", "User").into(),
-                        },
-                        kind: match string(c_item, "kind") { "upload" => 1, "download" => 2, _ => 0 },
-                        // 0 进行中/排队, 1 成功, 2 失败 (含非零退出码), 3 已取消.
-                        state: match l_status {
-                            "completed" if l_exit.is_some_and(|c| c != 0) => 2,
-                            "completed" => 1,
-                            "failed" => 2,
-                            "cancelled" => 3,
-                            _ => 0,
-                        },
-                        status: match l_exit {
-                            Some(l_code) if l_command => format!("{} · {} {l_code}", status_label(l_status), t("退出码", "Exit")),
-                            _ if !l_command && l_status == "running" && boolean(c_item, "main_link") => {
-                                format!("{} · {}", status_label(l_status), t("主连接", "Main Link"))
-                            }
-                            _ => status_label(l_status).to_string(),
+    if c_sections.tasks {
+        LAST_LOCAL_DAY.set(c_today);
+        let z_task_connections = c_state
+            .connections
+            .iter()
+            .map(|c| (string(c, "id"), c))
+            .collect::<HashMap<_, _>>();
+        let z_task_rows = match c_state.tasks {
+            TaskListSlice::Arcs(l_arcs) => TASK_CACHE.with_borrow_mut(|c_cache| {
+                let l_lang = Some(i18n::current());
+                let l_show_group = SHOW_GROUP.get();
+                if c_cache.lang != l_lang
+                    || c_cache.show_group != l_show_group
+                    || c_cache.today != c_today
+                    || c_cache.connections_rev != c_connections_rev
+                {
+                    c_cache.lang = l_lang;
+                    c_cache.show_group = l_show_group;
+                    c_cache.today = c_today;
+                    c_cache.connections_rev = c_connections_rev;
+                    c_cache.entries.clear();
+                }
+                let mut l_rows = Vec::with_capacity(l_arcs.len());
+                for l_arc in l_arcs {
+                    let l_id = string(l_arc, "task_id");
+                    let l_status = string(l_arc, "status");
+                    if !task_active(l_status) {
+                        if let Some(l_hit) = c_cache.entries.get(l_id)
+                            && Arc::ptr_eq(&l_hit.source, l_arc)
+                        {
+                            l_rows.push(l_hit.row.clone());
+                            continue;
                         }
-                        .into(),
-                        detail: match l_status {
-                            _ if l_command => SharedString::default(),
-                            "failed" => {
-                                let l_err = friendly_error(string(c_item, "error"));
-                                l_err.lines().next().unwrap_or_default().chars().take(120).collect::<String>().into()
-                            }
-                            "completed" => format!(
-                                "{}{}{}",
-                                if l_directory {
-                                    if is_en() { format!("{l_files:.0} files · ") } else { format!("{l_files:.0} 个文件 · ") }
-                                } else {
-                                    String::new()
-                                },
-                                format_bytes(l_bytes),
-                                completed_transfer_note(l_directory, number(c_item, "stderr_bytes") > 0.0),
-                            ).into(),
-                            "queued" | "preparing" if l_directory && l_files == 0.0 => SharedString::default(),
-                            "queued" | "preparing" if l_directory => format!(
-                                "{}{}",
-                                if is_en() { format!("{l_files:.0} files") } else { format!("{l_files:.0} 个文件") },
-                                if l_total > 0.0 { format!(" · {}", format_bytes(l_total)) } else { String::new() }
-                            ).into(),
-                            "queued" | "preparing" if l_total > 0.0 => format_bytes(l_total).into(),
-                            "running" if l_directory && l_files == 0.0 => {
-                                if l_speed > 0.0 { format!("{}/s", format_bytes(l_speed)).into() } else { SharedString::default() }
-                            }
-                            "running" if l_directory => {
-                                let l_eta = if l_speed > 0.0 && l_total > l_bytes {
-                                    let l_t = format_eta((l_total - l_bytes) / l_speed);
-                                    if is_en() { format!(" · {l_t} left") } else { format!(" · 剩 {l_t}") }
-                                } else {
-                                    String::new()
-                                };
-                                format!(
-                                    "{:.0}/{l_files:.0} · {}{l_pct:.0}%{l_eta}",
-                                    (l_files_done + 1.0).min(l_files),
-                                    if l_speed > 0.0 { format!("{}/s · ", format_bytes(l_speed)) } else { String::new() },
-                                ).into()
-                            }
-                            "retrying" if l_total > 0.0 => format!("{l_pct:.0}%").into(),
-                            "retrying" if l_bytes > 0.0 => format_bytes(l_bytes).into(),
-                            "running" if l_speed > 0.0 && l_total > l_bytes => {
-                                let l_eta = format_eta((l_total - l_bytes) / l_speed);
-                                if is_en() {
-                                    format!("{l_pct:.0}% · {}/s · {l_eta} left", format_bytes(l_speed))
-                                } else {
-                                    format!("{l_pct:.0}% · {}/s · 剩 {l_eta}", format_bytes(l_speed))
-                                }
-                                .into()
-                            }
-                            "running" if l_total > 0.0 => format!("{l_pct:.0}% · {}", format_bytes(l_total)).into(),
-                            "running" if l_speed > 0.0 => format!("{} · {}/s", format_bytes(l_bytes), format_bytes(l_speed)).into(),
-                            "running" => format_bytes(l_bytes).into(),
-                            _ => SharedString::default(),
-                        },
-                        time: l_time,
-                        ratio: if l_directory {
-                            // 文件夹进度条与百分比统一按整体字节计算 (全 0 字节时回退文件数或单文件进度), 避免遇 0 字节文件抖动或卡 0%.
-                            if l_status == "running" {
-                                if l_ratio >= 0.0 { l_ratio as f32 } else if l_file_total > 0.0 { (l_file_bytes / l_file_total).clamp(0.0, 1.0) as f32 } else { -1.0 }
-                            } else {
-                                -1.0
-                            }
-                        } else if l_command {
-                            -1.0
-                        } else {
-                            l_ratio as f32
-                        },
-                        running_plain: l_status == "running" && !boolean(c_item, "main_link"),
-                        cancellable: task_active(l_status) && l_status != "cancelling",
-                        local: string(c_item, "local").into(),
+                        let l_row = build_task_row(l_arc, &z_task_connections, c_today);
+                        c_cache.entries.insert(
+                            l_id.to_owned(),
+                            CachedTaskRow {
+                                source: l_arc.clone(),
+                                row: l_row.clone(),
+                            },
+                        );
+                        l_rows.push(l_row);
+                    } else {
+                        c_cache.entries.remove(l_id);
+                        l_rows.push(build_task_row(l_arc, &z_task_connections, c_today));
                     }
-                })
-                .collect::<Vec<_>>(),
-        ));
-        apply_transfer_summary(c_ui, z_tasks, &z_task_connections);
+                }
+                if c_cache.entries.len() > l_arcs.len() + 64 {
+                    let l_live: HashSet<&str> = l_arcs.iter().map(|c| string(c, "task_id")).collect();
+                    c_cache.entries.retain(|k, _| l_live.contains(k.as_str()));
+                }
+                l_rows
+            }),
+            TaskListSlice::Values(l_vals) => l_vals
+                .iter()
+                .map(|c| build_task_row(c, &z_task_connections, c_today))
+                .collect(),
+        };
+        apply_transfer_summary(c_ui, c_state.tasks, &z_task_rows, &z_task_connections);
+        c_ui.set_tasks(update_rows(c_ui.get_tasks(), z_task_rows));
     }
     if z_apply_sessions {
-        let z_trust = array(c_state, "sessions")
+        let z_trust = c_state
+            .sessions
             .iter()
             .find(|c_item| c_item.get("trust").is_some_and(Value::is_object));
         c_ui.set_trust_session(
@@ -4842,7 +5091,8 @@ fn apply_state(
             c_ui.set_trust_fingerprint(string(&z_session["trust"], "fingerprint").into());
             c_ui.set_trust_changed(boolean(&z_session["trust"], "changed"));
         }
-        let z_auth = array(c_state, "sessions")
+        let z_auth = c_state
+            .sessions
             .iter()
             .find(|c_item| !array(c_item, "auth_prompts").is_empty());
         let z_auth_id = z_auth
@@ -4885,8 +5135,14 @@ fn apply_state(
     }
 }
 
-fn apply_active_session(c_ui: &AppWindow, c_state: &Value, c_active: &str) {
-    let z_session = array(c_state, "sessions")
+fn apply_active_session(
+    c_ui: &AppWindow,
+    c_sessions: &[Value],
+    c_connections: &[Value],
+    c_active: &str,
+    c_prev_session: Option<&Value>,
+) {
+    let z_session = c_sessions
         .iter()
         .find(|c_item| string(c_item, "session_id") == c_active);
     let z_raw_status = z_session.map(|c| string(c, "status")).unwrap_or_default();
@@ -4939,7 +5195,7 @@ fn apply_active_session(c_ui: &AppWindow, c_state: &Value, c_active: &str) {
     );
     // 侧栏标题: 当前标签的服务器名称与地址.
     let z_host = z_session
-        .and_then(|c| array(c_state, "connections").iter().find(|l| string(l, "id") == string(c, "connection_id")))
+        .and_then(|c| c_connections.iter().find(|l| string(l, "id") == string(c, "connection_id")))
         .map(|c| format!("{}@{}:{}", string(c, "username"), string(c, "host"), number(c, "port")))
         .unwrap_or_default();
     c_ui.set_monitor_server_name(z_session.filter(|c| !boolean(c, "empty")).map(server_label).unwrap_or_default().into());
@@ -4950,11 +5206,15 @@ fn apply_active_session(c_ui: &AppWindow, c_state: &Value, c_active: &str) {
             .unwrap_or_else(|| t("尚未连接", "Not connected").into())
             .into(),
     );
-    if c_ui.get_monitor_expanded() {
-        apply_monitor_history(c_ui, z_session);
-        apply_monitor_processes(c_ui, z_session);
+    // 活跃标签监控快照未变化时跳过曲线 SVG 构造、进程排序与用量重算.
+    let z_monitor_changed = c_prev_session.is_none_or(|c| c.get("monitor") != z_session.and_then(|s| s.get("monitor")));
+    if z_monitor_changed {
+        if c_ui.get_monitor_expanded() {
+            apply_monitor_history(c_ui, z_session);
+            apply_monitor_processes(c_ui, z_session);
+        }
+        apply_monitor_usage(c_ui, z_session);
     }
-    apply_monitor_usage(c_ui, z_session);
 }
 
 // 刷新字体候选 (仅已安装) 与可下载字体的状态.
@@ -5109,42 +5369,58 @@ fn apply_terminal(c_ui: &AppWindow, c_view: &TerminalView) {
     c_ui.set_cursor_col(i32::from(c_view.cursor_col));
     c_ui.set_terminal_display_cols(i32::from(c_view.cols));
     c_ui.set_terminal_display_rows(i32::from(c_view.rows));
-    c_ui.set_terminal_wrapped_rows(update_rows(
-        c_ui.get_terminal_wrapped_rows(),
-        c_view.wrapped.iter().map(|c| i32::from(*c)).collect(),
-    ));
     c_ui.set_alternate_screen(c_view.alternate_screen);
     // 默认前背景与 ANSI 16 色随主题映射到 Flexoki Light/Dark, 256 色立方体与 24-bit 真彩原样保留.
     let z_light = c_ui.get_theme_index() == 1;
-    let z_runs = c_view
-        .runs
-        .iter()
-        .map(|c_item| TerminalRun {
-            row: c_item.row,
-            col: i32::from(c_item.col),
-            cells: i32::from(c_item.cells).max(1),
-            text: c_item.text.as_str().into(),
-            block: terminal_block(c_item.text.as_str()),
-            fg: terminal_color_to_slint(c_item.fg, z_light, !c_item.inverse),
-            bg: terminal_color_to_slint(c_item.bg, z_light, c_item.inverse),
-            fg_default: c_item.fg_default,
-            bg_default: c_item.bg_default,
-            inverse: c_item.inverse,
-            bold: c_item.bold,
-            underline: c_item.underline,
-            dim: c_item.dim,
-            italic: c_item.italic,
-        })
-        .collect::<Vec<_>>();
     let z_model = c_ui.get_terminal_runs();
     if let Some(z_existing) = z_model.as_any().downcast_ref::<TerminalRunsModel>() {
-        z_existing.update(z_runs);
+        z_existing.update_from_view(&c_view.runs, z_light);
     } else {
+        let z_runs = c_view
+            .runs
+            .iter()
+            .map(|c_item| terminal_run_from_data(c_item, z_light))
+            .collect::<Vec<_>>();
         c_ui.set_terminal_runs(ModelRc::new(TerminalRunsModel::new(z_runs)));
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+fn terminal_run_from_data(c_item: &TerminalRunData, c_light: bool) -> TerminalRun {
+    TerminalRun {
+        row: c_item.row,
+        col: i32::from(c_item.col),
+        cells: i32::from(c_item.cells).max(1),
+        text: c_item.text.as_str().into(),
+        block: terminal_block(c_item.text.as_str()),
+        fg: terminal_color_to_slint(c_item.fg, c_light, !c_item.inverse),
+        bg: terminal_color_to_slint(c_item.bg, c_light, c_item.inverse),
+        fg_default: c_item.fg_default,
+        bg_default: c_item.bg_default,
+        inverse: c_item.inverse,
+        bold: c_item.bold,
+        underline: c_item.underline,
+        dim: c_item.dim,
+        italic: c_item.italic,
+    }
+}
+
+fn terminal_run_matches(c_row: &TerminalRun, c_item: &TerminalRunData, c_light: bool) -> bool {
+    c_row.row == c_item.row
+        && c_row.col == i32::from(c_item.col)
+        && c_row.cells == i32::from(c_item.cells).max(1)
+        && c_row.fg_default == c_item.fg_default
+        && c_row.bg_default == c_item.bg_default
+        && c_row.inverse == c_item.inverse
+        && c_row.bold == c_item.bold
+        && c_row.underline == c_item.underline
+        && c_row.dim == c_item.dim
+        && c_row.italic == c_item.italic
+        && c_row.text.as_str() == c_item.text.as_str()
+        && c_row.fg == terminal_color_to_slint(c_item.fg, c_light, !c_item.inverse)
+        && c_row.bg == terminal_color_to_slint(c_item.bg, c_light, c_item.inverse)
+}
+
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RunsUpdateStats {
     changed: Vec<usize>,
@@ -5153,11 +5429,19 @@ struct RunsUpdateStats {
     reset: bool,
 }
 
+#[derive(Default)]
+struct TerminalRunsScratch {
+    kept: Vec<bool>,
+    changed: Vec<usize>,
+    to_place: Vec<usize>,
+}
+
 // 终端画面片段模型: 按 (row, col) 唯一键做 O(N) 槽位原地复用, 严禁头部删除导致 Slint Repeater 全员标脏.
 // 同键相等留原槽 0 通知, 同键变更发 row_changed(slot), 消失旧槽进空闲位供新 Run 原地覆写, 仅总数增减在尾部增删.
 struct TerminalRunsModel {
     rows: RefCell<Vec<TerminalRun>>,
     slots: RefCell<HashMap<(i32, i32), usize>>,
+    scratch: RefCell<TerminalRunsScratch>,
     notify: slint::ModelNotify,
 }
 
@@ -5170,14 +5454,116 @@ impl TerminalRunsModel {
         Self {
             rows: RefCell::new(c_rows),
             slots: RefCell::new(z_slots),
+            scratch: RefCell::new(TerminalRunsScratch::default()),
             notify: slint::ModelNotify::default(),
         }
     }
 
-    fn update(&self, c_next: Vec<TerminalRun>) {
-        let _ = self.update_with_stats(c_next);
+    // 直接消费后端 TerminalRunData 切片并复用临时缓冲: 未变更槽位原地比对, 零 SharedString 与中间 Vec 分配.
+    fn update_from_view(&self, c_next: &[TerminalRunData], c_light: bool) {
+        let mut z_rows = self.rows.borrow_mut();
+        let mut z_slots = self.slots.borrow_mut();
+        let z_old_len = z_rows.len();
+        let z_new_len = c_next.len();
+        if z_new_len == 0 {
+            if z_old_len > 0 {
+                z_rows.clear();
+                z_slots.clear();
+                drop(z_slots);
+                drop(z_rows);
+                self.notify.reset();
+            }
+            return;
+        }
+        if z_old_len == 0 {
+            z_slots.clear();
+            z_slots.reserve(z_new_len);
+            z_rows.reserve(z_new_len);
+            for (i, l_item) in c_next.iter().enumerate() {
+                let l_run = terminal_run_from_data(l_item, c_light);
+                z_slots.insert((l_run.row, l_run.col), i);
+                z_rows.push(l_run);
+            }
+            drop(z_slots);
+            drop(z_rows);
+            self.notify.row_added(0, z_new_len);
+            return;
+        }
+        let mut z_scratch = self.scratch.borrow_mut();
+        z_scratch.kept.clear();
+        z_scratch.kept.resize(z_old_len, false);
+        z_scratch.changed.clear();
+        z_scratch.to_place.clear();
+        for (l_idx, l_item) in c_next.iter().enumerate() {
+            let l_key = (l_item.row, i32::from(l_item.col));
+            if let Some(&l_slot) = z_slots.get(&l_key)
+                && l_slot < z_new_len
+                && !z_scratch.kept[l_slot]
+            {
+                z_scratch.kept[l_slot] = true;
+                if !terminal_run_matches(&z_rows[l_slot], l_item, c_light) {
+                    z_rows[l_slot] = terminal_run_from_data(l_item, c_light);
+                    z_scratch.changed.push(l_slot);
+                }
+            } else {
+                z_scratch.to_place.push(l_idx);
+            }
+        }
+        for i in 0..z_old_len {
+            if !z_scratch.kept[i] {
+                let l_old_key = (z_rows[i].row, z_rows[i].col);
+                if z_slots.get(&l_old_key) == Some(&i) {
+                    z_slots.remove(&l_old_key);
+                }
+            }
+        }
+        let z_limit = z_old_len.min(z_new_len);
+        let mut z_place_pos = 0usize;
+        for i in 0..z_limit {
+            if !z_scratch.kept[i] && z_place_pos < z_scratch.to_place.len() {
+                let l_run = terminal_run_from_data(&c_next[z_scratch.to_place[z_place_pos]], c_light);
+                z_place_pos += 1;
+                z_slots.insert((l_run.row, l_run.col), i);
+                z_rows[i] = l_run;
+                z_scratch.changed.push(i);
+            }
+        }
+        let mut z_added = None;
+        let mut z_removed = None;
+        if z_new_len > z_old_len {
+            for &l_idx in &z_scratch.to_place[z_place_pos..] {
+                let l_run = terminal_run_from_data(&c_next[l_idx], c_light);
+                let l_slot = z_rows.len();
+                z_slots.insert((l_run.row, l_run.col), l_slot);
+                z_rows.push(l_run);
+            }
+            z_added = Some((z_old_len, z_new_len - z_old_len));
+        } else if z_new_len < z_old_len {
+            z_rows.truncate(z_new_len);
+            z_removed = Some((z_new_len, z_old_len - z_new_len));
+        }
+        drop(z_slots);
+        drop(z_rows);
+        let mut z_changed = std::mem::take(&mut z_scratch.changed);
+        drop(z_scratch);
+        for &i in &z_changed {
+            self.notify.row_changed(i);
+        }
+        if let Some((l_at, l_count)) = z_added {
+            self.notify.row_added(l_at, l_count);
+        }
+        if let Some((l_at, l_count)) = z_removed {
+            self.notify.row_removed(l_at, l_count);
+        }
+        z_changed.clear();
+        if let Ok(mut l_scratch) = self.scratch.try_borrow_mut()
+            && l_scratch.changed.capacity() < z_changed.capacity()
+        {
+            l_scratch.changed = z_changed;
+        }
     }
 
+    #[cfg(test)]
     fn update_with_stats(&self, c_next: Vec<TerminalRun>) -> RunsUpdateStats {
         let mut z_rows = self.rows.borrow_mut();
         let mut z_slots = self.slots.borrow_mut();
@@ -5318,6 +5704,10 @@ impl slint::Model for TerminalRunsModel {
 }
 
 fn terminal_block(c_text: &str) -> i32 {
+    // 15 个方块象限字符均为 U+2580..U+259F (UTF-8 固定 3 字节), 其余文本 O(1) 早退.
+    if c_text.len() != 3 {
+        return 0;
+    }
     match c_text {
         "▀" => 3, "▄" => 12, "█" => 15, "▌" => 5, "▐" => 10,
         "▖" => 4, "▗" => 8, "▘" => 1, "▙" => 13, "▚" => 9,
@@ -5696,6 +6086,10 @@ fn apply_monitor_usage(c_ui: &AppWindow, c_session: Option<&Value>) {
     c_ui.set_memory_ratio((z_used / z_total.max(1.0)).clamp(0.0, 1.0) as f32);
     c_ui.set_swap_ratio((z_swap_used / z_swap_total.max(1.0)).clamp(0.0, 1.0) as f32);
     c_ui.set_cache_ratio((z_cache / z_total.max(1.0)).clamp(0.0, 1.0) as f32);
+    // 侧栏收起时折叠条仅展示 4 个 ratio, 跳过文本格式化与属性写入; 展开瞬间由 on_monitor_toggled 补刷.
+    if !c_ui.get_monitor_expanded() {
+        return;
+    }
     c_ui.set_cpu_usage(
         if z_total > 0.0 {
             format!("{z_cpu:.1}%")
@@ -5776,49 +6170,73 @@ fn completed_transfer_note(c_directory: bool, c_has_stderr: bool) -> &'static st
 
 // 顶栏传输按钮与传输面板: 按钮显示进行中的上传/下载数、合计进度和失败标记; 面板列出未清除的传输任务.
 // 用户新发起的传输自动打开面板, AI (MCP) 发起的只在列表和按钮上显示, 不打断用户.
-fn apply_transfer_summary(c_ui: &AppWindow, c_tasks: &[Value], c_connections: &HashMap<&str, &Value>) {
-    let mut z_names = HashMap::new();
+fn apply_transfer_summary(
+    c_ui: &AppWindow,
+    c_tasks: TaskListSlice<'_>,
+    c_task_rows: &[TaskRow],
+    c_connections: &HashMap<&str, &Value>,
+) {
     // 每个方向依次累计任务数、已传字节、已知总量和正在传输的速度.
     let mut z_totals = [(0, 0.0, 0.0, None); 2];
+    let mut z_rows = Vec::new();
     let z_new_user = TRANSFER_SEEN.with_borrow_mut(|c_seen| {
-        let l_previous = std::mem::take(c_seen);
-        let mut l_new = false;
-        for l_task in c_tasks {
-            let i = match string(l_task, "kind") { "upload" => 0, "download" => 1, _ => continue };
-            let l_id = string(l_task, "task_id");
-            c_seen.insert(l_id.to_owned());
-            // 传输面板只显示纯连接名称, 避免分组前缀挤掉主机名.
-            if let Some(l_connection) = c_connections.get(string(l_task, "connection_id")) {
-                z_names.insert(l_id, string(l_connection, "name"));
+        TRANSFER_CLEARED.with_borrow_mut(|c_cleared| {
+            let mut l_new = false;
+            let mut l_transfer_count = 0usize;
+            for (l_idx, l_row) in c_task_rows.iter().enumerate() {
+                if l_row.kind == 0 {
+                    continue;
+                }
+                let Some(l_task) = c_tasks.get(l_idx) else { continue; };
+                let i = usize::from(l_row.kind == 2);
+                l_transfer_count += 1;
+                let l_id = string(l_task, "task_id");
+                let l_was_seen = c_seen.contains(l_id);
+                if !l_was_seen {
+                    c_seen.insert(l_id.to_owned());
+                }
+                let l_status = string(l_task, "status");
+                if task_active(l_status) {
+                    l_new |= string(l_task, "source") != "mcp" && !l_was_seen;
+                    let (l_count, l_bytes, l_total, l_speed) = &mut z_totals[i];
+                    *l_count += 1;
+                    let l_size = number(l_task, "total");
+                    if l_size > 0.0 {
+                        // 单任务字节数不超过其声明总大小, 避免目标文件增长时把并行的其余任务总进度提前拉满.
+                        *l_bytes += number(l_task, "bytes").min(l_size);
+                        *l_total += l_size;
+                    }
+                    if l_status == "running" {
+                        *l_speed.get_or_insert(0.0) += sanitize_transfer_speed(number(l_task, "speed_bytes_per_sec"));
+                    }
+                }
+                if !c_cleared.contains(l_id) {
+                    let mut l_copy = l_row.clone();
+                    // 传输面板只显示纯连接名称, 避免分组前缀挤掉主机名.
+                    if let Some(l_connection) = c_connections.get(string(l_task, "connection_id")) {
+                        let l_name = string(l_connection, "name");
+                        if l_copy.server.as_str() != l_name {
+                            l_copy.server = l_name.into();
+                        }
+                    }
+                    z_rows.push(l_copy);
+                }
             }
-            let l_status = string(l_task, "status");
-            if !task_active(l_status) {
-                continue;
+            if c_seen.len() > l_transfer_count + 64 || c_cleared.len() > l_transfer_count + 64 {
+                let mut l_live = HashSet::with_capacity(l_transfer_count);
+                for l_idx in 0..c_tasks.len() {
+                    if let Some(l_task) = c_tasks.get(l_idx)
+                        && matches!(string(l_task, "kind"), "upload" | "download")
+                    {
+                        l_live.insert(string(l_task, "task_id"));
+                    }
+                }
+                c_seen.retain(|l| l_live.contains(l.as_str()));
+                c_cleared.retain(|l| l_live.contains(l.as_str()));
             }
-            l_new |= string(l_task, "source") != "mcp" && !l_previous.contains(l_id);
-            let (l_count, l_bytes, l_total, l_speed) = &mut z_totals[i];
-            *l_count += 1;
-            let l_size = number(l_task, "total");
-            if l_size > 0.0 {
-                // 单任务字节数不超过其声明总大小, 避免目标文件增长时把并行的其余任务总进度提前拉满.
-                *l_bytes += number(l_task, "bytes").min(l_size);
-                *l_total += l_size;
-            }
-            if l_status == "running" {
-                *l_speed.get_or_insert(0.0) += sanitize_transfer_speed(number(l_task, "speed_bytes_per_sec"));
-            }
-        }
-        TRANSFER_CLEARED.with_borrow_mut(|c| c.retain(|l| c_seen.contains(l)));
-        l_new
+            l_new
+        })
     });
-    let mut z_rows = TRANSFER_CLEARED.with_borrow(|c_cleared| {
-        c_ui.get_tasks().iter().filter(|c| c.kind != 0 && !c_cleared.contains(c.id.as_str())).collect::<Vec<_>>()
-    });
-    for l_row in &mut z_rows {
-        if let Some(l_name) = z_names.get(l_row.id.as_str()) {
-            l_row.server = (*l_name).into();
-        }
-    }
     c_ui.set_transfer_failed(z_rows.iter().any(|c| c.state == 2));
     c_ui.set_transfers(update_rows(c_ui.get_transfers(), z_rows));
     let [(z_up_count, z_up_bytes, z_up_total, z_up_speed), (z_down_count, z_down_bytes, z_down_total, z_down_speed)] = z_totals;
@@ -6405,7 +6823,7 @@ fn network_paths(c_values: &[f64], c_peak: f64) -> (String, String) {
             .and_then(|i| z_normalized.get(i))
             .copied()
             .unwrap_or(0.0);
-        z_line.push_str(&format!("{} {z_x} {:.2} ", if z_x == 0 { "M" } else { "L" }, 100.0 - z_value * 96.0));
+        let _ = write!(z_line, "{} {z_x} {:.2} ", if z_x == 0 { 'M' } else { 'L' }, 100.0 - z_value * 96.0);
     }
     let z_area = if z_normalized.is_empty() { String::new() } else { format!("{z_line}L 59 100 L 0 100 Z") };
     (z_line, z_area)
@@ -7413,6 +7831,24 @@ async fn terminal_input_worker(
     c_epochs: InputEpochs,
     mut c_rx: tokio::sync::mpsc::Receiver<(TerminalInputMsg, (u64, u64))>,
 ) {
+    enum MergedInput {
+        Text(String),
+        RawBytes(Vec<u8>),
+    }
+    impl MergedInput {
+        fn len(&self) -> usize {
+            match self {
+                Self::Text(c) => c.len(),
+                Self::RawBytes(c) => c.len(),
+            }
+        }
+        fn zeroize_buf(&mut self) {
+            match self {
+                Self::Text(c) => c.zeroize(),
+                Self::RawBytes(c) => c.zeroize(),
+            }
+        }
+    }
     let mut z_next = None;
     loop {
         let (z_msg, z_epoch) = match z_next.take() {
@@ -7422,103 +7858,71 @@ async fn terminal_input_worker(
                 None => break,
             },
         };
-        match z_msg {
+        let mut z_buf = match z_msg {
             TerminalInputMsg::Close => break,
-            TerminalInputMsg::Text(mut z_data) => {
-                // 只合并同一代次的连续文本输入; 新代次或原始字节留到下一轮.
-                while z_data.len() < 16384 {
-                    match c_rx.try_recv() {
-                        Ok((TerminalInputMsg::Text(mut l_data), l_epoch)) if l_epoch == z_epoch => {
-                            z_data.push_str(&l_data);
-                            l_data.zeroize();
-                        }
-                        Ok(l_item) => {
-                            z_next = Some(l_item);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
+            TerminalInputMsg::Text(l_data) => MergedInput::Text(l_data),
+            TerminalInputMsg::RawBytes(l_bytes) => MergedInput::RawBytes(l_bytes),
+        };
+        // 只合并同一代次、同一类型的连续输入; 新代次或异类消息留到下一轮.
+        while z_buf.len() < 16384 {
+            match (&mut z_buf, c_rx.try_recv()) {
+                (MergedInput::Text(l_dst), Ok((TerminalInputMsg::Text(mut l_src), l_epoch))) if l_epoch == z_epoch => {
+                    l_dst.push_str(&l_src);
+                    l_src.zeroize();
                 }
-                let mut z_offset = 0;
-                while z_offset < z_data.len() {
-                    if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
-                        break;
-                    }
-                    let mut z_end = (z_offset + 16384).min(z_data.len());
-                    while !z_data.is_char_boundary(z_end) {
-                        z_end -= 1;
-                    }
-                    let mut l_args = json!({"session_id":c_session,"data":&z_data[z_offset..z_end]});
-                    // 带终端代次的输入 (确认后的粘贴) 由后台核对, 终端期间重开过就拒绝.
-                    if z_epoch.1 != 0 {
-                        l_args["terminal"] = json!(z_epoch.1);
-                    }
-                    let z_result = c_backend.call("write_terminal", l_args, Actor::User).await;
-                    if let Err(err) = z_result {
-                        let l_err = friendly_error(&format!("{err}"));
-                        show_notice(
-                            c_weak.clone(),
-                            NOTE_ERROR,
-                            if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
-                        );
-                        // 带终端代次的输入 (确认后的粘贴) 被拒多因终端已重开: 只丢弃这一段, 继续发送之后排队的按键;
-                        // 若实为标签已关闭, 下一条输入同样失败后再结束.
-                        if z_epoch.1 != 0 {
-                            break;
-                        }
-                        // 其他错误 (如标签已关闭) 即结束本任务, 分发处随后清理; 再有输入时重新创建.
-                        z_data.zeroize();
-                        return;
-                    }
-                    z_offset = z_end;
-                    tokio::task::yield_now().await;
+                (MergedInput::RawBytes(l_dst), Ok((TerminalInputMsg::RawBytes(mut l_src), l_epoch))) if l_epoch == z_epoch => {
+                    l_dst.extend_from_slice(&l_src);
+                    l_src.zeroize();
                 }
-                z_data.zeroize();
-            }
-            TerminalInputMsg::RawBytes(mut z_bytes) => {
-                while z_bytes.len() < 16384 {
-                    match c_rx.try_recv() {
-                        Ok((TerminalInputMsg::RawBytes(mut l_bytes), l_epoch)) if l_epoch == z_epoch => {
-                            z_bytes.extend_from_slice(&l_bytes);
-                            l_bytes.zeroize();
-                        }
-                        Ok(l_item) => {
-                            z_next = Some(l_item);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
+                (_, Ok(l_item)) => {
+                    z_next = Some(l_item);
+                    break;
                 }
-                let mut z_offset = 0;
-                while z_offset < z_bytes.len() {
-                    if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
-                        break;
-                    }
-                    let z_end = (z_offset + 16384).min(z_bytes.len());
-                    let mut l_args = json!({"session_id":c_session,"raw_bytes":&z_bytes[z_offset..z_end]});
-                    if z_epoch.1 != 0 {
-                        l_args["terminal"] = json!(z_epoch.1);
-                    }
-                    let z_result = c_backend.call("write_terminal", l_args, Actor::User).await;
-                    if let Err(err) = z_result {
-                        let l_err = friendly_error(&format!("{err}"));
-                        show_notice(
-                            c_weak.clone(),
-                            NOTE_ERROR,
-                            if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
-                        );
-                        if z_epoch.1 != 0 {
-                            break;
-                        }
-                        z_bytes.zeroize();
-                        return;
-                    }
-                    z_offset = z_end;
-                    tokio::task::yield_now().await;
-                }
-                z_bytes.zeroize();
+                (_, Err(_)) => break,
             }
         }
+        let mut z_offset = 0;
+        while z_offset < z_buf.len() {
+            if c_epochs.lock().unwrap().get(&c_session).copied().unwrap_or(0) != z_epoch.0 {
+                break;
+            }
+            let (z_end, mut l_args) = match &z_buf {
+                MergedInput::Text(l_data) => {
+                    let mut l_end = (z_offset + 16384).min(l_data.len());
+                    while !l_data.is_char_boundary(l_end) {
+                        l_end -= 1;
+                    }
+                    (l_end, json!({"session_id": c_session, "data": &l_data[z_offset..l_end]}))
+                }
+                MergedInput::RawBytes(l_bytes) => {
+                    let l_end = (z_offset + 16384).min(l_bytes.len());
+                    (l_end, json!({"session_id": c_session, "raw_bytes": &l_bytes[z_offset..l_end]}))
+                }
+            };
+            // 带终端代次的输入 (确认后的粘贴) 由后台核对, 终端期间重开过就拒绝.
+            if z_epoch.1 != 0 {
+                l_args["terminal"] = json!(z_epoch.1);
+            }
+            if let Err(err) = c_backend.call("write_terminal", l_args, Actor::User).await {
+                let l_err = friendly_error(&format!("{err}"));
+                show_notice(
+                    c_weak.clone(),
+                    NOTE_ERROR,
+                    if is_en() { format!("Terminal input failed: {l_err}") } else { format!("终端输入失败: {l_err}") },
+                );
+                // 带终端代次的输入 (确认后的粘贴) 被拒多因终端已重开: 只丢弃这一段, 继续发送之后排队的按键;
+                // 若实为标签已关闭, 下一条输入同样失败后再结束.
+                if z_epoch.1 != 0 {
+                    break;
+                }
+                // 其他错误 (如标签已关闭) 即结束本任务, 分发处随后清理; 再有输入时重新创建.
+                z_buf.zeroize_buf();
+                return;
+            }
+            z_offset = z_end;
+            tokio::task::yield_now().await;
+        }
+        z_buf.zeroize_buf();
     }
 }
 fn build_mcp_prompt(c_url: &str, c_config: &str) -> String {
@@ -7605,8 +8009,92 @@ fn enqueue_input_msg(c_queue: &InputQueue, c_session: String, c_msg: TerminalInp
     let c_terminal = if c_terminal == 0 { TERMINAL_GEN.lock().unwrap().get(&c_session).copied().unwrap_or(0) } else { c_terminal };
     c_queue.0.try_send((c_session, c_msg, (z_epoch, c_terminal))).is_ok()
 }
-fn enqueue_input(c_queue: &InputQueue, c_session: String, c_data: String, c_terminal: u64) -> bool {
-    enqueue_input_msg(c_queue, c_session, TerminalInputMsg::Text(c_data), c_terminal)
+
+fn input_queue_full_notice() -> &'static str {
+    t("终端输入队列已满, 请稍后重试", "Terminal input queue full; try again")
+}
+
+fn enqueue_or_warn(c_ui: &AppWindow, c_queue: &InputQueue, c_session: String, c_msg: TerminalInputMsg, c_terminal: u64) {
+    if !enqueue_input_msg(c_queue, c_session, c_msg, c_terminal) {
+        notify(c_ui, NOTE_WARN, input_queue_full_notice());
+    }
+}
+
+fn unique_name_error(c_name: &str, c_upload: bool) -> String {
+    if is_en() {
+        format!(
+            "Unable to generate a unique filename for {c_name}; {} cancelled",
+            if c_upload { "upload" } else { "download" }
+        )
+    } else {
+        format!(
+            "无法为 {c_name} 生成可用的不重名目标, 已取消{}",
+            if c_upload { "上传" } else { "下载" }
+        )
+    }
+}
+
+// 跨异步与事件循环释放原子忙标志的 RAII 守卫, 替代嵌套 tokio::spawn 防 panic 泄漏.
+struct AtomicReleaseGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicReleaseGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_terminal_poll_result(
+    c_ui: &AppWindow,
+    c_terminal: anyhow::Result<TerminalView>,
+    c_session: &str,
+    c_state_code: i32,
+    c_scroll: i32,
+    c_selection: bool,
+    c_resize: bool,
+    c_resize_debouncing: bool,
+    c_target_rows: u16,
+    c_target_cols: u16,
+    c_seen_key: Option<TerminalLastSeen>,
+    c_sequence: &Mutex<(String, u64, i32)>,
+    c_last_seen: &Mutex<Option<TerminalLastSeen>>,
+    c_rerun: &AtomicBool,
+    c_resize_failed: &AtomicBool,
+) {
+    match c_terminal {
+        Ok(l_view) => {
+            // 后台终端尺寸与界面不符 (同标签重连后新会话沿用了旧尺寸、调整落到了旧会话等) 时重新同步; 拖拽防抖中暂不触发.
+            if c_state_code == 2
+                && !c_resize_debouncing
+                && (l_view.rows, l_view.cols) != (c_target_rows, c_target_cols)
+            {
+                c_resize_failed.store(true, Ordering::Release);
+            }
+            if apply_polled_terminal(c_ui, &l_view, c_session, c_scroll, c_sequence) {
+                *c_last_seen.lock().unwrap() = None;
+                c_rerun.store(true, Ordering::Release);
+            } else if c_state_code == 2
+                && !c_selection
+                && !c_resize
+                && !c_resize_debouncing
+                && c_ui.get_active_session().as_str() == c_session
+                && c_ui.get_terminal_scroll_offset() == c_scroll
+                && !c_ui.get_selection_dragging()
+                && (l_view.unchanged
+                    || (l_view.scroll_offset as i32 == c_scroll
+                        && (l_view.rows, l_view.cols) == (c_target_rows, c_target_cols)))
+                && let Some(l_key) = c_seen_key
+            {
+                *c_last_seen.lock().unwrap() = Some(l_key);
+            }
+        }
+        Err(_) => {
+            if c_resize {
+                c_resize_failed.store(true, Ordering::Release);
+            }
+            *c_last_seen.lock().unwrap() = None;
+        }
+    }
 }
 
 fn show_notice(c_weak: slint::Weak<AppWindow>, c_kind: i32, c_message: String) {
@@ -8277,7 +8765,6 @@ pub(crate) mod tests {
             has_content: true,
             text_included: c_text_included,
             text: c_text.to_owned(),
-            wrapped: Vec::new(),
             runs: vec![TerminalRunData {
                 row: 52,
                 col: 0,
@@ -9133,5 +9620,155 @@ pub(crate) mod tests {
         z_render();
         assert_eq!(z_ui.get_saved_command_id().as_str(), "cmd1");
         assert_eq!(z_ui.get_command_text().as_str(), "df -h");
+    }
+
+    #[test]
+    fn terminal_runs_update_from_view_and_block_fast_path() {
+        assert_eq!(terminal_block("abc"), 0);
+        assert_eq!(terminal_block(""), 0);
+        assert_eq!(terminal_block("中"), 0);
+        assert_eq!(terminal_block("▀"), 3);
+        assert_eq!(terminal_block("█"), 15);
+        assert_eq!(terminal_block("▟"), 14);
+
+        let z_make = |c_row: i32, c_col: u16, c_text: &str, c_fg: TerminalColor| TerminalRunData {
+            row: c_row,
+            col: c_col,
+            cells: c_text.len() as u16,
+            text: c_text.to_owned(),
+            fg: c_fg,
+            bg: TerminalColor::Default,
+            fg_default: matches!(c_fg, TerminalColor::Default),
+            bg_default: true,
+            inverse: false,
+            bold: false,
+            underline: false,
+            dim: false,
+            italic: false,
+        };
+        let z_model = TerminalRunsModel::new(Vec::new());
+        z_model.update_from_view(
+            &[
+                z_make(10, 0, "a", TerminalColor::Ansi(1)),
+                z_make(11, 0, "b", TerminalColor::Default),
+                z_make(12, 0, "c", TerminalColor::Default),
+            ],
+            false,
+        );
+        assert_runs_model_invariant(&z_model, &[(10, 0, "a"), (11, 0, "b"), (12, 0, "c")]);
+        let z_dark_fg = z_model.row_data(0).unwrap().fg;
+
+        // 滚屏并原地复用空槽 0, 保留槽 1/2 不动.
+        z_model.update_from_view(
+            &[
+                z_make(11, 0, "b", TerminalColor::Default),
+                z_make(12, 0, "c", TerminalColor::Default),
+                z_make(13, 0, "d", TerminalColor::Ansi(1)),
+            ],
+            false,
+        );
+        assert_eq!(z_model.slots.borrow().get(&(11, 0)), Some(&1));
+        assert_eq!(z_model.slots.borrow().get(&(12, 0)), Some(&2));
+        assert_eq!(z_model.slots.borrow().get(&(13, 0)), Some(&0));
+        assert_runs_model_invariant(&z_model, &[(11, 0, "b"), (12, 0, "c"), (13, 0, "d")]);
+
+        // 切换浅色主题时 ANSI 16 色原地更新.
+        z_model.update_from_view(
+            &[
+                z_make(11, 0, "b", TerminalColor::Default),
+                z_make(12, 0, "c", TerminalColor::Default),
+                z_make(13, 0, "d", TerminalColor::Ansi(1)),
+            ],
+            true,
+        );
+        assert_ne!(z_model.row_data(0).unwrap().fg, z_dark_fg);
+
+        // 缩容与清空后重新填充.
+        z_model.update_from_view(&[z_make(13, 0, "d", TerminalColor::Ansi(1))], true);
+        assert_eq!(z_model.row_count(), 1);
+        z_model.update_from_view(&[], true);
+        assert_eq!(z_model.row_count(), 0);
+        z_model.update_from_view(&[z_make(0, 0, "ok", TerminalColor::Default)], false);
+        assert_runs_model_invariant(&z_model, &[(0, 0, "ok")]);
+    }
+
+    #[test]
+    fn snapshot_section_diff_and_task_cache_contract() {
+        let z_base_task = Arc::new(json!({
+            "task_id": "t-done",
+            "kind": "upload",
+            "status": "completed",
+            "connection_id": "c1",
+            "label": "/tmp/a.bin",
+            "local": "/local/a.bin",
+            "source": "user",
+            "bytes": 1024,
+            "total": 1024,
+            "finished_at_ms": 1_700_000_000_000u64,
+        }));
+        let z_make_snap = |c_conn_rev: u64, c_tasks_rev: u64, c_conn_name: &str, c_tasks: Vec<Arc<Value>>| UserStateSnapshot {
+            rev: c_conn_rev + c_tasks_rev,
+            connections_rev: c_conn_rev,
+            proxies_rev: 1,
+            settings_rev: 1,
+            commands_rev: 1,
+            sessions_rev: 1,
+            tasks_rev: c_tasks_rev,
+            mcp_status_rev: 1,
+            connections: Arc::new(json!([{
+                "id": "c1",
+                "name": c_conn_name,
+                "host": "10.0.0.1",
+                "port": 22,
+                "username": "root",
+                "group": "默认",
+                "auth": "password",
+                "proxy_id": "",
+                "mcp_allowed": false
+            }])),
+            proxies: Arc::new(json!([])),
+            settings: Arc::new(json!({"recent_connections": [], "connection_groups": ["默认"]})),
+            quick_commands: Arc::new(json!([])),
+            command_groups: Arc::new(json!(["默认"])),
+            quick_commands_error: Arc::<str>::from(""),
+            sessions: Arc::new(json!([])),
+            active_session_id: None,
+            tasks: Arc::new(c_tasks),
+            mcp_status: Arc::new(json!({"running": false, "clients": [], "activity": []})),
+        };
+        let z_s1 = z_make_snap(1, 1, "srv-a", vec![z_base_task.clone()]);
+        assert_eq!(
+            diff_snapshot_sections(None, &z_s1, false),
+            StateSections { connections: true, commands: true, sessions: true, tasks: true }
+        );
+        assert_eq!(
+            diff_snapshot_sections(Some(&z_s1), &z_s1, false),
+            StateSections { connections: false, commands: false, sessions: false, tasks: false }
+        );
+        let z_s2 = z_make_snap(1, 2, "srv-a", vec![z_base_task.clone()]);
+        assert_eq!(
+            diff_snapshot_sections(Some(&z_s1), &z_s2, false),
+            StateSections { connections: false, commands: false, sessions: false, tasks: true }
+        );
+        let z_s3 = z_make_snap(2, 2, "srv-b", vec![z_base_task.clone()]);
+        assert_eq!(
+            diff_snapshot_sections(Some(&z_s2), &z_s3, false),
+            StateSections { connections: true, commands: false, sessions: true, tasks: true }
+        );
+
+        let (z_ui, _z_win) = init_test_window(1000, 700);
+        let z_answers = Arc::new(Mutex::new(Vec::<String>::new()));
+        apply_state_snapshot(&z_ui, &z_s1, None, &z_answers);
+        assert_eq!(z_ui.get_tasks().row_count(), 1);
+        assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-a"));
+        assert!(TASK_CACHE.with_borrow(|c| c.entries.contains_key("t-done")));
+
+        // 仅 tasks_rev 变化且终态 Arc 指针不变时直接命中缓存.
+        apply_state_snapshot(&z_ui, &z_s2, Some(&z_s1), &z_answers);
+        assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-a"));
+
+        // connections_rev 变化时缓存失效, 立即刷新新主机名称.
+        apply_state_snapshot(&z_ui, &z_s3, Some(&z_s2), &z_answers);
+        assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-b"));
     }
 }

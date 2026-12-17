@@ -28,8 +28,6 @@ struct FinalShellRecord {
     port: u16,
     #[serde(default)]
     user_name: String,
-    #[serde(default)]
-    password: String,
     #[serde(default = "default_auth_type")]
     authentication_type: i64,
     #[serde(default)]
@@ -69,33 +67,11 @@ fn default_auth_type() -> i64 {
     1
 }
 
-pub(super) fn native_records(c_path: &Path) -> Result<(Vec<serde_json::Value>, String)> {
-    let z_bytes = read_limited_bytes(c_path).context("读取 FinalShell 文件失败")?;
-    let z_value: serde_json::Value =
-        serde_json::from_slice(&z_bytes).context("解析 FinalShell JSON 失败")?;
-    let z_records = match z_value {
-        serde_json::Value::Array(records) => records,
-        serde_json::Value::Object(_) => vec![z_value],
-        _ => anyhow::bail!("FinalShell 顶层必须是对象或数组"),
-    };
-    ensure!(!z_records.is_empty(), "FinalShell 文件没有连接记录");
-    ensure!(
-        z_records.len() <= MAX_CONNECTIONS,
-        "单次最多处理 512 条连接"
-    );
-    ensure!(
-        z_records.iter().all(serde_json::Value::is_object),
-        "FinalShell 记录格式无效"
-    );
-    Ok((z_records, format!("{:x}", md5::compute(z_bytes))))
-}
-
 pub(super) fn native_record_connection(
     c_value: &serde_json::Value,
     c_id: &str,
 ) -> Result<Connection> {
-    let z_record: FinalShellRecord =
-        serde_json::from_value(c_value.clone()).context("解析 FinalShell 连接记录失败")?;
+    let z_record = FinalShellRecord::deserialize(c_value).context("解析 FinalShell 连接记录失败")?;
     ensure!(
         z_record.conection_type == 100,
         "仅支持 FinalShell SSH 连接 (conection_type=100)"
@@ -170,21 +146,15 @@ fn connection_identity(c_conn: &Connection) -> Result<String> {
     Ok(format!("{:x}", md5::compute(z_bytes)))
 }
 
-pub(super) fn native_secret(c_path: &Path, c_index: usize) -> Result<Option<Zeroizing<String>>> {
-    let (z_records, _) = native_records(c_path)?;
-    let z_value = z_records
-        .get(c_index)
-        .context("FinalShell 连接索引已失效")?;
-    record_secret(z_value)
-}
-
 fn record_secret(c_value: &serde_json::Value) -> Result<Option<Zeroizing<String>>> {
-    let z_record: FinalShellRecord =
-        serde_json::from_value(c_value.clone()).context("解析 FinalShell 密码失败")?;
-    if z_record.password.is_empty() {
+    let z_password = match c_value.get("password") {
+        None => "",
+        Some(l_val) => l_val.as_str().context("解析 FinalShell 密码失败")?,
+    };
+    if z_password.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(Zeroizing::new(decrypt_password(&z_record.password)?)))
+        Ok(Some(Zeroizing::new(decrypt_password(z_password)?)))
     }
 }
 

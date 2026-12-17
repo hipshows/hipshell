@@ -1,5 +1,5 @@
 use crate::{
-    config::ConfigStore,
+    config::{AppSettings, ConfigStore, lock_unpoison},
     model::{Actor, AdminPassword, AuthMethod, Connection},
     transfer::{
         self, CancellationToken, ChannelLease, DirectoryProgressSnapshot,
@@ -28,7 +28,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     // 锁中毒只在持锁线程 panic 后出现, 数据仍可用, 统一直接取回而不逐处转换为错误.
-    sync::{Arc, Mutex, PoisonError, Weak, atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -132,7 +132,6 @@ pub struct TerminalView {
     // 标记本帧 text 是否按需构造; false 时 text 为空串, 前端不应据此清空已有选区.
     pub text_included: bool,
     pub text: String,
-    pub wrapped: Vec<u16>,
     pub runs: Vec<TerminalRunData>,
     pub clipboard: Option<String>,
     pub cwd: Option<String>,
@@ -165,6 +164,84 @@ pub struct TerminalSelection {
     pub truncated: bool,
 }
 
+// 桌面界面专用的分区状态快照: 未变分区直接复用 Arc 缓存, 消除 500ms/1s 轮询重复序列化与深比较.
+#[derive(Clone, Debug)]
+pub struct UserStateSnapshot {
+    pub rev: u64,
+    pub connections_rev: u64,
+    pub proxies_rev: u64,
+    pub settings_rev: u64,
+    pub commands_rev: u64,
+    pub sessions_rev: u64,
+    pub tasks_rev: u64,
+    pub mcp_status_rev: u64,
+    pub connections: Arc<Value>,
+    pub proxies: Arc<Value>,
+    pub settings: Arc<Value>,
+    pub quick_commands: Arc<Value>,
+    pub command_groups: Arc<Value>,
+    pub quick_commands_error: Arc<str>,
+    pub sessions: Arc<Value>,
+    pub active_session_id: Option<String>,
+    pub tasks: Arc<Vec<Arc<Value>>>,
+    pub mcp_status: Arc<Value>,
+}
+
+struct UserStateCache {
+    connections_rev: u64,
+    connections_list: Arc<Vec<Connection>>,
+    connections_json: Arc<Value>,
+    proxies_rev: u64,
+    proxies_json: Arc<Value>,
+    settings_key: (u64, u64),
+    settings_out_rev: u64,
+    settings_json: Arc<Value>,
+    commands_rev: u64,
+    commands_loaded: bool,
+    commands_out_rev: u64,
+    quick_commands_json: Arc<Value>,
+    command_groups_json: Arc<Value>,
+    quick_commands_error: Arc<str>,
+    sessions_key: (u64, u64),
+    sessions_out_rev: u64,
+    sessions_json: Arc<Value>,
+    active_session_id: Option<String>,
+    tasks_rev: u64,
+    tasks_json: Arc<Vec<Arc<Value>>>,
+    mcp_status_rev: u64,
+    mcp_status_json: Arc<Value>,
+}
+
+impl Default for UserStateCache {
+    fn default() -> Self {
+        let z_empty_arr = Arc::new(Value::Array(Vec::new()));
+        Self {
+            connections_rev: 0,
+            connections_list: Arc::new(Vec::new()),
+            connections_json: z_empty_arr.clone(),
+            proxies_rev: 0,
+            proxies_json: z_empty_arr.clone(),
+            settings_key: (0, 0),
+            settings_out_rev: 0,
+            settings_json: Arc::new(Value::Null),
+            commands_rev: 0,
+            commands_loaded: false,
+            commands_out_rev: 0,
+            quick_commands_json: z_empty_arr.clone(),
+            command_groups_json: z_empty_arr.clone(),
+            quick_commands_error: Arc::from(""),
+            sessions_key: (0, 0),
+            sessions_out_rev: 0,
+            sessions_json: z_empty_arr,
+            active_session_id: None,
+            tasks_rev: 0,
+            tasks_json: Arc::new(Vec::new()),
+            mcp_status_rev: 0,
+            mcp_status_json: Arc::new(Value::Null),
+        }
+    }
+}
+
 pub struct Backend {
     store: Arc<ConfigStore>,
     commands: crate::commands::CommandStore,
@@ -182,6 +259,16 @@ pub struct Backend {
     pub(crate) terminal_changed: tokio::sync::Notify,
     // 全局可见状态修订号: 会话、任务、监控、配置或 MCP 活动变化时单调递增, 供界面 500ms 轮询无锁跳过无效 state 序列化.
     state_rev: Arc<AtomicU64>,
+    // 细粒度分区修订号: 驱动 state_snapshot() 仅重建发生变化的分区.
+    sessions_rev: Arc<AtomicU64>,
+    tasks_rev: Arc<AtomicU64>,
+    mcp_status_rev: AtomicU64,
+    // 已记录任务的 stdout/stderr/transfer_diagnostics 近似总字节数, 低于预算时零锁跳过 trim_task_outputs.
+    task_output_bytes: Arc<AtomicUsize>,
+    // 桌面端状态快照分区缓存.
+    state_cache: Mutex<UserStateCache>,
+    // 异步侧串行化 operations.jsonl 落盘, 限制并发写入最多占用 1 个 blocking 线程.
+    op_log_lock: tokio::sync::Mutex<()>,
     // 当前处于 running 的传输任务数与 500ms 衰减桶: 仅传输进行中按 500ms 推进修订号以刷新停滞速度衰减, 空闲期零递增.
     running_transfers: Arc<AtomicUsize>,
     decay_bucket: AtomicU64,
@@ -210,7 +297,7 @@ impl TransferSlots {
         let _z_head = self.head.lock().await;
         loop {
             {
-                let mut l_counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut l_counts = lock_unpoison(&self.counts);
                 if l_counts.1 < l_counts.0 {
                     l_counts.1 += 1;
                     return TransferSlot(self);
@@ -221,15 +308,44 @@ impl TransferSlots {
     }
 
     fn resize(&self, c_limit: usize) {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner).0 = c_limit;
+        lock_unpoison(&self.counts).0 = c_limit;
         self.changed.notify_one();
     }
 }
 
 impl Drop for TransferSlot<'_> {
     fn drop(&mut self) {
-        self.0.counts.lock().unwrap_or_else(PoisonError::into_inner).1 -= 1;
+        lock_unpoison(&self.0.counts).1 -= 1;
         self.0.changed.notify_one();
+    }
+}
+
+struct TaskHandle {
+    task: Arc<Mutex<Task>>,
+    created_at: Instant,
+    rev: Arc<AtomicU64>,
+    running_transfer: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+    // 终态/非运行中传输任务的摘要 JSON 缓存: 未变更时免锁 Mutex<Task> 且零重序列化.
+    summary_cache: Mutex<Option<(u64, Arc<Value>)>>,
+}
+
+impl TaskHandle {
+    fn summary_arc(&self) -> Option<Arc<Value>> {
+        if !self.running_transfer.load(Ordering::Acquire) {
+            let l_rev = self.rev.load(Ordering::Acquire);
+            if let Some((l_cached_rev, l_val)) = lock_unpoison(&self.summary_cache).as_ref()
+                && *l_cached_rev == l_rev
+            {
+                return Some(l_val.clone());
+            }
+        }
+        let z_task = self.task.lock().ok()?;
+        let z_summary = Arc::new(task_summary(&z_task));
+        if !z_task.counted_running {
+            *lock_unpoison(&self.summary_cache) = Some((z_task.revision, z_summary.clone()));
+        }
+        Some(z_summary)
     }
 }
 
@@ -239,9 +355,9 @@ struct State {
     tabs: Vec<ConnectionTab>,
     // 正在执行手动重连的标签集合: 在全局状态锁内占坑, 防止双击或用户与 MCP 并发重入重连.
     reconnecting_tabs: HashSet<String>,
-    tasks: HashMap<String, Arc<Mutex<Task>>>,
+    tasks: HashMap<String, Arc<TaskHandle>>,
     active_session_id: Option<String>,
-    // 监控侧栏是否展开: 与 active_session_id/sessions 共用同一把 state 锁, 避免启停竞态泄漏后台监控任务.
+    // 桌面界面是否启用监控采集 (无界面 CLI/MCP 服务默认关闭): 与 active_session_id/sessions 共用同一把 state 锁, 避免启停竞态泄漏后台监控任务.
     monitor_enabled: bool,
     // 主窗口是否处于最小化/暂停态: 为 true 时暂停远端监控采集但保留当前会话已有监控快照, 恢复后无缝续采.
     ui_paused: bool,
@@ -321,8 +437,9 @@ struct LiveSession {
     monitor_unsupported: AtomicBool,
     // 因窗口最小化暂停监控时保留旧快照与网卡历史, 恢复后无需清空界面与网卡选择.
     monitor_preserve: AtomicBool,
-    // 共享全局状态修订号, 会话字段或监控更新时无锁推进.
+    // 共享全局与会话分区修订号, 会话字段或监控更新时无锁推进.
     state_rev: Arc<AtomicU64>,
+    sessions_rev: Arc<AtomicU64>,
     trust: Mutex<Option<TrustPrompt>>,
     // 正在等待用户确认主机指纹弹窗: 握手网络超时计时在此期间暂停, 不因人工思考触发误超时.
     trust_waiting: AtomicBool,
@@ -348,12 +465,99 @@ struct LiveSession {
     input_line: Mutex<(usize, bool, String)>,
     // MCP 上次代填管理员密码的时间, 用于拒绝短时间内重复代填.
     admin_input: Mutex<Option<Instant>>,
-    monitor: Mutex<Option<Monitor>>,
+    monitor: Mutex<Option<CachedMonitor>>,
     identity_cache: Mutex<HashMap<(char, u32), (Option<String>, Instant)>>,
     file_time_cache: tokio::sync::Mutex<Option<ServerFileTimes>>,
 }
 
+struct LiveSessionInit {
+    id: String,
+    link: u64,
+    history_bytes: usize,
+    part_registry: PartOwnerRegistry,
+    transfer_auth: Option<TransferAuth>,
+    proxy: Option<Arc<ProxyRoute>>,
+    host_fingerprint: Option<String>,
+    main_link: Arc<SshLinkState>,
+    main_write_stats: Arc<TransferWriteStats>,
+    connection: Connection,
+    actor: Actor,
+    handle: Option<Arc<client::Handle<SshHandler>>>,
+    socket: Option<std::net::TcpStream>,
+    terminal_tx: mpsc::Sender<TerminalInput>,
+    terminal_gen: u64,
+    resize_tx: tokio::sync::watch::Sender<(u16, u16)>,
+    terminal: Terminal,
+    state_rev: Arc<AtomicU64>,
+    sessions_rev: Arc<AtomicU64>,
+    connect_cancel: Option<oneshot::Sender<()>>,
+    had_shell: bool,
+    auto_reconnect_streak: u32,
+}
+
 impl LiveSession {
+    fn new(c_init: LiveSessionInit) -> Arc<Self> {
+        let z_cwd = c_init.terminal.cwd.clone();
+        let z_sync_active = c_init.terminal.sync_since.is_some();
+        let z_clip_pending = c_init.terminal.clipboard.is_some();
+        let z_alt_screen = c_init.terminal.parser.screen().alternate_screen();
+        let z_app_cursor = c_init.terminal.parser.screen().application_cursor();
+        Arc::new(Self {
+            id: c_init.id,
+            link: c_init.link,
+            file_slot: Arc::new(tokio::sync::Mutex::new(())),
+            browse_sftp: Mutex::new(None),
+            file_details: Mutex::new(None),
+            history_bytes: std::sync::atomic::AtomicUsize::new(c_init.history_bytes),
+            transfer_hub: Arc::new(SessionTransferHub::with_part_registry(c_init.part_registry)),
+            transfer_auth: Mutex::new(c_init.transfer_auth),
+            proxy: Mutex::new(c_init.proxy),
+            host_fingerprint: Mutex::new(c_init.host_fingerprint),
+            main_link: c_init.main_link,
+            main_write_stats: c_init.main_write_stats,
+            connection: c_init.connection,
+            actor: c_init.actor,
+            status: Mutex::new("connecting".into()),
+            handle: Mutex::new(c_init.handle),
+            socket: Mutex::new(c_init.socket),
+            latency_ms: AtomicI64::new(-1),
+            terminal_tx: Mutex::new(Some(c_init.terminal_tx)),
+            terminal_gen: AtomicU64::new(c_init.terminal_gen),
+            resize_tx: Mutex::new(Some(c_init.resize_tx)),
+            terminal_meta_seq: AtomicU64::new(1),
+            terminal_sync_active: AtomicBool::new(z_sync_active),
+            terminal_clipboard_pending: AtomicBool::new(z_clip_pending),
+            terminal_alternate_screen: AtomicBool::new(z_alt_screen),
+            terminal_application_cursor: AtomicBool::new(z_app_cursor),
+            terminal: Mutex::new(c_init.terminal),
+            trust: Mutex::new(None),
+            trust_waiting: AtomicBool::new(false),
+            auth_answers: Mutex::new(None),
+            shell: AtomicBool::new(false),
+            shell_ready: AtomicBool::new(false),
+            shell_stop: Mutex::new(None),
+            monitor_ctrl: Mutex::new((0, None)),
+            monitor_unsupported: AtomicBool::new(false),
+            monitor_preserve: AtomicBool::new(false),
+            state_rev: c_init.state_rev,
+            sessions_rev: c_init.sessions_rev,
+            connect_cancel: Mutex::new(c_init.connect_cancel),
+            drop_handled: AtomicBool::new(false),
+            had_shell: AtomicBool::new(c_init.had_shell),
+            reconnect_state: Mutex::new(AutoReconnectState::default()),
+            reconnect_cancel: Mutex::new(None),
+            auto_reconnect_streak: c_init.auto_reconnect_streak,
+            cwd: Mutex::new(z_cwd),
+            lease: Mutex::new(None),
+            last_user_input: Mutex::new(None),
+            input_line: Mutex::new((0, false, String::new())),
+            admin_input: Mutex::new(None),
+            monitor: Mutex::new(None),
+            identity_cache: Mutex::new(HashMap::new()),
+            file_time_cache: tokio::sync::Mutex::new(None),
+        })
+    }
+
     // 同步终端元数据原子量 (调用方持有 terminal 锁), 供桌面 25ms 轮询无锁早退且不漏刷 DEC 2026、OSC 52、备用屏与应用光标模式.
     fn sync_terminal_meta(&self, c_term: &Terminal, c_bump: bool) {
         let z_screen = c_term.parser.screen();
@@ -367,11 +571,12 @@ impl LiveSession {
     }
 
     fn bump_state(&self) {
+        self.sessions_rev.fetch_add(1, Ordering::Release);
         self.state_rev.fetch_add(1, Ordering::Release);
     }
 
     fn ssh_handle(&self) -> Result<Arc<client::Handle<SshHandler>>> {
-        self.handle.lock().unwrap_or_else(PoisonError::into_inner).clone().context("SSH 尚未连接")
+        lock_unpoison(&self.handle).clone().context("SSH 尚未连接")
     }
 }
 
@@ -427,14 +632,14 @@ impl SshLinkState {
         c_local: Option<std::net::SocketAddr>,
         c_peer: Option<std::net::SocketAddr>,
     ) {
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         z_diag.via_proxy = c_via_proxy;
         z_diag.local_addr = c_local;
         z_diag.peer_addr = c_peer;
     }
 
     fn mark_authenticated(&self) {
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         z_diag.connected_mono = mono_ms();
         z_diag.connected_awake = awake_ms();
         z_diag.connected_wall = epoch_ms();
@@ -446,7 +651,7 @@ impl SshLinkState {
             return;
         }
         self.rx_clock_gate_mono.store(c_mono, Ordering::Relaxed);
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         z_diag.rx_clock_awake = awake_ms();
         z_diag.rx_clock_wall = epoch_ms();
     }
@@ -468,7 +673,7 @@ impl SshLinkState {
         self.kex_count.fetch_add(1, Ordering::Relaxed);
         self.rx_clock_gate_mono.store(z_mono, Ordering::Relaxed);
         self.remote_banner.record_raw(c_sshid);
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         z_diag.rx_clock_awake = awake_ms();
         z_diag.rx_clock_wall = epoch_ms();
         if z_diag.remote_sshid.is_empty() && !c_sshid.is_empty() {
@@ -509,7 +714,7 @@ impl SshLinkState {
     }
 
     fn record_sleep(&self, c_secs: u64) {
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         z_diag.sleep_secs = c_secs;
         z_diag.sleep_at_mono = mono_ms();
     }
@@ -522,16 +727,16 @@ impl SshLinkState {
     }
 
     fn has_error(&self) -> bool {
-        self.diag.lock().unwrap_or_else(PoisonError::into_inner).error.is_some()
+        lock_unpoison(&self.diag).error.is_some()
     }
 
     // 统一识别显式代理与系统级 TUN/Fake-IP (198.18.0.0/15) 透明代理, 供空闲探活、建连策略与主连保活共用.
     fn via_proxy(&self) -> bool {
-        self.diag.lock().unwrap_or_else(PoisonError::into_inner).via_proxy
+        lock_unpoison(&self.diag).via_proxy
     }
 
     fn via_proxy_or_tun(&self) -> bool {
-        let z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_diag = lock_unpoison(&self.diag);
         z_diag.via_proxy
             || transfer::transport::is_fake_ip(z_diag.peer_addr)
             || transfer::transport::is_fake_ip(z_diag.local_addr)
@@ -539,17 +744,17 @@ impl SshLinkState {
 
     // 返回连接路由标签, 供传输诊断输出使用.
     fn route_label(&self) -> &'static str {
-        let z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_diag = lock_unpoison(&self.diag);
         transfer::transport::route_label(z_diag.via_proxy, z_diag.local_addr, z_diag.peer_addr)
     }
 
     fn has_authenticated(&self) -> bool {
-        self.diag.lock().unwrap_or_else(PoisonError::into_inner).connected_mono != 0
+        lock_unpoison(&self.diag).connected_mono != 0
     }
 
     // 返回自本次认证上线以来已存活的毫秒数; 尚未认证返回 0.
     fn uptime_ms(&self) -> u64 {
-        let z_connected = self.diag.lock().unwrap_or_else(PoisonError::into_inner).connected_mono;
+        let z_connected = lock_unpoison(&self.diag).connected_mono;
         if z_connected == 0 {
             0
         } else {
@@ -558,15 +763,15 @@ impl SshLinkState {
     }
 
     fn error(&self) -> Option<String> {
-        self.diag.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
+        lock_unpoison(&self.diag).error.clone()
     }
 
     fn detail(&self) -> Option<String> {
-        self.diag.lock().unwrap_or_else(PoisonError::into_inner).detail.clone()
+        lock_unpoison(&self.diag).detail.clone()
     }
 
     fn set_error_once(&self, c_error: String, c_detail: Option<String>) -> bool {
-        let mut z_diag = self.diag.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_diag = lock_unpoison(&self.diag);
         if z_diag.error.is_some() {
             return false;
         }
@@ -612,6 +817,33 @@ impl BrowseClient {
             Self::CachedPrimary(c) => drop_browse_sftp(c_session, c),
             Self::PoolLease(lease) => lease.mark_link_suspect(),
         }
+    }
+
+    fn check<T>(&self, c_session: &LiveSession, c_result: Result<T>) -> Result<T> {
+        if let Err(ref err) = c_result
+            && is_browse_retryable(err)
+        {
+            self.invalidate(c_session);
+        }
+        c_result
+    }
+
+    async fn run_timed<T, E, F>(
+        &self,
+        c_session: &LiveSession,
+        c_timeout: Duration,
+        c_timeout_msg: &'static str,
+        c_fut: F,
+    ) -> Result<T>
+    where
+        E: Into<anyhow::Error>,
+        F: std::future::Future<Output = std::result::Result<T, E>>,
+    {
+        let z_res = tokio::time::timeout(c_timeout, c_fut)
+            .await
+            .context(c_timeout_msg)
+            .and_then(|c| c.map_err(Into::into));
+        self.check(c_session, z_res)
     }
 }
 
@@ -738,6 +970,18 @@ struct ProcessMetric {
     cpu_percent: f64,
     memory_bytes: u64,
 }
+struct CachedMonitor {
+    data: Monitor,
+    // 桌面端完整监控快照 JSON 缓存: 仅在采样/报错更新时失效, 避免 500ms 传输刷帧重复序列化 128 进程与 32x240 历史点.
+    json: Option<Arc<Value>>,
+}
+
+struct ProcProcessSample {
+    processes: Vec<RawProcess>,
+    uptime: Option<f64>,
+    sampled_at: Instant,
+}
+
 #[derive(Clone, Serialize)]
 struct InterfaceMetric {
     name: String,
@@ -745,17 +989,24 @@ struct InterfaceMetric {
     tx_bytes: u64,
     rx_bytes_per_sec: u64,
     tx_bytes_per_sec: u64,
-    history: InterfaceHistory,
+    history: RateHistory,
 }
 #[derive(Clone, Default, Serialize)]
-struct InterfaceHistory {
+struct RateHistory {
     rx_bytes_per_sec: VecDeque<u64>,
     tx_bytes_per_sec: VecDeque<u64>,
 }
-#[derive(Clone, Default, Serialize)]
-struct MonitorHistory {
-    rx_bytes_per_sec: VecDeque<u64>,
-    tx_bytes_per_sec: VecDeque<u64>,
+type MonitorHistory = RateHistory;
+
+impl RateHistory {
+    fn push(&mut self, c_rx: u64, c_tx: u64) {
+        if self.rx_bytes_per_sec.len() >= MAX_MONITOR_HISTORY {
+            self.rx_bytes_per_sec.pop_front();
+            self.tx_bytes_per_sec.pop_front();
+        }
+        self.rx_bytes_per_sec.push_back(c_rx);
+        self.tx_bytes_per_sec.push_back(c_tx);
+    }
 }
 // 追踪普通屏历史缓冲区顶部累计被淘汰 (含 CSI 3 J 清空) 的行数, 与 scrollback_len 组成单调累计滚出行基址.
 #[derive(Default)]
@@ -792,6 +1043,8 @@ struct Terminal {
     clipboard: Option<String>,
     // 远端 Shell 通过 OSC 7 上报的当前工作目录 (已做百分号解码与安全校验).
     cwd: Option<String>,
+    // 仅在 OSC 7 改变工作目录时置位, 消除 run_shell 热路径每包克隆 cwd.
+    cwd_dirty: bool,
     // 解析器出错后已重建 (见 recover), 读取循环据此请求远端重绘一次.
     recovered: bool,
 }
@@ -827,6 +1080,7 @@ impl Terminal {
             osc: Vec::new(),
             clipboard: None,
             cwd: None,
+            cwd_dirty: false,
             recovered: false,
         }
     }
@@ -1104,8 +1358,11 @@ impl Terminal {
                     }
                 }
             } else if let Some(z_payload) = self.osc.strip_prefix(b"7;") {
-                if let Some(z_cwd) = parse_osc7_cwd(z_payload) {
+                if let Some(z_cwd) = parse_osc7_cwd(z_payload)
+                    && self.cwd.as_deref() != Some(z_cwd.as_str())
+                {
                     self.cwd = Some(z_cwd);
+                    self.cwd_dirty = true;
                 }
             }
         }
@@ -1236,11 +1493,24 @@ impl Terminal {
             has_content: false,
             text_included: false,
             text: String::new(),
-            wrapped: Vec::new(),
             runs: Vec::new(),
             clipboard: c_clipboard,
             cwd: self.cwd.clone(),
         }
+    }
+
+    // 统一处理同步输出 (DEC 2026) 150ms 超时与 OSC 52 剪贴板取出, 同步刷新原子元数据.
+    fn sync_timeout_and_clipboard(&mut self, c_session: &LiveSession, c_take_clipboard: bool) -> Option<String> {
+        let z_sync_expired = self.sync_since.is_some_and(|c| c.elapsed() >= Duration::from_millis(150));
+        if z_sync_expired {
+            self.sync_since = None;
+            self.seq = self.seq.wrapping_add(1);
+        }
+        let z_clipboard = if c_take_clipboard { self.clipboard.take() } else { None };
+        if z_sync_expired || z_clipboard.is_some() {
+            c_session.sync_terminal_meta(self, z_sync_expired);
+        }
+        z_clipboard
     }
 
     // 同标签重连保留完整历史: 退出备用屏、复位全部鼠标/粘贴/光标/滚动区/原点与自动换行模式, 写入灰字分隔线并保留 scrollback 与 cwd.
@@ -1292,7 +1562,9 @@ impl Terminal {
         self.evicted_epoch = 0;
         // 旧终端尚未取走的复制请求一并作废, 不覆盖用户之后的剪贴板.
         self.clipboard = None;
-        self.cwd = None;
+        if self.cwd.take().is_some() {
+            self.cwd_dirty = true;
+        }
         self.reset_modes();
         self.seq = self.seq.wrapping_add(1);
     }
@@ -1311,7 +1583,6 @@ struct Task {
     // 建立任务时会话的连接快照, 授权检查同时核对登录身份.
     connection: Connection,
     created_at_ms: u64,
-    created_at: Instant,
     source: String,
     // MCP 任务的发起客户端名称, 用户任务为空.
     client: String,
@@ -1348,8 +1619,14 @@ struct Task {
     cancel: Option<oneshot::Sender<()>>,
     // 任务输出与状态单调修订号, 供界面按需刷新 get_task 而非每 500ms 重复拉取最多 1 MiB 文本.
     revision: u64,
+    rev_atomic: Arc<AtomicU64>,
     state_rev: Arc<AtomicU64>,
+    tasks_rev: Arc<AtomicU64>,
     running_transfers: Arc<AtomicUsize>,
+    running_transfer: Arc<AtomicBool>,
+    done_notify: Arc<Notify>,
+    task_output_bytes: Arc<AtomicUsize>,
+    tracked_output_bytes: usize,
     counted_running: bool,
 }
 
@@ -1358,17 +1635,39 @@ impl Task {
         let z_want = self.kind != "command" && task_status(self) == "running";
         if z_want && !self.counted_running {
             self.running_transfers.fetch_add(1, Ordering::Relaxed);
+            self.running_transfer.store(true, Ordering::Release);
             self.counted_running = true;
         } else if !z_want && self.counted_running {
             self.running_transfers.fetch_sub(1, Ordering::Relaxed);
+            self.running_transfer.store(false, Ordering::Release);
             self.counted_running = false;
         }
     }
 
+    fn sync_output_bytes(&mut self) {
+        let z_now = self.stdout.len()
+            + self.stderr.len()
+            + self.transfer_diagnostics.as_ref().map_or(0, |(_, c)| c.len());
+        if z_now > self.tracked_output_bytes {
+            self.task_output_bytes
+                .fetch_add(z_now - self.tracked_output_bytes, Ordering::Relaxed);
+        } else if z_now < self.tracked_output_bytes {
+            self.task_output_bytes
+                .fetch_sub(self.tracked_output_bytes - z_now, Ordering::Relaxed);
+        }
+        self.tracked_output_bytes = z_now;
+    }
+
     fn bump(&mut self) {
         self.sync_running_count();
+        self.sync_output_bytes();
         self.revision = self.revision.wrapping_add(1);
+        self.rev_atomic.store(self.revision, Ordering::Release);
+        self.tasks_rev.fetch_add(1, Ordering::Release);
         self.state_rev.fetch_add(1, Ordering::Release);
+        if matches!(self.status.as_str(), "completed" | "failed" | "cancelled") {
+            self.done_notify.notify_waiters();
+        }
     }
 
     fn is_active(&self) -> bool {
@@ -1383,14 +1682,20 @@ impl Drop for Task {
     fn drop(&mut self) {
         if self.counted_running {
             self.running_transfers.fetch_sub(1, Ordering::Relaxed);
+            self.running_transfer.store(false, Ordering::Release);
             self.counted_running = false;
+        }
+        if self.tracked_output_bytes > 0 {
+            self.task_output_bytes
+                .fetch_sub(self.tracked_output_bytes, Ordering::Relaxed);
+            self.tracked_output_bytes = 0;
         }
     }
 }
 
 impl Backend {
     pub fn new(c_store: Arc<ConfigStore>) -> Arc<Self> {
-        let z_transfers = c_store.settings().map_or(3, |c| c.transfer_concurrency as usize);
+        let z_transfers = c_store.settings_raw().transfer_concurrency as usize;
         Arc::new(Self {
             commands: crate::commands::CommandStore::new(c_store.directory().join("commands.json")),
             store: c_store,
@@ -1402,45 +1707,85 @@ impl Backend {
             command_slots: Arc::new(Semaphore::new(4)),
             terminal_changed: tokio::sync::Notify::new(),
             state_rev: Arc::new(AtomicU64::new(1)),
+            sessions_rev: Arc::new(AtomicU64::new(1)),
+            tasks_rev: Arc::new(AtomicU64::new(1)),
+            mcp_status_rev: AtomicU64::new(1),
             running_transfers: Arc::new(AtomicUsize::new(0)),
+            task_output_bytes: Arc::new(AtomicUsize::new(0)),
             decay_bucket: AtomicU64::new(0),
             mcp_client_expire_mono: AtomicU64::new(0),
             lease_expire_mono: AtomicU64::new(0),
+            state_cache: Mutex::new(UserStateCache::default()),
+            op_log_lock: tokio::sync::Mutex::new(()),
             mcp_http: tokio::sync::Mutex::new((None, Err("MCP 服务未启动".into()))),
         })
+    }
+
+    // 纯内存读取当前配置快照, 不触发磁盘校验与目录扫描, 供启动初始化与界面快速读配置使用.
+    pub fn settings_raw(&self) -> AppSettings {
+        self.store.settings_raw()
     }
 
     fn bump_state(&self) {
         self.state_rev.fetch_add(1, Ordering::Release);
     }
 
-    // 返回全局状态单调修订号: 空闲期纯原子读零分配; 传输进行中按 500ms 桶推进以覆盖速度停滞衰减, MCP/租约到期自动触发一次刷新.
-    pub fn state_revision(&self) -> u64 {
+    fn bump_sessions(&self) {
+        self.sessions_rev.fetch_add(1, Ordering::Release);
+        self.state_rev.fetch_add(1, Ordering::Release);
+    }
+
+    fn bump_tasks(&self) {
+        self.tasks_rev.fetch_add(1, Ordering::Release);
+        self.state_rev.fetch_add(1, Ordering::Release);
+    }
+
+    fn bump_mcp_status(&self) {
+        self.mcp_status_rev.fetch_add(1, Ordering::Release);
+        self.state_rev.fetch_add(1, Ordering::Release);
+    }
+
+    // 统一推进时间驱动的分段修订号: MCP 客户端超时、租约到期与运行中传输的 500ms 速度衰减桶.
+    fn refresh_time_revisions(&self) {
         let z_now = mono_ms();
-        for l_expire in [&self.mcp_client_expire_mono, &self.lease_expire_mono] {
-            let l_due = l_expire.load(Ordering::Acquire);
-            if l_due != 0
-                && z_now >= l_due
-                && l_expire
-                    .compare_exchange(l_due, 0, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                self.bump_state();
-            }
+        let z_mcp_due = self.mcp_client_expire_mono.load(Ordering::Acquire);
+        if z_mcp_due != 0
+            && z_now >= z_mcp_due
+            && self
+                .mcp_client_expire_mono
+                .compare_exchange(z_mcp_due, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.bump_mcp_status();
+        }
+        let z_lease_due = self.lease_expire_mono.load(Ordering::Acquire);
+        if z_lease_due != 0
+            && z_now >= z_lease_due
+            && self
+                .lease_expire_mono
+                .compare_exchange(z_lease_due, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.bump_sessions();
         }
         if self.running_transfers.load(Ordering::Relaxed) > 0 {
             let l_bucket = z_now / 500;
             if self.decay_bucket.swap(l_bucket, Ordering::AcqRel) != l_bucket {
-                self.bump_state();
+                self.bump_tasks();
             }
         }
+    }
+
+    // 返回全局状态单调修订号: 空闲期纯原子读零分配; 传输进行中按 500ms 桶推进以覆盖速度停滞衰减, MCP/租约到期自动触发一次刷新.
+    pub fn state_revision(&self) -> u64 {
+        self.refresh_time_revisions();
         self.state_rev.load(Ordering::Acquire)
     }
 
     // 界面最小化/恢复通知: 最小化时暂停远端 1s 监控流并保留已有监控快照与网卡历史, 恢复后无缝续采.
     pub fn set_ui_active(&self, c_active: bool) {
         let z_changed = {
-            let mut l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_state = lock_unpoison(&self.state);
             let l_paused = !c_active;
             if l_state.ui_paused == l_paused {
                 false
@@ -1459,11 +1804,11 @@ impl Backend {
 
     // 返回任务详情修订号与活跃标记 (true 表示仍在进行中), 供界面在未变化时跳过每 500ms 的 get_task 克隆与文本拼接.
     pub fn task_output_revision(&self, c_task_id: &str) -> Option<(u64, bool)> {
-        let z_task = {
-            let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_handle = {
+            let l_state = lock_unpoison(&self.state);
             l_state.tasks.get(c_task_id).cloned()?
         };
-        let l_task = z_task.lock().unwrap_or_else(PoisonError::into_inner);
+        let l_task = lock_unpoison(&z_handle.task);
         Some((l_task.revision, l_task.is_active()))
     }
 
@@ -1483,10 +1828,10 @@ impl Backend {
         }
     }
 
-    // 界面同步监控侧栏展开状态: 仅在展开且窗口活跃时对当前活跃且带终端的会话启动监控脚本.
+    // 桌面界面启用/关闭监控采集: 启用且窗口活跃时对当前活跃且带终端的会话启动监控脚本 (无论监控侧栏是否展开).
     pub fn set_monitor_enabled(&self, c_enabled: bool) {
         {
-            let mut l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_state = lock_unpoison(&self.state);
             l_state.monitor_enabled = c_enabled;
         }
         self.sync_monitors();
@@ -1498,7 +1843,7 @@ impl Backend {
         let mut z_to_start: Vec<(Arc<LiveSession>, u64, oneshot::Receiver<()>)> = Vec::new();
         let mut z_to_stop: Vec<(Arc<LiveSession>, Option<oneshot::Sender<()>>, bool)> = Vec::new();
         {
-            let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_state = lock_unpoison(&self.state);
             let l_enabled = l_state.monitor_enabled;
             let l_paused = l_state.ui_paused;
             let l_active = l_state.active_session_id.as_deref();
@@ -1514,7 +1859,7 @@ impl Backend {
                         z_to_start.push((l_session.clone(), l_gen, l_rx));
                     }
                 } else {
-                    // 仅因窗口最小化暂停时保留已有监控快照与历史曲线; 切标签/收起/断连则照常清空.
+                    // 仅因窗口最小化暂停时保留已有监控快照与历史曲线; 切标签/断连/停用监控则照常清空.
                     let l_preserve = l_paused && l_eligible;
                     l_session.monitor_preserve.store(l_preserve, Ordering::Release);
                     let l_tx = disarm_monitor(l_session);
@@ -1582,11 +1927,13 @@ impl Backend {
                 require_user(c_actor)?;
                 let z_id = required_string(&c_args, "session_id")?;
                 let z_before = c_args.get("before").and_then(Value::as_str).unwrap_or("");
-                let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut z_state = lock_unpoison(&self.state);
                 let z_from = z_state.tabs.iter().position(|c| c.id == z_id).context("标签已关闭")?;
                 let z_tab = z_state.tabs.remove(z_from);
                 let z_at = z_state.tabs.iter().position(|c| c.id == z_before).unwrap_or(z_state.tabs.len());
                 z_state.tabs.insert(z_at, z_tab);
+                drop(z_state);
+                self.bump_sessions();
                 Ok(json!({"moved":true}))
             }
             "set_theme" => {
@@ -1735,16 +2082,17 @@ impl Backend {
             "close_terminal" => {
                 let z_session = self.session_args(&c_args, c_actor)?;
                 // 持输入通道锁完成检查与摘除, 与 open_terminal 的发布互斥, 不会漏掉刚打开终端的关闭信号.
-                let mut z_tx = z_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut z_tx = lock_unpoison(&z_session.terminal_tx);
                 ensure!(z_session.shell.load(Ordering::Acquire), "终端未打开");
                 // 释放输入通道后写入任务关闭终端通道; 读取立即结束, 按"连接仍在"处理.
                 z_tx.take();
-                z_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(z_stop) = z_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                lock_unpoison(&z_session.resize_tx).take();
+                if let Some(z_stop) = lock_unpoison(&z_session.shell_stop).take() {
                     let _ = z_stop.send(());
                 }
                 z_session.shell_ready.store(false, Ordering::Release);
                 stop_monitor(&z_session);
+                z_session.bump_state();
                 Ok(json!({"closed": true}))
             }
             "focus_session" => self.focus_session(c_args, c_actor),
@@ -1803,14 +2151,22 @@ impl Backend {
                 | "download_directory"
                 | "cancel_task"
         ) {
-            let z_log_result = match &z_result {
-                Ok(l_value) => self.store.record_operation(c_actor, c_method, l_value),
-                Err(_) => self
-                    .store
-                    .record_operation(c_actor, c_method, &json!({"success":false})),
+            // 同步格式化后通过异步互斥锁串行移交阻塞线程追加 operations.jsonl: 既不阻塞 Tokio 工作线程, 也不会在 500-2000 批量传输并发时耗尽 64 阻塞线程池.
+            let z_line = match &z_result {
+                Ok(l_value) => ConfigStore::format_operation_record(c_actor, c_method, l_value),
+                Err(_) => ConfigStore::format_operation_record(c_actor, c_method, &json!({"success":false})),
             };
-            if let Err(err) = z_log_result {
-                eprintln!("操作记录保存失败: {err}");
+            match z_line {
+                Ok(z_line) => {
+                    let _z_op_log = self.op_log_lock.lock().await;
+                    let z_store = self.store.clone();
+                    match tokio::task::spawn_blocking(move || z_store.append_operation_bytes(&z_line)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => eprintln!("操作记录保存失败: {err}"),
+                        Err(err) => eprintln!("操作记录保存失败: {err}"),
+                    }
+                }
+                Err(err) => eprintln!("操作记录保存失败: {err}"),
             }
         }
         if let Some((z_client, (z_detail, z_info))) = z_activity {
@@ -1819,7 +2175,7 @@ impl Backend {
                 z_state.mcp_activity.push_front((c_method.to_owned(), z_client, z_detail, z_result.is_ok(), epoch_ms(), z_info, z_error));
                 z_state.mcp_activity.truncate(200);
             }
-            self.bump_state();
+            self.bump_mcp_status();
         }
         if z_result.is_ok()
             && !matches!(
@@ -1872,10 +2228,10 @@ impl Backend {
     // 先在 state 锁内筛出仍在运行的 MCP 任务, 锁外读取磁盘配置核对权限, 避免持全局锁扫描全部历史任务.
     fn cancel_revoked_mcp_tasks(&self) {
         let z_active: Vec<(Arc<Mutex<Task>>, Connection)> = {
-            let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_state = lock_unpoison(&self.state);
             l_state.tasks.values().filter_map(|c_task| {
-                let l_task = c_task.lock().ok()?;
-                (l_task.source == "mcp" && l_task.cancel.is_some()).then(|| (c_task.clone(), l_task.connection.clone()))
+                let l_task = c_task.task.lock().ok()?;
+                (l_task.source == "mcp" && l_task.cancel.is_some()).then(|| (c_task.task.clone(), l_task.connection.clone()))
             }).collect()
         };
         for (l_task, l_connection) in z_active {
@@ -1891,9 +2247,9 @@ impl Backend {
 
     // 关闭全局 MCP 服务时同步取消仍在排队或运行的 MCP 后台任务.
     fn cancel_all_mcp_tasks(&self) {
-        let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_state = lock_unpoison(&self.state);
         for l_task in z_state.tasks.values() {
-            if let Ok(mut l_task) = l_task.lock()
+            if let Ok(mut l_task) = l_task.task.lock()
                 && l_task.source == "mcp"
                 && let Some(l_cancel) = l_task.cancel.take()
             {
@@ -1967,7 +2323,7 @@ impl Backend {
         let z_session = self.session_args(&c_args, c_actor)?;
         // 读取粘贴模式时记下终端代次随输入核对: 按这个终端的模式编码的内容, 不写入期间重开的新终端.
         let z_terminal = z_session.terminal_gen.load(Ordering::Acquire);
-        let z_bracketed = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner)
+        let z_bracketed = lock_unpoison(&z_session.terminal)
             .parser.screen().bracketed_paste();
         // 多行内容作为一次粘贴交给远端 Shell, 最后再按回车; 迭代剥离嵌套的 ESC[201~ 防止逃逸粘贴保护.
         let z_data = if z_bracketed {
@@ -2073,19 +2429,21 @@ impl Backend {
         // 撤销该连接上正在运行的 MCP 任务, 不影响用户的活动会话.
         self.cancel_revoked_mcp_tasks();
         // 已断开只剩空壳的离线标签清掉已删连接引用, 回到快速连接空标签.
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         let State { tabs, sessions, .. } = &mut *z_state;
         for l_tab in tabs {
             if l_tab.connection_id.as_deref() == Some(z_id) && !sessions.contains_key(&l_tab.id) {
                 l_tab.connection_id = None;
             }
         }
+        drop(z_state);
+        self.bump_sessions();
         Ok(json!({"removed": true}))
     }
 
     fn new_tab(&self, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         ensure!(z_state.tabs.len() < MAX_TABS, "最多打开 32 个标签");
         let z_id = uuid::Uuid::new_v4().to_string();
         z_state.tabs.push(ConnectionTab {
@@ -2094,6 +2452,7 @@ impl Backend {
         });
         z_state.active_session_id = Some(z_id.clone());
         drop(z_state);
+        self.bump_sessions();
         self.sync_monitors();
         Ok(json!({"session_id":z_id,"empty":true}))
     }
@@ -2110,7 +2469,8 @@ impl Backend {
     ) -> Result<Value> {
         let z_conn = self.store.get(required_string(&c_args, "connection_id")?)?;
         authorize(&z_conn, c_actor)?;
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_cfg_scrollback = (self.store.settings_raw().terminal_scrollback as usize).clamp(1000, MAX_SCROLLBACK);
+        let mut z_state = lock_unpoison(&self.state);
         ensure!(
             z_state.sessions.len() < MAX_SESSIONS,
             "最多同时连接 8 个会话"
@@ -2147,78 +2507,48 @@ impl Backend {
             let l_final_bytes = l_bytes.max(l_term.scrollback * l_width * 32);
             (l_term, l_final_bytes)
         } else {
-            let z_scrollback = self.store.settings().map(|c| c.terminal_scrollback as usize).unwrap_or(2000).clamp(1000, MAX_SCROLLBACK);
             // 按各终端已记录的分配额统计, 不需要锁住终端, 不会漏算. 宽度至少按 200 列估算, 窗口后来变宽也大多在额度内;
             // 超过时调整尺寸处会把实际占用记回. 最低 1000 行优先于总预算, 保证每个标签都有可用的历史.
             let z_used = z_state.sessions.values().map(|c| c.history_bytes.load(Ordering::Relaxed)).sum::<usize>();
             let z_width = usize::from(z_cols).max(200);
-            let z_scrollback = z_scrollback.min((TERMINAL_HISTORY_BUDGET.saturating_sub(z_used) / (z_width * 32)).max(1000));
+            let z_scrollback = z_cfg_scrollback.min((TERMINAL_HISTORY_BUDGET.saturating_sub(z_used) / (z_width * 32)).max(1000));
             (Terminal::new(z_rows, z_cols, z_scrollback), z_scrollback * z_width * 32)
         };
-        let z_initial_cwd = z_terminal.cwd.clone();
         let z_files_only = c_args.get("files_only").and_then(Value::as_bool) == Some(true);
         let (z_tx, z_rx) = mpsc::channel::<TerminalInput>(32);
         let (z_resize_tx, z_resize_rx) = tokio::sync::watch::channel((0u16, 0u16));
         let (z_cancel_tx, z_cancel_rx) = oneshot::channel();
-        let z_session = Arc::new(LiveSession {
+        // 取消句柄在会话公开前装好: 刚登记就被断开时也能停下连接任务.
+        let z_session = LiveSession::new(LiveSessionInit {
             id: z_id.clone(),
             link: self.next_session_link(),
-            file_slot: Arc::new(tokio::sync::Mutex::new(())),
-            browse_sftp: Mutex::new(None),
-            file_details: Mutex::new(None),
-            history_bytes: std::sync::atomic::AtomicUsize::new(z_history_bytes),
-            transfer_hub: Arc::new(SessionTransferHub::with_part_registry(self.part_registry.clone())),
-            transfer_auth: Mutex::new(None),
-            proxy: Mutex::new(None),
-            host_fingerprint: Mutex::new(None),
+            history_bytes: z_history_bytes,
+            part_registry: self.part_registry.clone(),
+            transfer_auth: None,
+            proxy: None,
+            host_fingerprint: None,
             main_link: Arc::new(SshLinkState::default()),
             main_write_stats: Arc::new(TransferWriteStats::new()),
             connection: z_conn,
             actor: c_actor,
-            status: Mutex::new("connecting".into()),
-            handle: Mutex::new(None),
-            socket: Mutex::new(None),
-            latency_ms: AtomicI64::new(-1),
-            terminal_tx: Mutex::new(Some(z_tx)),
-            terminal_gen: AtomicU64::new(epoch_ms()),
-            resize_tx: Mutex::new(Some(z_resize_tx)),
-            terminal_sync_active: AtomicBool::new(z_terminal.sync_since.is_some()),
-            terminal_clipboard_pending: AtomicBool::new(z_terminal.clipboard.is_some()),
-            terminal_alternate_screen: AtomicBool::new(z_terminal.parser.screen().alternate_screen()),
-            terminal_application_cursor: AtomicBool::new(z_terminal.parser.screen().application_cursor()),
-            terminal_meta_seq: AtomicU64::new(1),
-            terminal: Mutex::new(z_terminal),
-            trust: Mutex::new(None),
-            trust_waiting: AtomicBool::new(false),
-            auth_answers: Mutex::new(None),
-            shell: AtomicBool::new(false),
-            shell_ready: AtomicBool::new(false),
-            shell_stop: Mutex::new(None),
-            monitor_ctrl: Mutex::new((0, None)),
-            monitor_unsupported: AtomicBool::new(false),
-            monitor_preserve: AtomicBool::new(false),
+            handle: None,
+            socket: None,
+            terminal_tx: z_tx,
+            terminal_gen: epoch_ms(),
+            resize_tx: z_resize_tx,
+            terminal: z_terminal,
             state_rev: self.state_rev.clone(),
-            // 取消句柄在会话公开前装好: 刚登记就被断开时也能停下连接任务.
-            connect_cancel: Mutex::new(Some(z_cancel_tx)),
-            drop_handled: AtomicBool::new(false),
-            had_shell: AtomicBool::new(!z_files_only),
-            reconnect_state: Mutex::new(AutoReconnectState::default()),
-            reconnect_cancel: Mutex::new(None),
+            sessions_rev: self.sessions_rev.clone(),
+            connect_cancel: Some(z_cancel_tx),
+            had_shell: !z_files_only,
             auto_reconnect_streak: 0,
-            cwd: Mutex::new(z_initial_cwd),
-            lease: Mutex::new(None),
-            last_user_input: Mutex::new(None),
-            input_line: Mutex::new((0, false, String::new())),
-            admin_input: Mutex::new(None),
-            monitor: Mutex::new(None),
-            identity_cache: Mutex::new(HashMap::new()),
-            file_time_cache: tokio::sync::Mutex::new(None),
         });
         z_state.sessions.insert(z_id.clone(), z_session.clone());
         if c_args.get("focus").and_then(Value::as_bool) != Some(false) {
             z_state.active_session_id = Some(z_id.clone());
         }
         drop(z_state);
+        self.bump_sessions();
         self.sync_monitors();
         let z_password = c_args
             .get("password")
@@ -2244,7 +2574,7 @@ impl Backend {
     async fn reconnect(self: &Arc<Self>, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_id = required_string(&c_args, "session_id")?.to_owned();
         let z_connection_id = {
-            let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_state = lock_unpoison(&self.state);
             let z_tab = z_state.tabs.iter().find(|c| c.id == z_id).context("标签已关闭")?;
             let z_conn_id = z_tab.connection_id.clone().context("请先选择服务器")?;
             // 同一标签串行化重连: 防止双击重连或用户与 MCP 并发重入造成会话竞态.
@@ -2256,7 +2586,7 @@ impl Backend {
         struct ReconnectGuard<'a>(&'a Mutex<State>, String);
         impl Drop for ReconnectGuard<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap_or_else(PoisonError::into_inner).reconnecting_tabs.remove(&self.1);
+                lock_unpoison(self.0).reconnecting_tabs.remove(&self.1);
             }
         }
         let _z_guard = ReconnectGuard(&self.state, z_id.clone());
@@ -2279,7 +2609,7 @@ impl Backend {
             && l_old.connection.id == z_connection.id
         {
             let mut l_term = {
-                let mut l_slot = l_old.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut l_slot = lock_unpoison(&l_old.terminal);
                 let l_prev = std::mem::replace(&mut *l_slot, Terminal::empty());
                 l_old.sync_terminal_meta(&l_slot, true);
                 l_prev
@@ -2292,7 +2622,7 @@ impl Backend {
         };
         // 断开期间用户可能已切到别的标签: 未指定时按此刻的当前标签判断是否聚焦 (之后 connect 同步完成, 不再有等待),
         // 避免抢回焦点让输入落到别的服务器.
-        let z_active = self.state.lock().unwrap_or_else(PoisonError::into_inner).active_session_id.as_deref() == Some(z_id.as_str());
+        let z_active = lock_unpoison(&self.state).active_session_id.as_deref() == Some(z_id.as_str());
         let mut z_args = json!({"connection_id":z_connection.id,"tab_id":z_id,"focus":z_active});
         for z_key in ["rows", "cols", "password", "focus", "files_only"] {
             if let Some(z_value) = c_args.get(z_key) {
@@ -2333,7 +2663,7 @@ impl Backend {
                 }
             },
         };
-        *c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner) = z_proxy.clone();
+        *lock_unpoison(&c_session.proxy) = z_proxy.clone();
         // TCP/代理建连与纯 SSH 握手各自独立限时 (30 秒), 仅在弹出指纹确认时暂停网络计时并保留 120 秒人工确认窗口.
         let z_connected = ssh_connect(
             &c_session.connection,
@@ -2346,7 +2676,7 @@ impl Backend {
         .await;
         // 握手由 russh 在后台任务里进行, 放弃等待后它可能仍在等指纹确认或卡在密钥交换: 撤下弹窗并关闭套接字, 让握手随之结束.
         if z_connected.is_err() {
-            c_session.trust.lock().unwrap_or_else(PoisonError::into_inner).take();
+            lock_unpoison(&c_session.trust).take();
             c_session.trust_waiting.store(false, Ordering::Release);
             c_session.main_link.mark_user_closed();
             kill_socket(&c_session);
@@ -2373,7 +2703,7 @@ impl Backend {
                     if let Some(l_secret) = z_saved_secret()?
                         && authenticate_password(&mut z_handle, z_user, l_secret.as_str(), 60).await?
                     {
-                        *c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(TransferAuth::Password(l_secret));
+                        *lock_unpoison(&c_session.transfer_auth) = Some(TransferAuth::Password(l_secret));
                         return Ok(true);
                     }
                     // 与 OpenSSH 一致, 输错可重试, 共 3 次.
@@ -2387,7 +2717,7 @@ impl Backend {
                         let l_secret = self.ask_secret(&c_session, l_prompt).await?;
                         if authenticate_password(&mut z_handle, z_user, l_secret.as_str(), 60).await? {
                             self.remember_secret(&c_session, l_secret.as_str());
-                            *c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(TransferAuth::Password(l_secret));
+                            *lock_unpoison(&c_session.transfer_auth) = Some(TransferAuth::Password(l_secret));
                             return Ok(true);
                         }
                     }
@@ -2424,7 +2754,7 @@ impl Backend {
                     let key = Arc::new(key);
                     let z_success = authenticate_key(&mut z_handle, z_user, key.clone(), 15, 60).await?;
                     if z_success {
-                        *c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(TransferAuth::Key(key));
+                        *lock_unpoison(&c_session.transfer_auth) = Some(TransferAuth::Key(key));
                     }
                     Ok(z_success)
                 }
@@ -2464,7 +2794,7 @@ impl Backend {
         }
         c_session.main_link.mark_authenticated();
         let z_handle = Arc::new(z_handle);
-        *c_session.handle.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_handle.clone());
+        *lock_unpoison(&c_session.handle) = Some(z_handle.clone());
         self.activate_transfer_pool(&c_session, &z_handle);
         watch_connection(&self, &c_session, &z_handle);
         // 仅文件传输: 不开终端和监控, 节省远端进程与带宽. 先清理再标记已连接: 标记后界面即可打开终端, 不能再被这里的清理摘掉.
@@ -2474,11 +2804,26 @@ impl Backend {
             return;
         }
         let z_stop = {
-            let _l_tx = c_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let _l_tx = lock_unpoison(&c_session.terminal_tx);
             c_session.shell.store(true, Ordering::Release);
             install_shell_stop(&c_session)
         };
         self.run_shell(&c_session, &z_handle, c_input, c_resize, z_stop).await;
+    }
+
+    // 短暂轮询等待底层 SSH Handle 闭合或断连错误落地 (最多 150ms), 避免通道先收 EOF 时误判连接存活.
+    async fn wait_link_close_briefly(
+        c_handle: &client::Handle<SshHandler>,
+        c_session: &LiveSession,
+    ) {
+        if !c_handle.is_closed() && !c_session.main_link.has_error() {
+            for _ in 0..10 {
+                if c_handle.is_closed() || c_session.main_link.has_error() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
     }
 
     // 在已认证的连接上打开终端通道并转发输入输出, 结束时只在 SSH 连接也断开时关闭会话.
@@ -2526,15 +2871,8 @@ impl Backend {
             }
             // 部分账号只允许 SFTP, 终端打不开时保留连接供文件传输使用; 若底层 SSH 已断, 走断线收尾而非覆写为已连接.
             Some(Err(err)) => {
-                c_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if !c_handle.is_closed() && !c_session.main_link.has_error() {
-                    for _ in 0..10 {
-                        if c_handle.is_closed() || c_session.main_link.has_error() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(15)).await;
-                    }
-                }
+                lock_unpoison(&c_session.shell_stop).take();
+                Self::wait_link_close_briefly(c_handle, c_session).await;
                 if c_handle.is_closed() || c_session.main_link.has_error() {
                     self.handle_session_dropped(c_session, c_handle).await;
                 } else {
@@ -2566,7 +2904,7 @@ impl Backend {
             };
             // 代填密码在真正发送前再确认光标行仍是密码提示: 排队期间提示消失 (已输入、超时) 时不把密码送进命令行.
             let z_at_prompt = || {
-                let l_term = z_session_for_write.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_term = lock_unpoison(&z_session_for_write.terminal);
                 let l_screen = l_term.parser.screen();
                 let l_row = usize::from(l_screen.cursor_position().0);
                 password_prompt(&l_screen.rows(0, screen_size(l_screen).1).nth(l_row).unwrap_or_default())
@@ -2669,8 +3007,7 @@ impl Backend {
         let z_feed_batch = |c_chunks: &[&[u8]]| {
             // 锁中毒也照常写入: 原先在中毒时丢弃数据, 画面会从此停住.
             let (l_replies, l_recovered, l_cwd) = {
-                let mut l_term = c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
-                let l_prev_cwd = l_term.cwd.clone();
+                let mut l_term = lock_unpoison(&c_session.terminal);
                 let mut l_replies = Vec::new();
                 for l_chunk in c_chunks {
                     let l_part = l_term.process(l_chunk);
@@ -2679,13 +3016,13 @@ impl Backend {
                         l_replies.extend_from_slice(&l_part[..l_part.len().min(l_room)]);
                     }
                 }
-                let l_new_cwd = (l_term.cwd != l_prev_cwd).then(|| l_term.cwd.clone());
+                let l_new_cwd = std::mem::take(&mut l_term.cwd_dirty).then(|| l_term.cwd.clone());
                 let l_recovered = std::mem::take(&mut l_term.recovered).then(|| screen_size(l_term.parser.screen()));
                 c_session.sync_terminal_meta(&l_term, true);
                 (l_replies, l_recovered, l_new_cwd)
             };
             if let Some(l_cwd) = l_cwd {
-                *c_session.cwd.lock().unwrap_or_else(PoisonError::into_inner) = l_cwd;
+                *lock_unpoison(&c_session.cwd) = l_cwd;
                 c_session.bump_state();
             }
             if !l_replies.is_empty() {
@@ -2750,16 +3087,11 @@ impl Backend {
             }
         }
         drop(z_reader);
-        c_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner).take();
+        lock_unpoison(&c_session.shell_stop).take();
         // 服务端在断连瞬间可能先发 ChannelMsg::Eof/Close 再断开底层 TCP, russh 也会晚几毫秒才把 Handle 标记为已关闭;
         // 只要不是本端主动关终端, 均短等确认底层连接是否已断, 避免误调 shell_closed 清空终端现场.
-        if !z_stopped && !c_handle.is_closed() && !c_session.main_link.has_error() {
-            for _ in 0..10 {
-                if c_handle.is_closed() || c_session.main_link.has_error() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
+        if !z_stopped {
+            Self::wait_link_close_briefly(c_handle, c_session).await;
         }
         if !z_stopped && (c_handle.is_closed() || c_session.main_link.has_error()) {
             self.handle_session_dropped(c_session, c_handle).await;
@@ -2772,7 +3104,7 @@ impl Backend {
     // 在保持连接的会话上重新打开终端 (仅文件传输连接或终端退出后).
     fn open_terminal(self: &Arc<Self>, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_session = self.session_args(&c_args, c_actor)?;
-        ensure!(z_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected", "SSH会话尚未连接");
+        ensure!(lock_unpoison(&z_session.status).as_str() == "connected", "SSH会话尚未连接");
         let z_handle = z_session.ssh_handle()?;
         let z_req_size = (c_args.get("rows").is_some() || c_args.get("cols").is_some()).then(|| {
             (
@@ -2785,27 +3117,29 @@ impl Backend {
         // 持输入通道锁一次装好终端状态、代次、输入与尺寸通道和关闭信号, 与 close_terminal 互斥.
         // 锁内不取终端画面锁: 读取循环持画面锁时会取输入通道锁发送协议回复, 反向加锁会死锁.
         let z_stop = {
-            let mut l_tx = z_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_tx = lock_unpoison(&z_session.terminal_tx);
             ensure!(!z_session.shell.swap(true, Ordering::AcqRel), "终端已打开");
             z_session.had_shell.store(true, Ordering::Release);
             // 同一毫秒内重开也要换代次.
             z_session.terminal_gen.fetch_max(epoch_ms().max(z_session.terminal_gen.load(Ordering::Acquire) + 1), Ordering::AcqRel);
             *l_tx = Some(z_tx);
-            *z_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_resize_tx);
+            *lock_unpoison(&z_session.resize_tx) = Some(z_resize_tx);
             install_shell_stop(&z_session)
         };
         // 终端未打开前没有读取循环写画面, 清屏与尺寸同步放在锁外.
         {
-            let mut l_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_term = lock_unpoison(&z_session.terminal);
             l_term.reset_screen();
+            l_term.cwd_dirty = false;
             if let Some((l_rows, l_cols)) = z_req_size {
                 l_term.resize(l_rows, l_cols);
                 z_session.history_bytes.fetch_max(l_term.scrollback * usize::from(l_cols) * 32, Ordering::Relaxed);
             }
             z_session.sync_terminal_meta(&l_term, true);
         }
-        *z_session.cwd.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *z_session.input_line.lock().unwrap_or_else(PoisonError::into_inner) = (0, false, String::new());
+        *lock_unpoison(&z_session.cwd) = None;
+        *lock_unpoison(&z_session.input_line) = (0, false, String::new());
+        z_session.bump_state();
         let z_backend = self.clone();
         tokio::spawn(async move { z_backend.run_shell(&z_session, &z_handle, z_rx, z_resize_rx, z_stop).await });
         Ok(json!({"opened": true}))
@@ -2825,9 +3159,9 @@ impl Backend {
             return;
         }
         // 在写入对外状态前先判定是否立即进入自动重连, 避免状态轮询在断线与启动重连之间采到瞬态 "error:" 导致状态栏误闪红字.
-        let z_auth = c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let z_fp = c_session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let z_proxy = c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let z_auth = lock_unpoison(&c_session.transfer_auth).clone();
+        let z_fp = lock_unpoison(&c_session.host_fingerprint).clone();
+        let z_proxy = lock_unpoison(&c_session.proxy).clone();
         let z_check = AutoReconnectCheck {
             authenticated: c_session.main_link.has_authenticated(),
             user_closed: c_session.main_link.user_closed.load(Ordering::Acquire),
@@ -2839,7 +3173,7 @@ impl Backend {
         let z_eligible = should_auto_reconnect(z_check)
             && (c_session.actor != Actor::Mcp || self.mcp_permitted(&c_session.connection))
             && {
-                let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_state = lock_unpoison(&self.state);
                 l_state.tabs.iter().any(|c| c.id == c_session.id)
                     && l_state.sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, c_session))
             };
@@ -2856,13 +3190,13 @@ impl Backend {
         };
         let z_cancel_rx = if let Ok(Some((_, _, l_streak))) = &z_reconnect_plan {
             let (l_cancel_tx, l_cancel_rx) = oneshot::channel();
-            let mut l_cancel = c_session.reconnect_cancel.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_cancel = lock_unpoison(&c_session.reconnect_cancel);
             if c_session.main_link.user_closed.load(Ordering::Acquire) {
                 return;
             }
             *l_cancel = Some(l_cancel_tx);
             drop(l_cancel);
-            let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_rs = lock_unpoison(&c_session.reconnect_state);
             l_rs.active = true;
             l_rs.attempt = l_streak + 1;
             l_rs.max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
@@ -2891,7 +3225,7 @@ impl Backend {
             close_session(c_session, z_final_status, true, true);
         }
         {
-            let mut l_slot = c_session.handle.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_slot = lock_unpoison(&c_session.handle);
             if l_slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, c_handle)) {
                 l_slot.take();
             }
@@ -2933,7 +3267,7 @@ impl Backend {
             .unwrap_or("网络中断")
             .to_owned();
         let z_clear_state = |c_sess: &LiveSession| {
-            let mut l_rs = c_sess.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_rs = lock_unpoison(&c_sess.reconnect_state);
             l_rs.active = false;
             l_rs.next_retry_at_ms = None;
             c_sess.bump_state();
@@ -2943,7 +3277,7 @@ impl Backend {
             let l_jitter = getrandom::u32().map(|v| f64::from(v) / f64::from(u32::MAX)).unwrap_or(0.5);
             let l_delay_ms = auto_reconnect_delay_ms(l_attempt, l_jitter);
             {
-                let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut l_rs = lock_unpoison(&c_session.reconnect_state);
                 l_rs.active = true;
                 l_rs.attempt = l_attempt;
                 l_rs.max_attempts = AUTO_RECONNECT_MAX_ATTEMPTS;
@@ -2962,7 +3296,7 @@ impl Backend {
                 return;
             }
             let l_still_current = {
-                let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let l_state = lock_unpoison(&self.state);
                 l_state.tabs.iter().any(|c| c.id == c_session.id)
                     && l_state.sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, &c_session))
             };
@@ -2977,7 +3311,7 @@ impl Backend {
                 self.terminal_changed.notify_one();
                 return;
             }
-            c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner).next_retry_at_ms = None;
+            lock_unpoison(&c_session.reconnect_state).next_retry_at_ms = None;
             c_session.bump_state();
 
             let l_link = Arc::new(SshLinkState::default());
@@ -3052,7 +3386,7 @@ impl Backend {
             let z_new_handle = Arc::new(l_handle);
             let mut z_mcp_revoked = false;
             let z_installed = {
-                let mut l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut l_state = lock_unpoison(&self.state);
                 let l_mcp_ok = c_session.actor != Actor::Mcp || self.mcp_permitted(&c_session.connection);
                 if !l_mcp_ok {
                     z_mcp_revoked = true;
@@ -3067,7 +3401,7 @@ impl Backend {
                     None
                 } else {
                     let mut l_term = {
-                        let mut l_slot = c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut l_slot = lock_unpoison(&c_session.terminal);
                         let l_prev = std::mem::replace(&mut *l_slot, Terminal::empty());
                         c_session.sync_terminal_meta(&l_slot, true);
                         l_prev
@@ -3075,65 +3409,31 @@ impl Backend {
                     if c_want_shell {
                         l_term.prepare_for_reconnect("已自动重连");
                     }
-                    let l_cwd = l_term.cwd.clone();
                     let l_bytes = c_session.history_bytes.load(Ordering::Relaxed);
-                    let l_sync_active = l_term.sync_since.is_some();
-                    let l_clip_pending = l_term.clipboard.is_some();
-                    let l_alt_screen = l_term.parser.screen().alternate_screen();
-                    let l_app_cursor = l_term.parser.screen().application_cursor();
                     l_link.mark_authenticated();
-                    let l_new_session = Arc::new(LiveSession {
+                    let l_new_session = LiveSession::new(LiveSessionInit {
                         id: c_session.id.clone(),
                         link: self.next_session_link(),
-                        file_slot: Arc::new(tokio::sync::Mutex::new(())),
-                        browse_sftp: Mutex::new(None),
-                        file_details: Mutex::new(None),
-                        history_bytes: std::sync::atomic::AtomicUsize::new(l_bytes),
-                        transfer_hub: Arc::new(SessionTransferHub::with_part_registry(self.part_registry.clone())),
-                        transfer_auth: Mutex::new(Some(c_auth.clone())),
-                        proxy: Mutex::new(c_proxy.clone()),
-                        host_fingerprint: Mutex::new(Some(c_fingerprint.clone())),
+                        history_bytes: l_bytes,
+                        part_registry: self.part_registry.clone(),
+                        transfer_auth: Some(c_auth.clone()),
+                        proxy: c_proxy.clone(),
+                        host_fingerprint: Some(c_fingerprint.clone()),
                         main_link: l_link,
                         main_write_stats: l_write_stats,
                         connection: c_session.connection.clone(),
                         actor: c_session.actor,
-                        status: Mutex::new("connecting".into()),
-                        handle: Mutex::new(Some(z_new_handle.clone())),
-                        socket: Mutex::new(l_socket.take()),
-                        latency_ms: AtomicI64::new(-1),
-                        terminal_tx: Mutex::new(Some(z_tx)),
-                        terminal_gen: AtomicU64::new(epoch_ms().max(c_session.terminal_gen.load(Ordering::Acquire) + 1)),
-                        resize_tx: Mutex::new(Some(z_resize_tx)),
-                        terminal_meta_seq: AtomicU64::new(1),
-                        terminal_sync_active: AtomicBool::new(l_sync_active),
-                        terminal_clipboard_pending: AtomicBool::new(l_clip_pending),
-                        terminal_alternate_screen: AtomicBool::new(l_alt_screen),
-                        terminal_application_cursor: AtomicBool::new(l_app_cursor),
-                        terminal: Mutex::new(l_term),
-                        trust: Mutex::new(None),
-                        trust_waiting: AtomicBool::new(false),
-                        auth_answers: Mutex::new(None),
-                        shell: AtomicBool::new(false),
-                        shell_ready: AtomicBool::new(false),
-                        shell_stop: Mutex::new(None),
-                        monitor_ctrl: Mutex::new((0, None)),
-                        monitor_unsupported: AtomicBool::new(false),
-                        monitor_preserve: AtomicBool::new(false),
+                        handle: Some(z_new_handle.clone()),
+                        socket: l_socket.take(),
+                        terminal_tx: z_tx,
+                        terminal_gen: epoch_ms().max(c_session.terminal_gen.load(Ordering::Acquire) + 1),
+                        resize_tx: z_resize_tx,
+                        terminal: l_term,
                         state_rev: self.state_rev.clone(),
-                        connect_cancel: Mutex::new(None),
-                        drop_handled: AtomicBool::new(false),
-                        had_shell: AtomicBool::new(c_want_shell),
-                        reconnect_state: Mutex::new(AutoReconnectState::default()),
-                        reconnect_cancel: Mutex::new(None),
+                        sessions_rev: self.sessions_rev.clone(),
+                        connect_cancel: None,
+                        had_shell: c_want_shell,
                         auto_reconnect_streak: l_attempt,
-                        cwd: Mutex::new(l_cwd),
-                        lease: Mutex::new(None),
-                        last_user_input: Mutex::new(None),
-                        input_line: Mutex::new((0, false, String::new())),
-                        admin_input: Mutex::new(None),
-                        monitor: Mutex::new(None),
-                        identity_cache: Mutex::new(HashMap::new()),
-                        file_time_cache: tokio::sync::Mutex::new(None),
                     });
                     l_state.sessions.insert(c_session.id.clone(), l_new_session.clone());
                     Some(l_new_session)
@@ -3149,13 +3449,14 @@ impl Backend {
                 }
                 return;
             };
+            self.bump_sessions();
             // 先为新会话激活新连接池, 再礼貌退役旧会话专连池, 让健康在途大文件传完后再优雅断开.
             self.activate_transfer_pool(&z_new_session, &z_new_handle);
             retire_session_transfers(&c_session);
             watch_connection(&self, &z_new_session, &z_new_handle);
             if c_want_shell {
                 let z_stop = {
-                    let _l_tx = z_new_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _l_tx = lock_unpoison(&z_new_session.terminal_tx);
                     z_new_session.shell.store(true, Ordering::Release);
                     install_shell_stop(&z_new_session)
                 };
@@ -3248,7 +3549,7 @@ impl Backend {
     async fn request_auth_answers(&self, c_session: &LiveSession, c_prompts: Vec<AuthPrompt>) -> Result<Vec<String>> {
         if c_prompts.is_empty() { return Ok(Vec::new()); }
         let (tx, rx) = oneshot::channel();
-        *c_session.auth_answers.lock().unwrap_or_else(PoisonError::into_inner) = Some((uuid::Uuid::new_v4().to_string(), c_prompts, tx));
+        *lock_unpoison(&c_session.auth_answers) = Some((uuid::Uuid::new_v4().to_string(), c_prompts, tx));
         set_status(c_session, "auth_required".into());
         let z_result = tokio::time::timeout(Duration::from_secs(120), rx).await;
         if let Ok(mut z_answers) = c_session.auth_answers.lock() { z_answers.take(); }
@@ -3263,10 +3564,11 @@ impl Backend {
     fn focus_session(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
         let z_id = required_string(&c_args, "session_id")?.to_owned();
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         ensure!(z_state.tabs.iter().any(|c| c.id == z_id), "标签已关闭");
         z_state.active_session_id = Some(z_id.clone());
         drop(z_state);
+        self.bump_sessions();
         self.sync_monitors();
         Ok(json!({"focused": true,"session_id":z_id}))
     }
@@ -3275,7 +3577,7 @@ impl Backend {
         require_user(c_actor)?;
         let z_session = self.session_args(&c_args, c_actor)?;
         let z_decision = required_string(&c_args, "decision")?;
-        let mut z_trust = z_session.trust.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_trust = lock_unpoison(&z_session.trust);
         let Some(prompt) = z_trust.take() else {
             bail!("当前没有待确认的主机指纹");
         };
@@ -3300,6 +3602,8 @@ impl Backend {
                 bail!("decision 只支持 once/permanent/reject");
             }
         };
+        drop(z_trust);
+        z_session.bump_state();
         let _ = prompt.answer.send(z_accept);
         Ok(json!({"accepted": z_accept}))
     }
@@ -3315,10 +3619,11 @@ impl Backend {
         );
         // 按请求标识核对并取走回答通道 (同一把锁内完成): 弹窗期间提示已换成下一轮或别的连接时, 迟到的回答不会交给新的提示.
         let z_tx = {
-            let mut l_slot = z_session.auth_answers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_slot = lock_unpoison(&z_session.auth_answers);
             let l_id = c_args.get("auth_id").and_then(Value::as_str);
             l_slot.take_if(|c| Some(c.0.as_str()) == l_id).context("认证提示已失效, 请重新输入")?.2
         };
+        z_session.bump_state();
         let _ = z_tx.send(z_answers);
         Ok(json!({"submitted": true}))
     }
@@ -3328,7 +3633,7 @@ impl Backend {
         if c_args.get("events_only").and_then(Value::as_bool) == Some(true) {
             require_user(c_actor)?;
         }
-        let mut z_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_term = lock_unpoison(&z_session.terminal);
         Ok(Self::read_terminal_locked(&z_session, &mut z_term, &c_args, c_actor))
     }
 
@@ -3355,7 +3660,7 @@ impl Backend {
         c_include_text: bool,
     ) -> Result<TerminalView> {
         let z_session = self.session(c_session_id, Actor::User)?;
-        let mut z_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_term = lock_unpoison(&z_session.terminal);
         Ok(Self::read_terminal_view_locked(
             &z_session,
             &mut z_term,
@@ -3434,7 +3739,7 @@ impl Backend {
             };
             l_term
         } else {
-            z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner)
+            lock_unpoison(&z_session.terminal)
         };
         let z_effective_offset = z_term.effective_scroll_offset(c_scroll_offset, c_frame_history_base);
         let z_screen = z_term.parser.screen_mut();
@@ -3454,15 +3759,7 @@ impl Backend {
         c_include_text: bool,
     ) -> TerminalView {
         let z_offset = c_scroll_offset.min(MAX_SCROLLBACK);
-        let z_sync_expired = c_term.sync_since.is_some_and(|c| c.elapsed() >= Duration::from_millis(150));
-        if z_sync_expired {
-            c_term.sync_since = None;
-            c_term.seq = c_term.seq.wrapping_add(1);
-        }
-        let z_clipboard = c_term.clipboard.take();
-        if z_sync_expired || z_clipboard.is_some() {
-            c_session.sync_terminal_meta(c_term, z_sync_expired);
-        }
+        let z_clipboard = c_term.sync_timeout_and_clipboard(c_session, true);
         if c_events_only || (z_offset == 0 && c_after_seq == Some(c_term.seq)) {
             return c_term.unchanged_view(z_offset, z_clipboard);
         }
@@ -3491,7 +3788,6 @@ impl Backend {
         } else {
             String::new()
         };
-        let z_wrapped = (0..z_rows_clamped).filter(|r| !z_alternate && z_screen.row_wrapped(*r)).collect::<Vec<_>>();
         let z_runs = collect_viewport_runs(z_screen, z_rows_clamped, z_history_lines, z_actual_offset, z_alternate, z_evicted_rows);
         let z_has_content = !z_runs.is_empty();
         z_screen.set_scrollback(z_previous_offset);
@@ -3517,7 +3813,6 @@ impl Backend {
             has_content: z_has_content,
             text_included: c_include_text,
             text: z_text,
-            wrapped: z_wrapped,
             runs: z_runs,
             clipboard: z_clipboard,
             cwd: z_cwd,
@@ -3533,18 +3828,7 @@ impl Backend {
             .min(MAX_SCROLLBACK as u64) as usize;
         let z_after_seq = c_args.get("after_seq").and_then(Value::as_u64);
         // 程序开启同步输出后漏发结束标记且不再输出时, 不会再有 bump 触发刷新; 超过 150ms 视为同步结束, 照常显示.
-        let z_sync_expired = c_term.sync_since.is_some_and(|c| c.elapsed() >= Duration::from_millis(150));
-        if z_sync_expired {
-            c_term.sync_since = None;
-            c_term.seq = c_term.seq.wrapping_add(1);
-        }
-        // 每 25ms 轮询一次, 仅在有待写剪贴板时才读取连接配置复核权限.
-        let z_clipboard = if c_actor == Actor::User {
-            c_term.clipboard.take()
-        } else { None };
-        if z_sync_expired || z_clipboard.is_some() {
-            c_session.sync_terminal_meta(c_term, z_sync_expired);
-        }
+        let z_clipboard = c_term.sync_timeout_and_clipboard(c_session, c_actor == Actor::User);
         if c_args.get("events_only").and_then(Value::as_bool) == Some(true) {
             return c_term.unchanged(z_clipboard);
         }
@@ -3568,7 +3852,7 @@ impl Backend {
         if c_actor == Actor::Mcp && z_actual_offset == 0 {
             // 光标所在行与用户未提交输入的标记: MCP 据此判断提示符后是否有用户输入了一半的命令 (翻看历史时不给).
             z_result["cursor_line"] = json!(z_screen.rows(0, screen_size(z_screen).1).nth(usize::from(row)).unwrap_or_default().trim_end());
-            z_result["user_input_pending"] = json!(c_session.input_line.lock().unwrap_or_else(PoisonError::into_inner).0 > 0);
+            z_result["user_input_pending"] = json!(lock_unpoison(&c_session.input_line).0 > 0);
         }
         if c_actor == Actor::User {
             z_result["mouse"] = json!(mouse_mode(z_screen));
@@ -3597,13 +3881,13 @@ impl Backend {
         let rows = bounded_u16(&c_args, "rows", 30, 1, MAX_TERMINAL_LINES);
         let cols = bounded_u16(&c_args, "cols", 100, 1, MAX_TERMINAL_COLS);
         {
-            let mut t = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut t = lock_unpoison(&z_session.terminal);
             t.resize(rows, cols);
             // 比分配时更宽: 历史行数无法在不丢内容的情况下缩减, 把实际占用记回, 之后新开的终端相应少分.
             z_session.history_bytes.fetch_max(t.scrollback * usize::from(cols) * 32, Ordering::Relaxed);
             z_session.sync_terminal_meta(&t, true);
         }
-        if let Some(tx) = z_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner)
+        if let Some(tx) = lock_unpoison(&z_session.resize_tx)
             .as_ref()
         {
             tx.send_replace((rows, cols));
@@ -3679,25 +3963,20 @@ impl Backend {
         c_actor: Actor,
     ) -> Result<Value> {
         ensure!(
-            c_session
-                .status
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_str()
-                == "connected",
+            lock_unpoison(&c_session.status).as_str() == "connected",
             "SSH会话尚未连接"
         );
         let z_len = c_bytes.len();
         ensure!(z_len <= MAX_INPUT, "终端输入单次不能超过 16 KiB");
         let z_lease_id = {
-            let mut z_user_input = c_session.last_user_input.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_user_input = lock_unpoison(&c_session.last_user_input);
             let mut z_lease_id = None;
             if c_actor == Actor::Mcp {
                 ensure!(
                     z_user_input.is_none_or(|c_time| c_time.elapsed() >= Duration::from_millis(800)),
                     "用户正在输入, 请稍后再操作此终端"
                 );
-                let mut z_lease = c_session.lease.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut z_lease = lock_unpoison(&c_session.lease);
                 let z_had_valid = z_lease.as_ref().is_some_and(|l| l.until > Instant::now());
                 // 授权检查在 session() 完成. 连续 AI 输入复用内部标识, 人工输入撤销排队数据.
                 if !z_had_valid {
@@ -3717,12 +3996,7 @@ impl Backend {
                 z_lease_id = z_lease.as_ref().map(|l| l.id.clone());
             } else {
                 *z_user_input = Some(Instant::now());
-                let z_cleared = c_session
-                    .lease
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                    .is_some();
+                let z_cleared = lock_unpoison(&c_session.lease).take().is_some();
                 if z_cleared {
                     c_session.bump_state();
                 }
@@ -3730,7 +4004,7 @@ impl Backend {
             z_lease_id
         };
         let z_tx = {
-            let l_tx = c_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_tx = lock_unpoison(&c_session.terminal_tx);
             // 界面带上发起输入时的终端代次; 期间终端已重开 (含 MCP 重开) 就不写入新终端.
             if let Some(l_gen) = c_terminal {
                 ensure!(
@@ -3762,7 +4036,7 @@ impl Backend {
         // 输入已进入队列才更新, 被拒绝的请求不改变标记. 备用屏状态改由原子镜像无锁读取, 避免大刷屏下每次按键争抢 Mutex<Terminal>.
         if let Some(l_text) = c_line_text {
             let z_alternate = c_session.terminal_alternate_screen.load(Ordering::Acquire);
-            let mut z_line = c_session.input_line.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_line = lock_unpoison(&c_session.input_line);
             if z_alternate {
                 *z_line = (0, false, String::new());
             } else {
@@ -3787,7 +4061,7 @@ impl Backend {
             // 优先用本次登录实际使用的密码 (含连接时临时输入的), 其次是连接中保存的密码.
             AdminPassword::Login => {
                 ensure!(z_conn.auth == AuthMethod::Password, "此连接不是密码登录, 管理员密码需单独设置");
-                let l_login = match z_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                let l_login = match lock_unpoison(&z_session.transfer_auth).as_ref() {
                     Some(TransferAuth::Password(c)) => Some(c.clone()),
                     _ => None,
                 };
@@ -3802,7 +4076,7 @@ impl Backend {
         let z_terminal = z_session.terminal_gen.load(Ordering::Acquire);
         // 界面与 MCP 都只在密码提示处输入: 回显已关闭, 密码不会显示或进入 Shell 历史; 误按快捷键时不把密码送进命令行.
         let z_line = {
-            let l_term = z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_term = lock_unpoison(&z_session.terminal);
             let l_screen = l_term.parser.screen();
             let l_row = usize::from(l_screen.cursor_position().0);
             l_screen.rows(0, screen_size(l_screen).1).nth(l_row).unwrap_or_default()
@@ -3810,7 +4084,7 @@ impl Backend {
         ensure!(password_prompt(&z_line), "终端当前不是密码提示, 未输入");
         if c_actor == Actor::Mcp {
             // 短时间内再次需要输入多半是密码错误, 交还用户处理, 避免触发锁定.
-            let z_last = *z_session.admin_input.lock().unwrap_or_else(PoisonError::into_inner);
+            let z_last = *lock_unpoison(&z_session.admin_input);
             ensure!(z_last.is_none_or(|c| c.elapsed() >= Duration::from_secs(15)), "距上次代填不足 15 秒, 可能密码错误, 请用户自行输入");
         }
         z_data.push('\r');
@@ -3819,7 +4093,7 @@ impl Backend {
         self.write_terminal_bytes(&z_session, Some(z_terminal), z_bytes, true, Some("\r"), c_actor)
             .await?;
         if c_actor == Actor::Mcp {
-            *z_session.admin_input.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            *lock_unpoison(&z_session.admin_input) = Some(Instant::now());
         }
         // 只代表已排队: 真正发送前密码提示若已消失则不发送, 是否生效以 read_terminal 为准.
         Ok(json!({"queued":true}))
@@ -3842,13 +4116,13 @@ impl Backend {
         c_only_offline: bool,
     ) -> Result<DisconnectOutcome> {
         let (z_session, z_connection_id) = {
-            let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let z_state = lock_unpoison(&self.state);
             let z_tab = z_state.tabs.iter().find(|c| c.id == c_id).context("标签已关闭")?;
             (z_state.sessions.get(c_id).cloned(), z_tab.connection_id.clone())
         };
         // c_only_offline: 只处理已断开、失败或自动重连中的会话, 在线时不动它并返回 Skipped. 检查、授权和之后的摘除都针对取到的同一个对象.
         if c_only_offline && z_session.as_ref().is_some_and(|c| {
-            let l_status = c.status.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_status = lock_unpoison(&c.status);
             !matches!(l_status.as_str(), "disconnected" | "authentication_failed" | "reconnecting") && !l_status.starts_with("error:")
         }) {
             return Ok(DisconnectOutcome::Skipped);
@@ -3871,7 +4145,7 @@ impl Backend {
                 .is_some_and(|c| self.store.get(c).is_ok());
         // 并发重连可能已在同一标签装入新会话: 只断开时不动它和它的任务; 关闭标签时连同新会话一并关闭.
         let (z_newer, z_removed) = {
-            let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_state = lock_unpoison(&self.state);
             let z_newer = z_state.sessions.get(c_id).filter(|c| !z_session.as_ref().is_some_and(|l| Arc::ptr_eq(l, c))).cloned();
             // MCP 关闭标签时新会话的授权也要核对, 未授权就整体放弃, 不关闭用户的新连接.
             ensure!(
@@ -3880,7 +4154,7 @@ impl Backend {
             );
             let z_removed = if z_newer.is_none() || c_close_tab {
                 for z_task in z_state.tasks.values() {
-                    if let Ok(mut z_task) = z_task.lock() {
+                    if let Ok(mut z_task) = z_task.task.lock() {
                         if z_task.session_id == c_id && !(c_keep_transfers && matches!(z_task.kind.as_str(), "upload" | "download")) {
                             if let Some(z_cancel) = z_task.cancel.take() {
                                 let _ = z_cancel.send(());
@@ -3908,10 +4182,11 @@ impl Backend {
         if let Some(z_newer) = &z_newer {
             close_session(z_newer, "disconnected", false, c_keep_transfers);
         }
+        self.bump_sessions();
         self.sync_monitors();
         for z_closed in z_session.iter().chain(z_newer.iter()) {
-            let z_handle = z_closed.handle.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let z_socket = z_closed.socket.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let z_handle = lock_unpoison(&z_closed.handle).take();
+            let z_socket = lock_unpoison(&z_closed.socket).take();
             // disconnect 只代表消息已入队: 通道积压时 russh 暂停出站队列, 消息可能一直发不出去. 留时间正常告别, 之后直接关闭套接字,
             // 旧连接和挂在上面的后台任务都随之结束. 放进独立任务: 调用方被取消 (如 MCP 调用超时) 时强关也照样执行.
             tokio::spawn(async move {
@@ -3969,16 +4244,25 @@ impl Backend {
         let Some(z_task_id) = z_created.get("task_id").and_then(Value::as_str).filter(|_| z_wait > 0) else {
             return Ok(z_created);
         };
-        let z_task = self.task(z_task_id, c_actor)?;
-        let z_deadline = Instant::now() + Duration::from_secs(z_wait);
+        let z_handle = self.task_handle(z_task_id, c_actor)?;
+        let z_deadline = tokio::time::Instant::now() + Duration::from_secs(z_wait);
         loop {
+            // 先注册并启用 Notify 等待者再加锁核对状态, 杜绝终态通知丢失且消除 100ms 轮询延迟.
+            let l_notified = z_handle.done_notify.notified();
+            tokio::pin!(l_notified);
+            l_notified.as_mut().enable();
             {
-                let l_task = z_task.lock().unwrap_or_else(PoisonError::into_inner);
-                if matches!(l_task.status.as_str(), "completed" | "failed" | "cancelled") || Instant::now() >= z_deadline {
+                let l_task = lock_unpoison(&z_handle.task);
+                if matches!(l_task.status.as_str(), "completed" | "failed" | "cancelled")
+                    || tokio::time::Instant::now() >= z_deadline
+                {
                     return Ok(serde_json::to_value(TaskView::from(&*l_task))?);
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if tokio::time::timeout_at(z_deadline, l_notified).await.is_err() {
+                let l_task = lock_unpoison(&z_handle.task);
+                return Ok(serde_json::to_value(TaskView::from(&*l_task))?);
+            }
         }
     }
 
@@ -4050,9 +4334,7 @@ impl Backend {
                 resolve_remote_path(raw.as_ref(), &z_request),
                 open_remote_directory(&z_browse, &z_task_session, &z_request),
             );
-            if let Err(err) = &z_resolved && is_browse_retryable(err) {
-                z_browse.invalidate(&z_task_session);
-            }
+            let z_resolved = z_browse.check(&z_task_session, z_resolved);
             let z_opened = match z_opened {
                 Ok(l_handle) => l_handle,
                 Err(err) => {
@@ -4067,10 +4349,7 @@ impl Backend {
                     .into_iter()
                     .map(|c| tokio::spawn(read_tree_directory(z_browse.clone(), z_task_session.clone(), c)))
                     .collect::<Vec<_>>();
-                let l_listed = read_remote_entries(raw.as_ref(), &z_opened, z_dirs_only).await;
-                if let Err(err) = &l_listed && is_browse_retryable(err) {
-                    z_browse.invalidate(&z_task_session);
-                }
+                let l_listed = z_browse.check(&z_task_session, read_remote_entries(raw.as_ref(), &z_opened, z_dirs_only).await);
                 // 目标目录读取失败也要等上级任务结束, 它们的句柄同样在这里关闭. 读不了的上级跳过, 不影响文件列表.
                 let mut l_ancestors = Vec::new();
                 for l_task in l_tasks {
@@ -4092,7 +4371,7 @@ impl Backend {
         let (z_path, (mut entries, truncated, owner_ids), z_ancestors) = z_result_rx.await.context("读取目录任务异常")??;
         // 目录树只需子目录名, 上传"保留两者"只需已有文件名: 均不查属主和时间, 也不顶掉当前目录的补全槽位.
         // 读取期间标签已重连 (同一会话 ID 换了新连接): 旧连接的列表不再返回, 免得界面察觉重连前把它当新连接的列表启用文件操作.
-        let z_current = || self.state.lock().unwrap_or_else(PoisonError::into_inner).sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, c_session));
+        let z_current = || lock_unpoison(&self.state).sessions.get(&c_session.id).is_some_and(|c| Arc::ptr_eq(c, c_session));
         if z_dirs_only || z_names_only {
             ensure!(z_current(), "标签已重新连接, 请刷新目录");
             sort_remote_entries(&mut entries);
@@ -4133,7 +4412,7 @@ impl Backend {
         });
         // 以发起顺序取代旧补全, 先发起但后返回的列表不能取消新目录的补全.
         if c_actor == Actor::User {
-            let mut l_slot = c_session.file_details.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_slot = lock_unpoison(&c_session.file_details);
             if l_slot.as_ref().is_none_or(|c| c.seq < c_seq) {
                 if let Some(l_old) = l_slot.replace(FileDetailsTask { seq: c_seq, abort: z_details.abort_handle(), pending: None }) {
                     l_old.abort.abort();
@@ -4157,7 +4436,7 @@ impl Backend {
                 Some(Err(_)) => ((None, None), None),
                 None => {
                     // 只在补全仍是本会话最新的一个时登记 (同时有多个目录请求时, 后发起的已取代并取消了它).
-                    let mut l_slot = c_session.file_details.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut l_slot = lock_unpoison(&c_session.file_details);
                     if let Some(l_latest) = l_slot.as_mut().filter(|c| c.seq == c_seq) {
                         l_latest.pending = Some((z_path.clone(), z_details));
                         ((None, None), Some(c_seq))
@@ -4195,10 +4474,7 @@ impl Backend {
         ensure!(z_names.len() <= 2000, "一次最多检查 2000 个名称");
         ensure!(z_names.iter().all(|c| !c.is_empty() && !c.contains('/')), "文件名无效");
         // lstat 不打开句柄, 直接在主连接已有的 SFTP 通道上并发查询, 不必等目录遍历完成.
-        let z_cached = c_session
-            .browse_sftp
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let z_cached = lock_unpoison(&c_session.browse_sftp)
             .as_ref()
             .filter(|c| !c.is_closed())
             .cloned();
@@ -4232,10 +4508,7 @@ impl Backend {
                 }
             }
             if let Some(err) = l_error {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
+                return z_client.check(c_session, Err(err));
             }
         }
         Ok(json!({"existing":z_existing}))
@@ -4245,7 +4518,7 @@ impl Backend {
     async fn file_details(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_session = self.session_args(&c_args, c_actor)?;
         let z_token = c_args.get("token").and_then(Value::as_u64).context("缺少 token")?;
-        let (z_path, mut z_task) = z_session.file_details.lock().unwrap_or_else(PoisonError::into_inner)
+        let (z_path, mut z_task) = lock_unpoison(&z_session.file_details)
             .as_mut().filter(|c| c.seq == z_token).and_then(|c| c.pending.take()).context("目录已刷新")?;
         let (z_entries, (z_timezone, z_hint)) = match tokio::time::timeout(Duration::from_secs(30), &mut z_task).await {
             Ok(l_result) => l_result.context("查询属主与时间异常")?,
@@ -4278,62 +4551,33 @@ impl Backend {
         validate_new_remote_name(z_name)?;
         let (_z_permit, z_client) = self.lock_browse(c_session, c_operation).await?;
         let z_sftp = z_client.sftp().as_ref();
-        let z_directory = match resolve_remote_path(z_sftp, z_parent).await {
-            Ok(l_dir) => l_dir,
-            Err(err) => {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
-            }
-        };
+        let z_directory = z_client.check(c_session, resolve_remote_path(z_sftp, z_parent).await)?;
         ensure!(!z_directory.chars().any(char::is_control), "远端父目录返回的实际路径无效");
         let z_path = format!("{}/{z_name}", z_directory.trim_end_matches('/'));
         ensure!(z_path.len() <= 4096, "新路径过长");
-        let z_exists = match remote_entry_exists(z_sftp, &z_path).await {
-            Ok(l_exists) => l_exists,
-            Err(err) => {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
-            }
-        };
+        let z_exists = z_client.check(c_session, remote_entry_exists(z_sftp, &z_path).await)?;
         ensure!(!z_exists, "目标名称已存在");
         c_operation.write_started = true;
         if c_method == "create_directory" {
-            let z_res = tokio::time::timeout(
-                Duration::from_secs(10),
-                z_sftp.mkdir(&z_path, SftpAttrs::default()),
-            )
-            .await
-            .context("新建远端目录超时, 请刷新目录确认结果")
-            .and_then(|c| c.map_err(Into::into));
-            if let Err(err) = z_res {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
-            }
+            z_client
+                .run_timed(
+                    c_session,
+                    Duration::from_secs(10),
+                    "新建远端目录超时, 请刷新目录确认结果",
+                    z_sftp.mkdir(&z_path, SftpAttrs::default()),
+                )
+                .await?;
         } else {
             // 独占创建由服务器检查, 即使预检查后出现同名项也不覆盖.
             let z_flags = SftpOpenFlags::CREAT | SftpOpenFlags::WRITE | SftpOpenFlags::EXCL;
-            let z_handle = match tokio::time::timeout(
-                Duration::from_secs(10),
-                z_sftp.open(&z_path, z_flags, SftpAttrs::default()),
-            )
-            .await
-            .context("新建远端文件超时, 请刷新目录确认结果")
-            .and_then(|c| c.map_err(Into::into))
-            {
-                Ok(l_handle) => l_handle,
-                Err(err) => {
-                    if is_browse_retryable(&err) {
-                        z_client.invalidate(c_session);
-                    }
-                    return Err(err);
-                }
-            };
+            let z_handle = z_client
+                .run_timed(
+                    c_session,
+                    Duration::from_secs(10),
+                    "新建远端文件超时, 请刷新目录确认结果",
+                    z_sftp.open(&z_path, z_flags, SftpAttrs::default()),
+                )
+                .await?;
             if let Err(err) = tokio::time::timeout(Duration::from_secs(3), z_sftp.close_handle(&z_handle))
                 .await
                 .context("空文件已创建, 关闭文件超时")
@@ -4360,19 +4604,9 @@ impl Backend {
         ensure!(z_permissions <= 0o777, "权限值超出0777");
         let (_z_permit, z_client) = self.lock_browse(c_session, c_operation).await?;
         let z_sftp = z_client.sftp().as_ref();
-        let z_attrs = match tokio::time::timeout(Duration::from_secs(10), z_sftp.lstat(z_path))
-            .await
-            .context("检查远端文件超时")
-            .and_then(|c| c.map_err(Into::into))
-        {
-            Ok(l_attrs) => l_attrs,
-            Err(err) => {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
-            }
-        };
+        let z_attrs = z_client
+            .run_timed(c_session, Duration::from_secs(10), "检查远端文件超时", z_sftp.lstat(z_path))
+            .await?;
         ensure!(!z_attrs.is_symlink(), "拒绝修改符号链接权限");
         let z_file_mode = z_attrs
             .permissions
@@ -4380,19 +4614,14 @@ impl Backend {
         // 界面只编辑普通读写执行位, 保留未展示的文件类型及特殊权限位.
         let z_set_attrs = SftpAttrs::with_permissions((z_file_mode & 0o177000) | z_permissions as u32);
         c_operation.write_started = true;
-        if let Err(err) = tokio::time::timeout(
-            Duration::from_secs(10),
-            z_sftp.setstat(z_path, z_set_attrs),
-        )
-        .await
-        .context("修改远端权限超时")
-        .and_then(|c| c.map_err(Into::into))
-        {
-            if is_browse_retryable(&err) {
-                z_client.invalidate(c_session);
-            }
-            return Err(err);
-        }
+        z_client
+            .run_timed(
+                c_session,
+                Duration::from_secs(10),
+                "修改远端权限超时",
+                z_sftp.setstat(z_path, z_set_attrs),
+            )
+            .await?;
         Ok(json!({"session_id":c_session.id,"path":z_path,"permissions":z_permissions}))
     }
 
@@ -4409,30 +4638,17 @@ impl Backend {
         ensure!(z_new_path.len() <= 4096, "新路径过长");
         let (_z_permit, z_client) = self.lock_browse(c_session, c_operation).await?;
         let z_sftp = z_client.sftp().as_ref();
-        let z_exists = match remote_entry_exists(z_sftp, &z_new_path).await {
-            Ok(l_exists) => l_exists,
-            Err(err) => {
-                if is_browse_retryable(&err) {
-                    z_client.invalidate(c_session);
-                }
-                return Err(err);
-            }
-        };
+        let z_exists = z_client.check(c_session, remote_entry_exists(z_sftp, &z_new_path).await)?;
         ensure!(!z_exists, "目标名称已存在");
         c_operation.write_started = true;
-        if let Err(err) = tokio::time::timeout(
-            Duration::from_secs(10),
-            z_sftp.rename(z_path, &z_new_path),
-        )
-        .await
-        .context("重命名远端文件超时")
-        .and_then(|c| c.map_err(Into::into))
-        {
-            if is_browse_retryable(&err) {
-                z_client.invalidate(c_session);
-            }
-            return Err(err);
-        }
+        z_client
+            .run_timed(
+                c_session,
+                Duration::from_secs(10),
+                "重命名远端文件超时",
+                z_sftp.rename(z_path, &z_new_path),
+            )
+            .await?;
         Ok(json!({"session_id":c_session.id,"path":z_path,"new_path":z_new_path}))
     }
 
@@ -4701,15 +4917,7 @@ impl Backend {
         {
             let mut l_op = BrowseOperation::default();
             let (_l_permit, l_client) = self.lock_browse(&z_session, &mut l_op).await?;
-            let l_exists = match remote_entry_exists(l_client.sftp().as_ref(), z_target).await {
-                Ok(c) => c,
-                Err(err) => {
-                    if is_browse_retryable(&err) {
-                        l_client.invalidate(&z_session);
-                    }
-                    return Err(err);
-                }
-            };
+            let l_exists = l_client.check(&z_session, remote_entry_exists(l_client.sftp().as_ref(), z_target).await)?;
             ensure!(!l_exists, "目标名称已存在");
         }
         let z_script = build_posix_cp_script(z_source, z_target);
@@ -4747,7 +4955,7 @@ impl Backend {
         }
         let z_session = self.session_args(&c_args, c_actor)?;
         ensure!(
-            z_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected",
+            lock_unpoison(&z_session.status).as_str() == "connected",
             "SSH 会话尚未连接"
         );
         let z_local_raw = required_string(&c_args, "local_path")?;
@@ -4795,7 +5003,7 @@ impl Backend {
         .await
         .context("检查本地路径异常")??;
         ensure!(
-            z_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected",
+            lock_unpoison(&z_session.status).as_str() == "connected",
             "SSH 会话尚未连接"
         );
         self.new_task(
@@ -4821,7 +5029,7 @@ impl Backend {
 
     fn cancel_task(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_task = self.task(required_string(&c_args, "task_id")?, c_actor)?;
-        let mut z_task = z_task.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_task = lock_unpoison(&z_task);
         let z_requested = z_task.finished_at_ms.is_none() && z_task.cancel.take().is_some_and(|c| c.send(()).is_ok());
         if z_requested {
             z_task.bump();
@@ -4831,7 +5039,7 @@ impl Backend {
 
     fn get_task(&self, c_args: Value, c_actor: Actor) -> Result<Value> {
         let z_task = self.task(required_string(&c_args, "task_id")?, c_actor)?;
-        let mut z_view = TaskView::from(&*z_task.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut z_view = TaskView::from(&*lock_unpoison(&z_task));
         // 界面任务输出最多 1 MiB, 转义后会超过 MCP 结果上限而无法查询; MCP 每路只取前 64 KiB, 与 run_command 默认一致.
         if c_actor == Actor::Mcp {
             for l_text in [&mut z_view.stdout, &mut z_view.stderr] {
@@ -4853,15 +5061,15 @@ impl Backend {
         c_spec: TaskSpec,
         c_client: String,
     ) -> Result<Value> {
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         if z_state.tasks.len() == MAX_TASKS {
             let z_finished = z_state
                 .tasks
                 .iter()
-                .filter_map(|(id, task)| {
-                    task.lock().ok().and_then(|task| {
+                .filter_map(|(id, handle)| {
+                    handle.task.lock().ok().and_then(|task| {
                         if matches!(task.status.as_str(), "completed" | "failed" | "cancelled") {
-                            Some((task.created_at, id.clone()))
+                            Some((handle.created_at, id.clone()))
                         } else {
                             None
                         }
@@ -4879,12 +5087,15 @@ impl Backend {
         );
         let z_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
+        let z_created_at = Instant::now();
+        let z_rev_atomic = Arc::new(AtomicU64::new(1));
+        let z_running_transfer = Arc::new(AtomicBool::new(false));
+        let z_done_notify = Arc::new(Notify::new());
         let z_task = Arc::new(Mutex::new(Task {
             task_id: z_id.clone(),
             session_id: c_session.id.clone(),
             connection: c_session.connection.clone(),
             created_at_ms: epoch_ms(),
-            created_at: Instant::now(),
             source: actor_name(c_actor).into(),
             client: c_client,
             kind: c_kind.into(),
@@ -4902,7 +5113,7 @@ impl Backend {
                 _ => None,
             },
             speed_bytes_per_sec: 0,
-            last_progress_at: Instant::now(),
+            last_progress_at: z_created_at,
             directory: matches!(c_spec, TaskSpec::Transfer { directory: true, .. }),
             files_done: 0,
             files_failed: 0,
@@ -4921,13 +5132,27 @@ impl Backend {
             error: None,
             cancel: Some(tx),
             revision: 1,
+            rev_atomic: z_rev_atomic.clone(),
             state_rev: self.state_rev.clone(),
+            tasks_rev: self.tasks_rev.clone(),
             running_transfers: self.running_transfers.clone(),
+            running_transfer: z_running_transfer.clone(),
+            done_notify: z_done_notify.clone(),
+            task_output_bytes: self.task_output_bytes.clone(),
+            tracked_output_bytes: 0,
             counted_running: false,
         }));
-        z_state.tasks.insert(z_id.clone(), z_task.clone());
+        let z_handle = Arc::new(TaskHandle {
+            task: z_task.clone(),
+            created_at: z_created_at,
+            rev: z_rev_atomic,
+            running_transfer: z_running_transfer,
+            done_notify: z_done_notify,
+            summary_cache: Mutex::new(None),
+        });
+        z_state.tasks.insert(z_id.clone(), z_handle);
         drop(z_state);
-        self.bump_state();
+        self.bump_tasks();
         let z_self = self.clone();
         tokio::spawn(async move {
             let mut z_cancel_rx = rx;
@@ -4973,18 +5198,22 @@ impl Backend {
         Ok(json!({"task_id":z_id}))
     }
 
-    // 已结束任务的输出合计不超过预算: 从最新的开始保留, 超出部分释放输出文字, 任务状态、退出码等保留.
+    // 已结束任务的输出合计不超过预算: 总量低于预算时零锁早退; 超出时在 state 锁外逐个裁剪, 避免长时间持有全局锁.
     fn trim_task_outputs(&self) {
-        let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut z_done = z_state
-            .tasks
-            .values()
-            .filter_map(|c| c.lock().ok().filter(|l| matches!(l.status.as_str(), "completed" | "failed" | "cancelled")).map(|l| (l.created_at, c.clone())))
-            .collect::<Vec<_>>();
-        z_done.sort_by_key(|c| std::cmp::Reverse(c.0));
+        if self.task_output_bytes.load(Ordering::Relaxed) <= TASK_OUTPUT_BUDGET {
+            return;
+        }
+        let mut z_handles: Vec<Arc<TaskHandle>> = {
+            let l_state = lock_unpoison(&self.state);
+            l_state.tasks.values().cloned().collect()
+        };
+        z_handles.sort_by_key(|c| std::cmp::Reverse(c.created_at));
         let mut z_kept = 0usize;
-        for (_, l_task) in z_done {
-            let Ok(mut l_task) = l_task.lock() else { continue };
+        for l_handle in z_handles {
+            let Ok(mut l_task) = l_handle.task.lock() else { continue };
+            if !matches!(l_task.status.as_str(), "completed" | "failed" | "cancelled") {
+                continue;
+            }
             z_kept += l_task.stdout.len() + l_task.stderr.len() + l_task.transfer_diagnostics.as_ref().map_or(0, |(_, c)| c.len());
             if z_kept > TASK_OUTPUT_BUDGET && !(l_task.stdout.is_empty() && l_task.stderr.is_empty() && l_task.transfer_diagnostics.is_none()) {
                 l_task.stdout = "(输出已释放: 只保留最近任务的输出)".into();
@@ -5121,11 +5350,8 @@ impl Backend {
 
     // 构造用于跨重连/切代理续传身份校验的会话快照.
     fn session_resume_identity(c_session: &LiveSession, c_task: &Arc<Mutex<Task>>) -> ResumeSessionIdentity {
-        let z_is_mcp = c_task.lock().unwrap_or_else(PoisonError::into_inner).source == "mcp";
-        let z_fp = c_session
-            .host_fingerprint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let z_is_mcp = lock_unpoison(c_task).source == "mcp";
+        let z_fp = lock_unpoison(&c_session.host_fingerprint)
             .clone()
             .unwrap_or_default();
         ResumeSessionIdentity {
@@ -5147,10 +5373,7 @@ impl Backend {
         c_origin: &ResumeSessionIdentity,
         c_task: &Arc<Mutex<Task>>,
     ) -> Result<bool> {
-        let z_current = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let z_current = lock_unpoison(&self.state)
             .sessions
             .get(&c_session.id)
             .cloned();
@@ -5160,11 +5383,7 @@ impl Backend {
         if z_next.link <= c_session.link {
             return Ok(false);
         }
-        let z_next_fp = z_next
-            .host_fingerprint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let z_next_fp = lock_unpoison(&z_next.host_fingerprint).clone();
         if z_next_fp.is_none() || z_next.transfer_hub.pool().is_none() {
             return Ok(false);
         }
@@ -5175,6 +5394,80 @@ impl Backend {
         }
         *c_session = z_next;
         Ok(true)
+    }
+
+    // 统一处理单文件与目录传输的可重试错误、旧池优雅退役零等待切换及退避重试计数.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_transfer_retry(
+        &self,
+        c_session: &mut Arc<LiveSession>,
+        c_origin: &ResumeSessionIdentity,
+        c_task: &Arc<Mutex<Task>>,
+        c_err: anyhow::Error,
+        c_made_progress: bool,
+        c_check_channel_limit: bool,
+        c_failures: &mut u32,
+        c_cancel: &CancellationToken,
+    ) -> Result<()> {
+        if is_transfer_cancelled(&c_err) {
+            return Err(c_err);
+        }
+        let z_pool_retired = is_pool_retired(&c_err);
+        if !z_pool_retired && !is_transfer_retryable(&c_err) {
+            return Err(c_err);
+        }
+        if c_made_progress {
+            *c_failures = 0;
+        }
+        // 旧池优雅退役 (切代理/重连): 若同标签新会话已就绪则零等待切换续传, 不消耗重试额度.
+        if z_pool_retired {
+            match self.try_switch_reconnected_session(c_session, c_origin, c_task) {
+                Ok(true) => {
+                    mark_task(c_task, "preparing", None);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(switch_err) => return Err(c_err.context(format!("{switch_err:#}"))),
+            }
+        }
+        *c_failures += 1;
+        if c_check_channel_limit && transfer::pipeline::is_channel_limit_error(&c_err) && *c_failures >= 2 {
+            return Err(c_err);
+        }
+        if *c_failures > TRANSFER_RETRIES {
+            return Err(c_err.context(format!("自动重连 {TRANSFER_RETRIES} 次仍失败")));
+        }
+        self.retry_wait(c_session, c_origin, c_task, c_err, *c_failures, c_cancel)
+            .await
+    }
+
+    // 清理单个未提交的 .hipssh-part (下载时同步清理 .meta); 清理失败时返回遗留路径文本.
+    async fn cleanup_part_target(
+        &self,
+        c_session: &Arc<LiveSession>,
+        c_upload: bool,
+        c_task_id: &str,
+        c_remote: &str,
+        c_local: &Path,
+        c_has_progress: bool,
+    ) -> Option<String> {
+        let z_tag = part_tag(c_task_id, c_remote, 0);
+        if c_upload {
+            if !c_has_progress {
+                return None;
+            }
+            let z_part = remote_part_path(c_remote, &z_tag);
+            (!self.cleanup_remote_part_best_effort(c_session, &z_part).await).then_some(z_part)
+        } else {
+            let z_part = local_part_path(c_local, &z_tag);
+            let z_meta = part_meta_path(&z_part);
+            let _ = retry_local_file_change(|| tokio::fs::remove_file(&z_meta)).await;
+            let z_removed = match retry_local_file_change(|| tokio::fs::remove_file(&z_part)).await {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            (!z_removed).then(|| z_part.display().to_string())
+        }
     }
 
     // 传输单个文件: 接入 SessionTransferHub + 统一流水线 + 断点续传 + 断线重连/切代理无缝续传闭环.
@@ -5190,7 +5483,7 @@ impl Backend {
         c_cancel: &CancellationToken,
     ) -> Result<()> {
         let (z_task_id, z_initial_total) = {
-            let l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_task = lock_unpoison(c_task);
             (l_task.task_id.clone(), l_task.total.unwrap_or(0))
         };
         let z_origin = Self::session_resume_identity(c_session, c_task);
@@ -5218,27 +5511,13 @@ impl Backend {
                 break Err(transfer::pipeline::TransferFailure::cancelled().into());
             }
             let l_before = z_resume.completed_bytes();
-            let l_progress_task = c_task.clone();
-            let l_progress_hub = c_session.transfer_hub.clone();
-            let l_progress = Arc::new(ProgressSink::new(
+            let l_progress = make_progress_sink(
                 z_initial_total,
-                Arc::new(move |update: ProgressUpdate| {
-                    let l_via_main = l_progress_hub.is_using_main_link();
-                    if let Ok(mut t) = l_progress_task.lock() {
-                        t.bytes = update.reported_bytes;
-                        t.total = Some(update.total_bytes);
-                        t.via_main_link = l_via_main;
-                        t.last_progress_at = Instant::now();
-                        if update.is_data {
-                            ensure_task_running_locked(&mut t);
-                            t.speed_bytes_per_sec = update.speed_bytes_per_sec;
-                        } else {
-                            t.speed_bytes_per_sec = 0;
-                        }
-                        t.bump();
-                    }
-                }),
-            ));
+                c_task.clone(),
+                c_session.transfer_hub.clone(),
+                false,
+                None,
+            );
             let l_res = if upload {
                 let l_req = UploadRequest::new(
                     local.clone(),
@@ -5289,37 +5568,17 @@ impl Backend {
             let Err(err) = l_res else {
                 break Ok(());
             };
-            if is_transfer_cancelled(&err) {
-                break Err(err);
-            }
-            let l_pool_retired = is_pool_retired(&err);
-            let l_retryable = is_transfer_retryable(&err) || l_pool_retired;
-            if !l_retryable {
-                break Err(err);
-            }
-            if z_resume.completed_bytes() > l_before {
-                z_failures = 0;
-            }
-            // 旧池优雅退役 (切代理/重连): 若同标签新会话已就绪则零等待切换续传, 不消耗重试额度.
-            if l_pool_retired {
-                match self.try_switch_reconnected_session(c_session, &z_origin, c_task) {
-                    Ok(true) => {
-                        mark_task(c_task, "preparing", None);
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(switch_err) => break Err(err.context(format!("{switch_err:#}"))),
-                }
-            }
-            z_failures += 1;
-            if transfer::pipeline::is_channel_limit_error(&err) && z_failures >= 2 {
-                break Err(err);
-            }
-            if z_failures > TRANSFER_RETRIES {
-                break Err(err.context(format!("自动重连 {TRANSFER_RETRIES} 次仍失败")));
-            }
             if let Err(stop_err) = self
-                .retry_wait(c_session, &z_origin, c_task, err, z_failures, c_cancel)
+                .handle_transfer_retry(
+                    c_session,
+                    &z_origin,
+                    c_task,
+                    err,
+                    z_resume.completed_bytes() > l_before,
+                    true,
+                    &mut z_failures,
+                    c_cancel,
+                )
                 .await
             {
                 break Err(stop_err);
@@ -5330,35 +5589,19 @@ impl Backend {
         if z_result
             .as_ref()
             .is_err_and(|err| !is_transfer_commit_uncertain(err))
+            && let Some(z_leftover) = self
+                .cleanup_part_target(
+                    c_session,
+                    upload,
+                    &z_task_id,
+                    &remote,
+                    &local,
+                    z_resume.has_progress(),
+                )
+                .await
         {
-            let z_tag = part_tag(&z_task_id, &remote, 0);
-            if upload {
-                if z_resume.has_progress() {
-                    let z_part_path = remote_part_path(&remote, &z_tag);
-                    let z_cleaned = self
-                        .cleanup_remote_part_best_effort(c_session, &z_part_path)
-                        .await;
-                    if !z_cleaned {
-                        let z_note = format!("临时文件创建结果未知或清理失败, 可能遗留: {z_part_path}");
-                        return z_result.map_err(|err| err.context(z_note));
-                    }
-                }
-            } else {
-                let z_part_path = local_part_path(&local, &z_tag);
-                let z_meta_path = part_meta_path(&z_part_path);
-                let _ = retry_local_file_change(|| tokio::fs::remove_file(&z_meta_path)).await;
-                let z_removed = match retry_local_file_change(|| tokio::fs::remove_file(&z_part_path)).await {
-                    Ok(()) => true,
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                };
-                if !z_removed {
-                    let z_note = format!(
-                        "临时文件创建结果未知或清理失败, 可能遗留: {}",
-                        z_part_path.display()
-                    );
-                    return z_result.map_err(|err| err.context(z_note));
-                }
-            }
+            let z_note = format!("临时文件创建结果未知或清理失败, 可能遗留: {z_leftover}");
+            return z_result.map_err(|err| err.context(z_note));
         }
         z_result
     }
@@ -5431,11 +5674,7 @@ impl Backend {
         c_overwrite: bool,
         c_cancel: &CancellationToken,
     ) -> Result<()> {
-        let z_task_id = c_task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .task_id
-            .clone();
+        let z_task_id = lock_unpoison(c_task).task_id.clone();
         let z_origin = Self::session_resume_identity(c_session, c_task);
         // 跨重连/切代理外层重试共享同一个根目录创建标记与目录续传状态:
         // - overwrite=false 时首次若目标已存在仍严格拒绝; 一旦由本任务建好根目录, 后续重试允许复用并续传子文件;
@@ -5455,52 +5694,27 @@ impl Backend {
             if c_cancel.is_cancelled() {
                 break Err(transfer::pipeline::TransferFailure::cancelled().into());
             }
-            let l_before = z_resume_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .progress_watermark();
-            let l_progress_task = c_task.clone();
-            let l_progress_hub = c_session.transfer_hub.clone();
-            let l_progress = Arc::new(ProgressSink::new(
+            let l_before = lock_unpoison(&z_resume_state).progress_watermark();
+            let l_has_data_progress = Arc::new(AtomicBool::new(false));
+            let l_progress = make_progress_sink(
                 0,
-                Arc::new(move |update: ProgressUpdate| {
-                    let l_via_main = l_progress_hub.is_using_main_link();
-                    if let Ok(mut t) = l_progress_task.lock() {
-                        t.bytes = update.reported_bytes;
-                        if update.total_bytes > 0 {
-                            t.total = Some(update.total_bytes.max(update.reported_bytes));
-                        }
-                        t.via_main_link = l_via_main;
-                        t.last_progress_at = Instant::now();
-                        if update.is_data {
-                            ensure_task_running_locked(&mut t);
-                            t.speed_bytes_per_sec = update.speed_bytes_per_sec;
-                        } else {
-                            t.speed_bytes_per_sec = 0;
-                        }
-                        t.bump();
-                    }
-                }),
-            ));
+                c_task.clone(),
+                c_session.transfer_hub.clone(),
+                true,
+                Some(l_has_data_progress.clone()),
+            );
             let l_dir_task = c_task.clone();
             let l_dir_hub = c_session.transfer_hub.clone();
             let l_on_progress: transfer::DirectoryProgressCallback =
                 Arc::new(move |snap: DirectoryProgressSnapshot| {
                     let l_via_main = l_dir_hub.is_using_main_link();
                     if let Ok(mut t) = l_dir_task.lock() {
-                        ensure_task_running_locked(&mut t);
-                        t.files_total = snap.files_total as u64;
-                        t.files_done = snap.files_done as u64;
-                        t.files_failed = snap.files_failed as u64;
-                        if !snap.current_file.is_empty() {
-                            t.current = snap.current_file;
-                        }
-                        t.bytes = snap.bytes_done;
-                        t.total = Some(snap.bytes_total.max(snap.bytes_done));
-                        t.via_main_link = l_via_main;
-                        t.speed_bytes_per_sec = snap.speed_bytes_per_sec;
-                        t.last_progress_at = Instant::now();
-                        t.bump();
+                        apply_directory_progress_snapshot(
+                            &mut t,
+                            snap,
+                            l_via_main,
+                            l_has_data_progress.load(Ordering::Acquire),
+                        );
                     }
                 });
             let mut l_opts = DirectoryTransferOptions::new(
@@ -5539,36 +5753,18 @@ impl Backend {
             match l_res {
                 Ok(l_out) => break Ok(l_out),
                 Err(err) => {
-                    if is_transfer_cancelled(&err) {
-                        break Err(err);
-                    }
-                    let l_pool_retired = is_pool_retired(&err);
-                    if !l_pool_retired && !is_transfer_retryable(&err) {
-                        break Err(err);
-                    }
-                    let l_after = z_resume_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .progress_watermark();
-                    if l_after > l_before {
-                        z_failures = 0;
-                    }
-                    if l_pool_retired {
-                        match self.try_switch_reconnected_session(c_session, &z_origin, c_task) {
-                            Ok(true) => {
-                                mark_task(c_task, "preparing", None);
-                                continue;
-                            }
-                            Ok(false) => {}
-                            Err(switch_err) => break Err(err.context(format!("{switch_err:#}"))),
-                        }
-                    }
-                    z_failures += 1;
-                    if z_failures > TRANSFER_RETRIES {
-                        break Err(err.context(format!("自动重连 {TRANSFER_RETRIES} 次仍失败")));
-                    }
+                    let l_after = lock_unpoison(&z_resume_state).progress_watermark();
                     if let Err(stop_err) = self
-                        .retry_wait(c_session, &z_origin, c_task, err, z_failures, c_cancel)
+                        .handle_transfer_retry(
+                            c_session,
+                            &z_origin,
+                            c_task,
+                            err,
+                            l_after > l_before,
+                            false,
+                            &mut z_failures,
+                            c_cancel,
+                        )
                         .await
                     {
                         break Err(stop_err);
@@ -5585,9 +5781,7 @@ impl Backend {
                     return Err(err);
                 }
                 let z_pending_parts: Vec<(String, PathBuf, bool)> = {
-                    let mut l_state = z_resume_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut l_state = lock_unpoison(&z_resume_state);
                     l_state
                         .take_pending_part_files()
                         .into_iter()
@@ -5602,25 +5796,18 @@ impl Backend {
                 };
                 let mut z_leftovers = Vec::new();
                 for (l_remote, l_local, l_has_progress) in z_pending_parts {
-                    let l_tag = part_tag(&z_task_id, &l_remote, 0);
-                    if c_upload {
-                        if l_has_progress {
-                            let l_part = remote_part_path(&l_remote, &l_tag);
-                            if !self.cleanup_remote_part_best_effort(c_session, &l_part).await {
-                                z_leftovers.push(l_part);
-                            }
-                        }
-                    } else {
-                        let l_part = local_part_path(&l_local, &l_tag);
-                        let l_meta = part_meta_path(&l_part);
-                        let _ = retry_local_file_change(|| tokio::fs::remove_file(&l_meta)).await;
-                        let l_removed = match retry_local_file_change(|| tokio::fs::remove_file(&l_part)).await {
-                            Ok(()) => true,
-                            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                        };
-                        if !l_removed {
-                            z_leftovers.push(l_part.display().to_string());
-                        }
+                    if let Some(l_leftover) = self
+                        .cleanup_part_target(
+                            c_session,
+                            c_upload,
+                            &z_task_id,
+                            &l_remote,
+                            &l_local,
+                            l_has_progress,
+                        )
+                        .await
+                    {
+                        z_leftovers.push(l_leftover);
                     }
                 }
                 if let Some(l_first) = z_leftovers.first() {
@@ -5640,7 +5827,7 @@ impl Backend {
 
         let z_notes = z_outcome.format_notes();
         {
-            let mut l_task = c_task.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_task = lock_unpoison(c_task);
             l_task.files_total = z_outcome.files_total as u64;
             l_task.files_done = z_outcome.files_completed as u64;
             l_task.files_failed = z_outcome.files_failed as u64;
@@ -5680,7 +5867,7 @@ impl Backend {
     fn warm_transfer(self: &Arc<Self>, c_args: &Value, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
         let z_session = self.session_args(c_args, c_actor)?;
-        if z_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() != "connected" {
+        if lock_unpoison(&z_session.status).as_str() != "connected" {
             return Ok(json!({}));
         }
         let z_hub = z_session.transfer_hub.clone();
@@ -5696,21 +5883,9 @@ impl Backend {
         c_session: &Arc<LiveSession>,
         c_handle: &Arc<client::Handle<SshHandler>>,
     ) {
-        let z_auth = c_session
-            .transfer_auth
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let z_proxy = c_session
-            .proxy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .map(|p| (*p).clone());
-        let z_fp = c_session
-            .host_fingerprint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let z_auth = lock_unpoison(&c_session.transfer_auth).clone();
+        let z_proxy = lock_unpoison(&c_session.proxy).clone().map(|p| (*p).clone());
+        let z_fp = lock_unpoison(&c_session.host_fingerprint)
             .clone()
             .unwrap_or_default();
 
@@ -5767,10 +5942,7 @@ impl Backend {
         c_handle: &Arc<client::Handle<SshHandler>>,
     ) -> Result<BrowseClient> {
         {
-            let mut l_slot = c_session
-                .browse_sftp
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut l_slot = lock_unpoison(&c_session.browse_sftp);
             if let Some(l_sftp) = l_slot.as_ref() {
                 if !l_sftp.is_closed() && !c_handle.is_closed() {
                     return Ok(BrowseClient::CachedPrimary(l_sftp.clone()));
@@ -5782,10 +5954,7 @@ impl Backend {
         }
         match open_sftp_channel_v3_arc(c_handle.clone(), Duration::from_secs(20)).await {
             Ok(l_sftp) => {
-                *c_session
-                    .browse_sftp
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(l_sftp.clone());
+                *lock_unpoison(&c_session.browse_sftp) = Some(l_sftp.clone());
                 Ok(BrowseClient::CachedPrimary(l_sftp))
             }
             Err(primary_err) => {
@@ -5829,7 +5998,7 @@ impl Backend {
         let z_name = c_args.get("name").and_then(Value::as_str).unwrap_or("AI 客户端");
         ensure!(z_id.len() <= 64, "客户端标识过长");
         let z_changed = {
-            let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut z_state = lock_unpoison(&self.state);
             let l_before = z_state.mcp_clients.len();
             // 不再请求的客户端顺带清理, 防止异常客户端堆积.
             z_state.mcp_clients.retain(|_, c| c.1.elapsed() < Duration::from_secs(60));
@@ -5847,7 +6016,7 @@ impl Backend {
         self.mcp_client_expire_mono
             .store(mono_ms().saturating_add(15_500), Ordering::Release);
         if z_changed {
-            self.bump_state();
+            self.bump_mcp_status();
         }
         Ok(json!({"ok":true}))
     }
@@ -5855,8 +6024,8 @@ impl Backend {
     // 侧栏记录: 对象 ("[分组] 服务器", 没有服务器时给简短说明) 与点击后浮层显示的执行内容 (输入、命令、路径或任务).
     fn mcp_activity_detail(&self, c_method: &str, c_args: &Value) -> (String, String) {
         let z_task = c_args.get("task_id").and_then(Value::as_str).and_then(|c| {
-            let l_task = self.state.lock().ok()?.tasks.get(c).cloned()?;
-            let l_task = l_task.lock().ok()?;
+            let l_handle = self.state.lock().ok()?.tasks.get(c).cloned()?;
+            let l_task = l_handle.task.lock().ok()?;
             Some((l_task.connection.id.clone(), l_task.label.clone()))
         });
         let z_connection = c_args
@@ -5904,31 +6073,44 @@ impl Backend {
         self.store.directory()
     }
 
-    // 按设置启动、换端口或关闭 MCP 服务, 返回网址或未运行的原因. 先等旧监听任务结束 (端口释放) 再绑定新端口.
-    pub async fn apply_mcp(self: &Arc<Self>) -> std::result::Result<String, String> {
-        let mut z_http = self.mcp_http.lock().await;
-        if let Some(l_task) = z_http.0.take() {
+    async fn stop_mcp_locked(
+        &self,
+        c_http: &mut (
+            Option<tokio::task::JoinHandle<()>>,
+            std::result::Result<String, String>,
+        ),
+        c_mark_stopped: bool,
+    ) {
+        if let Some(l_task) = c_http.0.take() {
             l_task.abort();
             let _ = l_task.await;
         }
         crate::mcp::reset_diagnostics();
         if let Ok(mut l_state) = self.state.lock() {
+            if c_mark_stopped {
+                l_state.mcp_running = false;
+            }
             l_state.mcp_clients.clear();
         }
-        let z_result = match self.store.settings() {
-            Err(err) => Err(format!("{err:#}")),
-            Ok(l_settings) if !l_settings.mcp_enabled => {
-                self.cancel_all_mcp_tasks();
-                crate::mcp::clear_persisted_sessions(self.data_dir());
-                Err("MCP 服务已关闭".into())
-            }
-            Ok(l_settings) => match crate::mcp::start_http(self.clone(), l_settings.mcp_port).await {
+    }
+
+    // 按设置启动、换端口或关闭 MCP 服务, 返回网址或未运行的原因. 先等旧监听任务结束 (端口释放) 再绑定新端口.
+    pub async fn apply_mcp(self: &Arc<Self>) -> std::result::Result<String, String> {
+        let mut z_http = self.mcp_http.lock().await;
+        self.stop_mcp_locked(&mut z_http, false).await;
+        let z_settings = self.store.settings_raw();
+        let z_result = if !z_settings.mcp_enabled {
+            self.cancel_all_mcp_tasks();
+            crate::mcp::clear_persisted_sessions(self.data_dir());
+            Err("MCP 服务已关闭".into())
+        } else {
+            match crate::mcp::start_http(self.clone(), z_settings.mcp_port).await {
                 Ok((l_url, l_task)) => {
                     z_http.0 = Some(l_task);
                     Ok(l_url)
                 }
                 Err(err) => Err(format!("{err:#}")),
-            },
+            }
         };
         self.set_mcp_running(z_result.is_ok());
         z_http.1 = z_result.clone();
@@ -5938,16 +6120,8 @@ impl Backend {
     // 进程退出前立即停止 MCP 监听并释放端口, 保留持久化会话供下次启动无缝续接.
     pub async fn stop_mcp(&self) {
         let mut z_http = self.mcp_http.lock().await;
-        if let Some(l_task) = z_http.0.take() {
-            l_task.abort();
-            let _ = l_task.await;
-        }
-        crate::mcp::reset_diagnostics();
-        if let Ok(mut l_state) = self.state.lock() {
-            l_state.mcp_running = false;
-            l_state.mcp_clients.clear();
-        }
-        self.bump_state();
+        self.stop_mcp_locked(&mut z_http, true).await;
+        self.bump_mcp_status();
         z_http.1 = Err("MCP 服务已关闭".into());
     }
 
@@ -5966,22 +6140,83 @@ impl Backend {
         if let Ok(mut z_state) = self.state.lock() {
             z_state.mcp_running = c_running;
         }
-        self.bump_state();
+        self.bump_mcp_status();
     }
 
-    fn state_json(&self, c_actor: Actor) -> Result<Value> {
-        let z_connections = self.store.list();
-        let z_settings = self.store.settings()?;
-        let (z_commands, z_command_groups, z_commands_error, z_proxies) = if c_actor == Actor::User {
-            let (l_commands, l_groups, l_error) = match self
-                .commands
-                .list()
-                .and_then(|c| self.commands.groups().map(|l_groups| (c, l_groups)))
-            {
-                Ok((l_commands, l_groups)) => (l_commands, l_groups, String::new()),
-                Err(err) => (Vec::new(), Vec::new(), err.to_string()),
-            };
-            // 代理列表给界面选择用, 不含密码; 磁盘读取在获取全局状态锁前完成, 避免阻塞终端刷新.
+    // 按分区修订号增量构建桌面界面状态快照: 仅重建变化的分区, 未变分区直接共享 Arc 缓存, 消除 500ms/1s 轮询冗余序列化.
+    pub fn state_snapshot(&self) -> Result<UserStateSnapshot> {
+        self.refresh_time_revisions();
+        let z_rev = self.state_rev.load(Ordering::Acquire);
+        let z_conn_rev = self.store.connections_revision();
+        let z_proxy_rev = self.store.proxies_revision();
+        let z_set_rev = self.store.settings_revision();
+        let z_cmd_rev = self.commands.revision();
+        let z_sess_rev = self.sessions_rev.load(Ordering::Acquire);
+        let z_tasks_rev = self.tasks_rev.load(Ordering::Acquire);
+        let z_mcp_rev = self.mcp_status_rev.load(Ordering::Acquire);
+
+        let (
+            z_need_conn,
+            z_need_proxy,
+            z_need_set,
+            z_need_cmd,
+            z_need_sess,
+            z_need_tasks,
+            z_need_mcp,
+            mut z_conn_list,
+        ) = {
+            let l_cache = lock_unpoison(&self.state_cache);
+            let l_conn = z_conn_rev > l_cache.connections_rev;
+            let l_proxy = z_proxy_rev > l_cache.proxies_rev;
+            let l_set = z_set_rev > l_cache.settings_key.0 || z_conn_rev > l_cache.settings_key.1;
+            let l_cmd = !l_cache.commands_loaded || z_cmd_rev > l_cache.commands_rev;
+            let l_sess = z_sess_rev > l_cache.sessions_key.0 || z_conn_rev > l_cache.sessions_key.1;
+            let l_tasks = z_tasks_rev > l_cache.tasks_rev;
+            let l_mcp = z_mcp_rev > l_cache.mcp_status_rev;
+            if !(l_conn || l_proxy || l_set || l_cmd || l_sess || l_tasks || l_mcp) {
+                return Ok(UserStateSnapshot {
+                    rev: z_rev,
+                    connections_rev: l_cache.connections_rev,
+                    proxies_rev: l_cache.proxies_rev,
+                    settings_rev: l_cache.settings_out_rev,
+                    commands_rev: l_cache.commands_out_rev,
+                    sessions_rev: l_cache.sessions_out_rev,
+                    tasks_rev: l_cache.tasks_rev,
+                    mcp_status_rev: l_cache.mcp_status_rev,
+                    connections: l_cache.connections_json.clone(),
+                    proxies: l_cache.proxies_json.clone(),
+                    settings: l_cache.settings_json.clone(),
+                    quick_commands: l_cache.quick_commands_json.clone(),
+                    command_groups: l_cache.command_groups_json.clone(),
+                    quick_commands_error: l_cache.quick_commands_error.clone(),
+                    sessions: l_cache.sessions_json.clone(),
+                    active_session_id: l_cache.active_session_id.clone(),
+                    tasks: l_cache.tasks_json.clone(),
+                    mcp_status: l_cache.mcp_status_json.clone(),
+                });
+            }
+            (
+                l_conn,
+                l_proxy,
+                l_set,
+                l_cmd,
+                l_sess,
+                l_tasks,
+                l_mcp,
+                l_cache.connections_list.clone(),
+            )
+        };
+
+        let z_new_conn = if z_need_conn {
+            let l_list = Arc::new(self.store.list());
+            let l_json = Arc::new(serde_json::to_value(&*l_list)?);
+            z_conn_list = l_list.clone();
+            Some((l_list, l_json))
+        } else {
+            None
+        };
+
+        let z_new_proxy = if z_need_proxy {
             let l_proxies = self
                 .store
                 .proxies()
@@ -5994,186 +6229,282 @@ impl Backend {
                     })
                 })
                 .collect::<Vec<_>>();
-            (l_commands, l_groups, l_error, l_proxies)
+            Some(Arc::new(Value::Array(l_proxies)))
         } else {
-            (Vec::new(), Vec::new(), String::new(), Vec::new())
+            None
         };
-        // 仅在全局状态锁内克隆轻量索引与 Arc 句柄, 将全部 JSON 序列化、监控快照与任务排序移出锁外, 消除 500ms 轮询拖慢终端交互.
-        let (z_tabs, z_session_map, z_task_arcs, z_active_raw, z_mcp_snapshot) = {
-            let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let l_tabs = z_state.tabs.clone();
-            let l_sessions = z_state.sessions.clone();
-            let l_tasks: Vec<Arc<Mutex<Task>>> = z_state.tasks.values().cloned().collect();
-            let l_active = z_state.active_session_id.clone();
-            let l_mcp = (c_actor == Actor::User).then(|| {
+
+        let z_new_set = if z_need_set {
+            Some(Arc::new(serde_json::to_value(self.store.settings()?)?))
+        } else {
+            None
+        };
+
+        let z_new_cmd: Option<(bool, Arc<Value>, Arc<Value>, Arc<str>)> = if z_need_cmd {
+            Some(match self.commands.snapshot() {
+                Ok((l_commands, l_groups)) => (
+                    true,
+                    Arc::new(serde_json::to_value(l_commands)?),
+                    Arc::new(serde_json::to_value(l_groups)?),
+                    Arc::<str>::from(""),
+                ),
+                Err(err) => (
+                    false,
+                    Arc::new(Value::Array(Vec::new())),
+                    Arc::new(Value::Array(Vec::new())),
+                    Arc::<str>::from(err.to_string()),
+                ),
+            })
+        } else {
+            None
+        };
+
+        let (z_sess_state, z_task_handles, z_mcp_snapshot) = if z_need_sess || z_need_tasks || z_need_mcp {
+            let l_state = lock_unpoison(&self.state);
+            let l_sess = z_need_sess.then(|| {
                 (
-                    z_state.mcp_running,
-                    z_state
+                    l_state.tabs.clone(),
+                    l_state.sessions.clone(),
+                    l_state.active_session_id.clone(),
+                )
+            });
+            let l_tasks = z_need_tasks.then(|| {
+                l_state
+                    .tasks
+                    .values()
+                    .cloned()
+                    .collect::<Vec<Arc<TaskHandle>>>()
+            });
+            let l_mcp = z_need_mcp.then(|| {
+                (
+                    l_state.mcp_running,
+                    l_state
                         .mcp_clients
                         .values()
                         .filter(|c| c.1.elapsed() < Duration::from_secs(15))
                         .map(|c| c.0.clone())
                         .collect::<Vec<_>>(),
-                    z_state.mcp_activity.iter().cloned().collect::<Vec<_>>(),
+                    l_state.mcp_activity.iter().cloned().collect::<Vec<_>>(),
                 )
             });
-            (l_tabs, l_sessions, l_tasks, l_active, l_mcp)
+            (l_sess, l_tasks, l_mcp)
+        } else {
+            (None, None, None)
         };
-        let z_conn_map: HashMap<&str, &Connection> = z_connections.iter().map(|c| (c.id.as_str(), c)).collect();
-        let mut sessions = Vec::with_capacity(z_tabs.len());
-        for z_tab in &z_tabs {
-            let Some(session) = z_session_map.get(&z_tab.id) else {
-                let z_conn = z_tab
-                    .connection_id
-                    .as_deref()
-                    .and_then(|c| z_conn_map.get(c).copied());
-                let z_empty = z_conn.is_none();
-                // 已断开只剩标签的会话: MCP 也能看到已授权连接的标签, 才能用 reconnect 在原标签重连.
-                if c_actor == Actor::User || z_conn.is_some_and(|c| c.mcp_allowed) {
-                    sessions.push(json!({"session_id":z_tab.id,"connection_id":z_conn.map(|c|c.id.as_str()),"name":z_conn.map(|c|c.name.as_str()).unwrap_or("快速连接"),"host":z_conn.map(|c|c.host.as_str()).unwrap_or(""),"group":z_conn.map(|c|c.group.as_str()).unwrap_or(""),"status":if z_empty{"empty"}else{"disconnected"},"empty":z_empty}));
-                }
-                continue;
-            };
-            let z_allowed = z_conn_map
-                .get(session.connection.id.as_str())
-                .is_some_and(|c| mcp_permits(c, &session.connection));
-            if c_actor == Actor::Mcp && !z_allowed {
-                continue;
-            }
-            let trust = session.trust.lock().ok().and_then(|p| {
-                p.as_ref()
-                    .map(|t| json!({"fingerprint":t.fingerprint,"changed":t.changed}))
-            });
-            // 提示与请求标识在同一把锁内一起取, 保证属于同一轮.
-            let (auth_id, prompts) = session
-                .auth_answers
-                .lock()
-                .ok()
-                .and_then(|c| c.as_ref().map(|c| (Some(c.0.clone()), c.1.clone())))
-                .unwrap_or_default();
-            let monitor = session
-                .monitor
-                .lock()
-                .ok()
-                .and_then(|m| {
-                    m.as_ref().and_then(|m| {
-                        // MCP 仅返回轻量标量监控摘要, 剔除 32x240 历史数组与 128 条进程详情, 避免每次 state 撑爆上下文.
-                        if c_actor == Actor::Mcp {
-                            Some(mcp_monitor_summary(m))
-                        } else {
-                            serde_json::to_value(m).ok()
-                        }
-                    })
-                });
-            let z_owner = session
-                .lease
-                .lock()
-                .ok()
-                .and_then(|l| l.as_ref().map(|l| l.until > Instant::now()))
-                .unwrap_or(false)
-                && z_allowed;
-            let z_latency = session.latency_ms.load(Ordering::Relaxed);
-            let z_group = z_conn_map
-                .get(session.connection.id.as_str())
-                .map(|c| c.group.as_str())
-                .unwrap_or(session.connection.group.as_str());
-            let z_disconnect_detail = (c_actor == Actor::User).then(|| session.main_link.detail()).flatten();
-            let z_reconnect = session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let z_cwd = session.cwd.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"host":session.connection.host,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail,"reconnecting":z_reconnect.active,"reconnect_attempt":z_reconnect.attempt,"reconnect_max":z_reconnect.max_attempts,"reconnect_next_ms":z_reconnect.next_retry_at_ms,"cwd":z_cwd}));
-        }
-        let mut tasks: Vec<(Instant, Value)> = z_task_arcs
-            .iter()
-            .filter_map(|t| {
-                t.lock().ok().and_then(|t| {
-                    if c_actor == Actor::User
-                        || z_conn_map
-                            .get(t.connection.id.as_str())
-                            .is_some_and(|c| mcp_permits(c, &t.connection))
-                    {
-                        let mut l_summary = task_summary(&t);
-                        // 命令最长 16 KiB, 200 条历史会超过 MCP 结果上限而让 state 整体失败; MCP 只给摘要, 完整内容用 get_task.
-                        if c_actor == Actor::Mcp && t.label.len() > 256 {
-                            l_summary["label"] = json!(format!("{}…", &t.label[..t.label.floor_char_boundary(256)]));
-                        }
-                        Some((t.created_at, l_summary))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect();
-        tasks.sort_by(|a, b| b.0.cmp(&a.0));
-        let z_tasks_total = tasks.len();
-        let mut tasks: Vec<Value> = tasks.into_iter().map(|(_, task)| task).collect();
-        // MAX_TASKS 可达 2500 (单批 2000 项), MCP 单次响应上限 1 MiB / 2 MiB: 优先保留进行中与最近任务, 防止 state 永久超限.
-        const MCP_MAX_STATE_TASKS: usize = 200;
-        let z_tasks_truncated = c_actor == Actor::Mcp && tasks.len() > MCP_MAX_STATE_TASKS;
-        if z_tasks_truncated {
-            let mut l_active = Vec::new();
-            let mut l_done = Vec::new();
-            for l_task in tasks {
-                if matches!(l_task.get("status").and_then(Value::as_str), Some("queued" | "preparing" | "running" | "retrying" | "cancelling")) {
-                    l_active.push(l_task);
-                } else {
-                    l_done.push(l_task);
-                }
-            }
-            l_active.truncate(MCP_MAX_STATE_TASKS);
-            let l_rest = MCP_MAX_STATE_TASKS.saturating_sub(l_active.len());
-            l_active.extend(l_done.into_iter().take(l_rest));
-            tasks = l_active;
-        }
-        // 当前标签已断开 (只剩标签) 时按标签记录的连接判断授权, 与上面 sessions 列出的离线标签一致.
-        let active = z_active_raw.filter(|id| {
-            c_actor == Actor::User
-                || match z_session_map.get(id.as_str()) {
-                    Some(l_session) => z_conn_map
-                        .get(l_session.connection.id.as_str())
-                        .is_some_and(|c| mcp_permits(c, &l_session.connection)),
-                    None => z_tabs
-                        .iter()
-                        .find(|c| c.id == *id)
-                        .and_then(|c| c.connection_id.as_deref())
-                        .and_then(|l_id| z_conn_map.get(l_id).copied())
-                        .is_some_and(|c| c.mcp_allowed),
-                }
+
+        let z_new_sess = z_sess_state.map(|(l_tabs, l_sessions, l_active)| {
+            let l_conn_map: HashMap<&str, &Connection> =
+                z_conn_list.iter().map(|c| (c.id.as_str(), c)).collect();
+            let l_json = Arc::new(build_sessions_json(&l_tabs, &l_sessions, &l_conn_map, Actor::User));
+            (l_json, l_active)
         });
-        let z_mcp_status = z_mcp_snapshot.map(|(l_running, l_clients, l_activity)| {
-            json!({
+
+        let z_new_tasks = z_task_handles.map(|mut l_handles| {
+            l_handles.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            let l_vals: Vec<Arc<Value>> = l_handles
+                .iter()
+                .filter_map(|h| h.summary_arc())
+                .collect();
+            Arc::new(l_vals)
+        });
+
+        let z_new_mcp = z_mcp_snapshot.map(|(l_running, l_clients, l_activity)| {
+            Arc::new(json!({
                 "running": l_running,
                 "clients": l_clients,
                 "activity": l_activity.iter().map(|(c_method,c_client,c_detail,c_ok,c_at,c_info,c_error)| json!({"method":c_method,"client":c_client,"detail":c_detail,"ok":c_ok,"at_ms":c_at,"info":c_info,"error":c_error})).collect::<Vec<_>>()
-            })
+            }))
         });
-        let z_connections: Vec<_> = if c_actor == Actor::User {
-            z_connections
-        } else {
-            z_connections
-                .into_iter()
-                .filter(|c| c.mcp_allowed)
-                .collect()
-        };
-        if c_actor == Actor::Mcp {
-            // MCP 只需连接、会话和任务; 设置与常用命令属于界面数据.
-            let mut z_result = json!({"connections":z_connections,"sessions":sessions,"tasks":tasks,"active_session_id":active});
-            if z_tasks_truncated {
-                z_result["tasks_truncated"] = json!(true);
-                z_result["tasks_total"] = json!(z_tasks_total);
-            }
-            // 未授权的连接对 AI 完全不可见, 列表为空时说明原因, 避免 AI 误判为通信或同步故障.
-            if z_connections.is_empty() {
-                z_result["hint"] = json!("用户尚未授权任何连接给 MCP. 请用户在 HiPShell 连接编辑中勾选“允许 MCP 使用此连接”后再调用 state.");
-            }
-            return Ok(z_result);
+
+        let mut z_cache = lock_unpoison(&self.state_cache);
+        if let Some((l_list, l_json)) = z_new_conn
+            && z_conn_rev > z_cache.connections_rev
+        {
+            z_cache.connections_rev = z_conn_rev;
+            z_cache.connections_list = l_list;
+            z_cache.connections_json = l_json;
         }
-        let mut z_result = json!({
-            "connections":z_connections,"sessions":sessions,"tasks":tasks,"active_session_id":active,
-            "quick_commands":z_commands,"quick_commands_error":z_commands_error,"settings":z_settings,
-            "proxies":z_proxies,"command_groups":z_command_groups
+        if let Some(l_json) = z_new_proxy
+            && z_proxy_rev > z_cache.proxies_rev
+        {
+            z_cache.proxies_rev = z_proxy_rev;
+            z_cache.proxies_json = l_json;
+        }
+        if let Some(l_json) = z_new_set
+            && z_set_rev >= z_cache.settings_key.0
+            && z_conn_rev >= z_cache.settings_key.1
+            && (z_set_rev > z_cache.settings_key.0 || z_conn_rev > z_cache.settings_key.1)
+        {
+            z_cache.settings_key = (z_set_rev, z_conn_rev);
+            z_cache.settings_out_rev = z_cache.settings_out_rev.wrapping_add(1);
+            z_cache.settings_json = l_json;
+        }
+        if let Some((l_loaded, l_cmds, l_groups, l_err)) = z_new_cmd
+            && (!z_cache.commands_loaded || z_cmd_rev > z_cache.commands_rev)
+        {
+            let l_changed = z_cache.commands_out_rev == 0
+                || l_loaded != z_cache.commands_loaded
+                || z_cmd_rev > z_cache.commands_rev
+                || &*z_cache.quick_commands_error != &*l_err;
+            z_cache.commands_rev = z_cmd_rev;
+            z_cache.commands_loaded = l_loaded;
+            z_cache.quick_commands_json = l_cmds;
+            z_cache.command_groups_json = l_groups;
+            z_cache.quick_commands_error = l_err;
+            if l_changed {
+                z_cache.commands_out_rev = z_cache.commands_out_rev.wrapping_add(1);
+            }
+        }
+        if let Some((l_json, l_active)) = z_new_sess
+            && z_sess_rev >= z_cache.sessions_key.0
+            && z_conn_rev >= z_cache.sessions_key.1
+            && (z_sess_rev > z_cache.sessions_key.0 || z_conn_rev > z_cache.sessions_key.1)
+        {
+            z_cache.sessions_key = (z_sess_rev, z_conn_rev);
+            z_cache.sessions_out_rev = z_cache.sessions_out_rev.wrapping_add(1);
+            z_cache.sessions_json = l_json;
+            z_cache.active_session_id = l_active;
+        }
+        if let Some(l_tasks) = z_new_tasks
+            && z_tasks_rev > z_cache.tasks_rev
+        {
+            z_cache.tasks_rev = z_tasks_rev;
+            z_cache.tasks_json = l_tasks;
+        }
+        if let Some(l_mcp) = z_new_mcp
+            && z_mcp_rev > z_cache.mcp_status_rev
+        {
+            z_cache.mcp_status_rev = z_mcp_rev;
+            z_cache.mcp_status_json = l_mcp;
+        }
+
+        Ok(UserStateSnapshot {
+            rev: z_rev,
+            connections_rev: z_cache.connections_rev,
+            proxies_rev: z_cache.proxies_rev,
+            settings_rev: z_cache.settings_out_rev,
+            commands_rev: z_cache.commands_out_rev,
+            sessions_rev: z_cache.sessions_out_rev,
+            tasks_rev: z_cache.tasks_rev,
+            mcp_status_rev: z_cache.mcp_status_rev,
+            connections: z_cache.connections_json.clone(),
+            proxies: z_cache.proxies_json.clone(),
+            settings: z_cache.settings_json.clone(),
+            quick_commands: z_cache.quick_commands_json.clone(),
+            command_groups: z_cache.command_groups_json.clone(),
+            quick_commands_error: z_cache.quick_commands_error.clone(),
+            sessions: z_cache.sessions_json.clone(),
+            active_session_id: z_cache.active_session_id.clone(),
+            tasks: z_cache.tasks_json.clone(),
+            mcp_status: z_cache.mcp_status_json.clone(),
+        })
+    }
+
+    fn state_json(&self, c_actor: Actor) -> Result<Value> {
+        if c_actor == Actor::User {
+            let z_snap = self.state_snapshot()?;
+            let z_tasks: Vec<Value> = z_snap.tasks.iter().map(|c| (**c).clone()).collect();
+            return Ok(json!({
+                "connections": (*z_snap.connections).clone(),
+                "sessions": (*z_snap.sessions).clone(),
+                "tasks": z_tasks,
+                "active_session_id": z_snap.active_session_id,
+                "quick_commands": (*z_snap.quick_commands).clone(),
+                "quick_commands_error": &*z_snap.quick_commands_error,
+                "settings": (*z_snap.settings).clone(),
+                "proxies": (*z_snap.proxies).clone(),
+                "command_groups": (*z_snap.command_groups).clone(),
+                "mcp_status": (*z_snap.mcp_status).clone(),
+            }));
+        }
+        let z_connections = self.store.list();
+        // 仅在全局状态锁内克隆轻量索引与 Arc 句柄, 将全部 JSON 序列化、监控快照与任务排序移出锁外.
+        let (z_tabs, z_session_map, mut z_task_handles, z_active_raw) = {
+            let z_state = lock_unpoison(&self.state);
+            (
+                z_state.tabs.clone(),
+                z_state.sessions.clone(),
+                z_state.tasks.values().cloned().collect::<Vec<Arc<TaskHandle>>>(),
+                z_state.active_session_id.clone(),
+            )
+        };
+        let z_conn_map: HashMap<&str, &Connection> = z_connections.iter().map(|c| (c.id.as_str(), c)).collect();
+        let sessions = build_sessions_json(&z_tabs, &z_session_map, &z_conn_map, Actor::Mcp);
+        // 先按无锁时间戳倒序排序并筛选前 200 条再序列化, 2500 条历史任务时跳过多达 2300 次无效 JSON 构造.
+        z_task_handles.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        const MCP_MAX_STATE_TASKS: usize = 200;
+        let mut z_tasks_total = 0usize;
+        let mut z_active_tasks: Vec<(usize, Value)> = Vec::new();
+        let mut z_done_tasks: Vec<(usize, Value)> = Vec::new();
+        for (l_idx, l_handle) in z_task_handles.iter().enumerate() {
+            let Ok(l_task) = l_handle.task.lock() else { continue };
+            if !z_conn_map
+                .get(l_task.connection.id.as_str())
+                .is_some_and(|c| mcp_permits(c, &l_task.connection))
+            {
+                continue;
+            }
+            z_tasks_total += 1;
+            let l_is_active = l_task.is_active();
+            let l_need_serialize = if l_is_active {
+                z_active_tasks.len() < MCP_MAX_STATE_TASKS
+            } else {
+                z_active_tasks.len() + z_done_tasks.len() < MCP_MAX_STATE_TASKS
+            };
+            if !l_need_serialize {
+                continue;
+            }
+            let mut l_summary = task_summary(&l_task);
+            // 命令最长 16 KiB, 200 条历史会超过 MCP 结果上限而让 state 整体失败; MCP 只给摘要, 完整内容用 get_task.
+            if l_task.label.len() > 256 {
+                l_summary["label"] = json!(format!("{}…", &l_task.label[..l_task.label.floor_char_boundary(256)]));
+            }
+            if l_is_active {
+                z_active_tasks.push((l_idx, l_summary));
+            } else {
+                z_done_tasks.push((l_idx, l_summary));
+            }
+        }
+        let z_tasks_truncated = z_tasks_total > MCP_MAX_STATE_TASKS;
+        let tasks: Vec<Value> = if z_tasks_truncated {
+            let l_rest = MCP_MAX_STATE_TASKS.saturating_sub(z_active_tasks.len());
+            z_active_tasks
+                .into_iter()
+                .chain(z_done_tasks.into_iter().take(l_rest))
+                .map(|(_, v)| v)
+                .collect()
+        } else {
+            z_active_tasks.extend(z_done_tasks);
+            z_active_tasks.sort_by_key(|(idx, _)| *idx);
+            z_active_tasks.into_iter().map(|(_, v)| v).collect()
+        };
+        // 当前标签已断开 (只剩标签) 时按标签记录的连接判断授权, 与上面 sessions 列出的离线标签一致.
+        let active = z_active_raw.filter(|id| {
+            match z_session_map.get(id.as_str()) {
+                Some(l_session) => z_conn_map
+                    .get(l_session.connection.id.as_str())
+                    .is_some_and(|c| mcp_permits(c, &l_session.connection)),
+                None => z_tabs
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .and_then(|c| c.connection_id.as_deref())
+                    .and_then(|l_id| z_conn_map.get(l_id).copied())
+                    .is_some_and(|c| c.mcp_allowed),
+            }
         });
-        if let Some(l_mcp_status) = z_mcp_status {
-            z_result["mcp_status"] = l_mcp_status;
+        let z_connections: Vec<_> = z_connections
+            .into_iter()
+            .filter(|c| c.mcp_allowed)
+            .collect();
+        // MCP 只需连接、会话和任务; 设置与常用命令属于界面数据.
+        let mut z_result = json!({"connections":z_connections,"sessions":sessions,"tasks":tasks,"active_session_id":active});
+        if z_tasks_truncated {
+            z_result["tasks_truncated"] = json!(true);
+            z_result["tasks_total"] = json!(z_tasks_total);
+        }
+        // 未授权的连接对 AI 完全不可见, 列表为空时说明原因, 避免 AI 误判为通信或同步故障.
+        if z_connections.is_empty() {
+            z_result["hint"] = json!("用户尚未授权任何连接给 MCP. 请用户在 HiPShell 连接编辑中勾选“允许 MCP 使用此连接”后再调用 state.");
         }
         Ok(z_result)
     }
@@ -6188,7 +6519,7 @@ impl Backend {
         Ok(z_session)
     }
     fn session(&self, c_id: &str, c_actor: Actor) -> Result<Arc<LiveSession>> {
-        let z_session = self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let z_session = lock_unpoison(&self.state)
             .sessions
             .get(c_id)
             .cloned()
@@ -6201,15 +6532,207 @@ impl Backend {
     fn mcp_permitted(&self, c_opened: &Connection) -> bool {
         self.store.get(&c_opened.id).is_ok_and(|c| mcp_permits(&c, c_opened))
     }
-    fn task(&self, c_id: &str, c_actor: Actor) -> Result<Arc<Mutex<Task>>> {
-        let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let z_task = z_state.tasks.get(c_id).cloned().context("任务不存在")?;
+    fn task_handle(&self, c_id: &str, c_actor: Actor) -> Result<Arc<TaskHandle>> {
+        let z_handle = {
+            let l_state = lock_unpoison(&self.state);
+            l_state.tasks.get(c_id).cloned().context("任务不存在")?
+        };
         if c_actor == Actor::Mcp {
-            let task = z_task.lock().unwrap_or_else(PoisonError::into_inner);
-            ensure!(self.mcp_permitted(&task.connection), "此连接未授权 MCP");
+            let l_conn = lock_unpoison(&z_handle.task).connection.clone();
+            ensure!(self.mcp_permitted(&l_conn), "此连接未授权 MCP");
         }
-        Ok(z_task)
+        Ok(z_handle)
     }
+    fn task(&self, c_id: &str, c_actor: Actor) -> Result<Arc<Mutex<Task>>> {
+        Ok(self.task_handle(c_id, c_actor)?.task.clone())
+    }
+}
+
+fn build_sessions_json(
+    c_tabs: &[ConnectionTab],
+    c_session_map: &HashMap<String, Arc<LiveSession>>,
+    c_conn_map: &HashMap<&str, &Connection>,
+    c_actor: Actor,
+) -> Value {
+    let mut z_sessions = Vec::with_capacity(c_tabs.len());
+    for z_tab in c_tabs {
+        let Some(session) = c_session_map.get(&z_tab.id) else {
+            let z_conn = z_tab
+                .connection_id
+                .as_deref()
+                .and_then(|c| c_conn_map.get(c).copied());
+            let z_empty = z_conn.is_none();
+            // 已断开只剩标签的会话: MCP 也能看到已授权连接的标签, 才能用 reconnect 在原标签重连.
+            if c_actor == Actor::User || z_conn.is_some_and(|c| c.mcp_allowed) {
+                z_sessions.push(json!({"session_id":z_tab.id,"connection_id":z_conn.map(|c|c.id.as_str()),"name":z_conn.map(|c|c.name.as_str()).unwrap_or("快速连接"),"host":z_conn.map(|c|c.host.as_str()).unwrap_or(""),"group":z_conn.map(|c|c.group.as_str()).unwrap_or(""),"status":if z_empty{"empty"}else{"disconnected"},"empty":z_empty}));
+            }
+            continue;
+        };
+        let z_allowed = c_conn_map
+            .get(session.connection.id.as_str())
+            .is_some_and(|c| mcp_permits(c, &session.connection));
+        if c_actor == Actor::Mcp && !z_allowed {
+            continue;
+        }
+        let trust = session.trust.lock().ok().and_then(|p| {
+            p.as_ref()
+                .map(|t| json!({"fingerprint":t.fingerprint,"changed":t.changed}))
+        });
+        // 提示与请求标识在同一把锁内一起取, 保证属于同一轮.
+        let (auth_id, prompts) = session
+            .auth_answers
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|c| (Some(c.0.clone()), c.1.clone())))
+            .unwrap_or_default();
+        let monitor = session.monitor.lock().ok().and_then(|mut m| {
+            let l_cached = m.as_mut()?;
+            // MCP 仅返回轻量标量监控摘要, 剔除 32x240 历史数组与 128 条进程详情, 避免每次 state 撑爆上下文.
+            if c_actor == Actor::Mcp {
+                Some(mcp_monitor_summary(&l_cached.data))
+            } else if let Some(l_json) = &l_cached.json {
+                Some((**l_json).clone())
+            } else {
+                let l_val = Arc::new(serde_json::to_value(&l_cached.data).ok()?);
+                l_cached.json = Some(l_val.clone());
+                Some((*l_val).clone())
+            }
+        });
+        let z_owner = session
+            .lease
+            .lock()
+            .ok()
+            .and_then(|l| l.as_ref().map(|l| l.until > Instant::now()))
+            .unwrap_or(false)
+            && z_allowed;
+        let z_latency = session.latency_ms.load(Ordering::Relaxed);
+        let z_group = c_conn_map
+            .get(session.connection.id.as_str())
+            .map(|c| c.group.as_str())
+            .unwrap_or(session.connection.group.as_str());
+        let z_disconnect_detail = (c_actor == Actor::User)
+            .then(|| session.main_link.detail())
+            .flatten();
+        let z_reconnect = lock_unpoison(&session.reconnect_state).clone();
+        let z_cwd = lock_unpoison(&session.cwd).clone();
+        z_sessions.push(json!({"session_id":session.id,"link":session.link,"terminal":session.terminal_gen.load(Ordering::Acquire),"connection_id":session.connection.id,"name":session.connection.name,"host":session.connection.host,"group":z_group,"status":session.status.lock().map(|s|s.clone()).unwrap_or_default(),"shell":session.shell.load(Ordering::Acquire),"empty":false,"owner":if z_owner{"mcp"}else{"user"},"trust":trust,"auth_prompts":prompts,"auth_id":auth_id,"monitor":monitor,"latency_ms":(z_latency >= 0).then_some(z_latency),"disconnect_detail":z_disconnect_detail,"reconnecting":z_reconnect.active,"reconnect_attempt":z_reconnect.attempt,"reconnect_max":z_reconnect.max_attempts,"reconnect_next_ms":z_reconnect.next_retry_at_ms,"cwd":z_cwd}));
+    }
+    Value::Array(z_sessions)
+}
+
+fn apply_progress_update(
+    c_task: &mut Task,
+    c_update: ProgressUpdate,
+    c_via_main: bool,
+    c_directory: bool,
+    c_has_data_progress: Option<&AtomicBool>,
+) {
+    c_task.bytes = c_update.reported_bytes;
+    if c_directory {
+        if c_update.total_bytes > 0 {
+            c_task.total = Some(c_update.total_bytes.max(c_update.reported_bytes));
+        }
+    } else {
+        c_task.total = Some(c_update.total_bytes);
+    }
+    c_task.via_main_link = c_via_main;
+    c_task.last_progress_at = Instant::now();
+    if c_update.is_data {
+        if let Some(l_flag) = c_has_data_progress {
+            l_flag.store(true, Ordering::Release);
+        }
+        ensure_task_running_locked(c_task);
+        c_task.speed_bytes_per_sec = c_update.speed_bytes_per_sec;
+    } else {
+        c_task.speed_bytes_per_sec = 0;
+    }
+    c_task.bump();
+}
+
+// 目录级快照仅同步文件计数、当前文件、总字节与运行态, 不覆写已由数据回调维护的瞬时速率与 last_progress_at,
+// 避免与 ProgressSink 速率和 task_summary 衰减叠加造成双衰减; 仅在可见字段变化时 bump.
+fn apply_directory_progress_snapshot(
+    c_task: &mut Task,
+    c_snap: DirectoryProgressSnapshot,
+    c_via_main: bool,
+    c_has_data_progress: bool,
+) -> bool {
+    let mut z_changed = false;
+    let z_was_running = c_task.status == "running";
+    ensure_task_running_locked(c_task);
+    if !z_was_running && c_task.status == "running" {
+        z_changed = true;
+    }
+    let z_files_total = c_snap.files_total as u64;
+    let z_files_done = c_snap.files_done as u64;
+    let z_files_failed = c_snap.files_failed as u64;
+    if c_task.files_total != z_files_total {
+        c_task.files_total = z_files_total;
+        z_changed = true;
+    }
+    if c_task.files_done != z_files_done {
+        c_task.files_done = z_files_done;
+        z_changed = true;
+    }
+    if c_task.files_failed != z_files_failed {
+        c_task.files_failed = z_files_failed;
+        z_changed = true;
+    }
+    if !c_snap.current_file.is_empty() && c_task.current != c_snap.current_file {
+        c_task.current = c_snap.current_file;
+        z_changed = true;
+    }
+    let z_bytes = if c_has_data_progress {
+        c_task.bytes.max(c_snap.bytes_done)
+    } else {
+        c_snap.bytes_done
+    };
+    if c_task.bytes != z_bytes {
+        c_task.bytes = z_bytes;
+        z_changed = true;
+    }
+    let z_total = Some(c_snap.bytes_total.max(z_bytes));
+    if c_task.total != z_total {
+        c_task.total = z_total;
+        z_changed = true;
+    }
+    if c_task.via_main_link != c_via_main {
+        c_task.via_main_link = c_via_main;
+        z_changed = true;
+    }
+    if !c_has_data_progress && c_task.speed_bytes_per_sec == 0 && c_snap.speed_bytes_per_sec > 0 {
+        c_task.speed_bytes_per_sec = c_snap.speed_bytes_per_sec;
+        c_task.last_progress_at = Instant::now();
+        z_changed = true;
+    }
+    if z_changed {
+        c_task.bump();
+    }
+    z_changed
+}
+
+fn make_progress_sink(
+    c_initial_total: u64,
+    c_task: Arc<Mutex<Task>>,
+    c_hub: Arc<SessionTransferHub>,
+    c_directory: bool,
+    c_has_data_progress: Option<Arc<AtomicBool>>,
+) -> Arc<ProgressSink> {
+    Arc::new(ProgressSink::new(
+        c_initial_total,
+        Arc::new(move |update: ProgressUpdate| {
+            let l_via_main = c_hub.is_using_main_link();
+            if let Ok(mut t) = c_task.lock() {
+                apply_progress_update(
+                    &mut t,
+                    update,
+                    l_via_main,
+                    c_directory,
+                    c_has_data_progress.as_deref(),
+                );
+            }
+        }),
+    ))
 }
 
 enum TaskSpec {
@@ -6378,7 +6901,7 @@ impl client::Handler for SshHandler {
         }
         // 本会话已确认过主机指纹 (主连接密钥重协商): 直接在内存核对,
         // 避免"本次信任"在重协商时改写在线状态并弹窗卡死, 重协商期间指纹变化则立即拒绝.
-        if let Some(l_confirmed) = session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner).as_deref() {
+        if let Some(l_confirmed) = lock_unpoison(&session.host_fingerprint).as_deref() {
             let l_match = l_confirmed == z_fingerprint.as_str();
             if !l_match && let Some(l_flag) = &self.host_key_mismatch {
                 l_flag.store(true, Ordering::Release);
@@ -6391,7 +6914,7 @@ impl client::Handler for SshHandler {
             .ok()
             .flatten();
         if z_known.as_deref() == Some(z_fingerprint.as_str()) {
-            *session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_fingerprint);
+            *lock_unpoison(&session.host_fingerprint) = Some(z_fingerprint);
             return Ok(true);
         }
         let (tx, rx) = oneshot::channel();
@@ -6418,7 +6941,7 @@ impl client::Handler for SshHandler {
                     && (session.actor != Actor::Mcp
                         || self.store.get(&session.connection.id).is_ok_and(|c| mcp_permits(&c, &session.connection)));
                 if z_accepted {
-                    *session.host_fingerprint.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_fingerprint);
+                    *lock_unpoison(&session.host_fingerprint) = Some(z_fingerprint);
                 }
                 Ok(z_accepted)
             }
@@ -6644,7 +7167,7 @@ fn set_status(c_session: &LiveSession, c_status: String) {
 // 装好终端的关闭信号. 调用方持 terminal_tx 锁并同时标记终端已打开, 与 close_terminal 互斥.
 fn install_shell_stop(c_session: &LiveSession) -> oneshot::Receiver<()> {
     let (z_tx, z_rx) = oneshot::channel();
-    *c_session.shell_stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_tx);
+    *lock_unpoison(&c_session.shell_stop) = Some(z_tx);
     z_rx
 }
 // 清理完成后才标记终端已关闭: 先标记时并发的 open_terminal 会装好新终端的输入与尺寸通道, 随后又被这里取走.
@@ -6653,33 +7176,34 @@ fn install_shell_stop(c_session: &LiveSession) -> oneshot::Receiver<()> {
 fn request_redraw(c_session: &Arc<LiveSession>, c_size: (u16, u16)) {
     let (z_rows, z_cols) = c_size;
     let z_nudge = if z_cols > 1 { z_cols - 1 } else { z_cols + 1 };
-    let z_sent = c_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|c| c.send_replace((z_rows, z_nudge)));
+    let z_sent = lock_unpoison(&c_session.resize_tx).as_ref().map(|c| c.send_replace((z_rows, z_nudge)));
     if z_sent.is_none() {
         return;
     }
     let z_session = c_session.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let l_size = screen_size(z_session.terminal.lock().unwrap_or_else(PoisonError::into_inner).parser.screen());
-        if let Some(l_tx) = z_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        let l_size = screen_size(lock_unpoison(&z_session.terminal).parser.screen());
+        if let Some(l_tx) = lock_unpoison(&z_session.resize_tx).as_ref() {
             l_tx.send_replace(l_size);
         }
     });
 }
 
 fn shell_closed(c_session: &LiveSession, c_notice: &str) {
-    c_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner).take();
-    c_session.resize_tx.lock().unwrap_or_else(PoisonError::into_inner).take();
+    lock_unpoison(&c_session.terminal_tx).take();
+    lock_unpoison(&c_session.resize_tx).take();
     c_session.shell_ready.store(false, Ordering::Release);
     stop_monitor(c_session);
     // 常规 Shell 退出或断连前短暂 EOF 不再抹空屏幕与历史, 保留现场报错与自动重连移交历史; 仅带失败提示 (如终端打开失败) 时覆写提示画面.
     {
-        let mut z_term = c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_term = lock_unpoison(&c_session.terminal);
         if c_notice.is_empty() {
             z_term.parser.process(b"\x1b[?25l");
             z_term.seq = z_term.seq.wrapping_add(1);
         } else {
             z_term.reset_screen();
+            z_term.cwd_dirty = false;
             z_term.parser.process(format!("\x1b[?25l\x1b[2m{c_notice}\x1b[0m").as_bytes());
         }
         c_session.sync_terminal_meta(&z_term, true);
@@ -6692,7 +7216,7 @@ fn reserve_monitor(c_session: &LiveSession) -> Option<(u64, oneshot::Receiver<()
     if c_session.monitor_unsupported.load(Ordering::Acquire) {
         return None;
     }
-    let mut l_ctrl = c_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
     if l_ctrl.1.is_some() {
         return None;
     }
@@ -6707,7 +7231,7 @@ fn spawn_monitor(c_session: Arc<LiveSession>, c_gen: u64, c_stop_rx: oneshot::Re
     tokio::spawn(async move {
         monitor_loop(z_session.clone(), c_gen, c_stop_rx).await;
         if let Some(l_session) = z_session.upgrade() {
-            let mut l_ctrl = l_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut l_ctrl = lock_unpoison(&l_session.monitor_ctrl);
             if l_ctrl.0 == c_gen {
                 l_ctrl.1 = None;
             }
@@ -6716,12 +7240,7 @@ fn spawn_monitor(c_session: Arc<LiveSession>, c_gen: u64, c_stop_rx: oneshot::Re
                 && !l_session.monitor_preserve.load(Ordering::Acquire)
                 && !l_session.monitor_unsupported.load(Ordering::Acquire)
             {
-                let l_had = l_session
-                    .monitor
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                    .is_some();
+                let l_had = lock_unpoison(&l_session.monitor).take().is_some();
                 if l_had {
                     l_session.bump_state();
                 }
@@ -6731,7 +7250,7 @@ fn spawn_monitor(c_session: Arc<LiveSession>, c_gen: u64, c_stop_rx: oneshot::Re
 }
 
 fn disarm_monitor(c_session: &LiveSession) -> Option<oneshot::Sender<()>> {
-    let mut l_ctrl = c_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
     l_ctrl.0 = l_ctrl.0.wrapping_add(1);
     l_ctrl.1.take()
 }
@@ -6742,14 +7261,9 @@ fn clear_monitor_if_idle(c_session: &LiveSession) {
     {
         return;
     }
-    let l_ctrl = c_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+    let l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
     if l_ctrl.1.is_none() {
-        let l_had = c_session
-            .monitor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .is_some();
+        let l_had = lock_unpoison(&c_session.monitor).take().is_some();
         if l_had {
             c_session.bump_state();
         }
@@ -6842,7 +7356,7 @@ fn watch_connection(c_backend: &Arc<Backend>, c_session: &Arc<LiveSession>, c_ha
             z_last_wall = l_now_wall;
 
             let Some(l_session) = z_session.upgrade() else { break; };
-            if !l_session.handle.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|c| Arc::ptr_eq(c, &z_handle)) {
+            if !lock_unpoison(&l_session.handle).as_ref().is_some_and(|c| Arc::ptr_eq(c, &z_handle)) {
                 break;
             }
             if let Some(l_secs) = l_tick_sleep {
@@ -6936,7 +7450,7 @@ fn watch_connection(c_backend: &Arc<Backend>, c_session: &Arc<LiveSession>, c_ha
             }
 
             // 3) 尚无在途 ping 时按自适应间隔发起下一次探活 (活跃标签与代理/TUN 连接自动保持 15 秒, 直连非活跃 20 秒).
-            let l_connected = l_session.status.lock().unwrap_or_else(PoisonError::into_inner).as_str() == "connected";
+            let l_connected = lock_unpoison(&l_session.status).as_str() == "connected";
             let l_via_proxy = l_session.main_link.via_proxy_or_tun();
             let l_active = z_missed == 0 && z_backend.upgrade().is_some_and(|c| {
                 c.state.try_lock().is_ok_and(|l| l.active_session_id.as_deref() == Some(l_session.id.as_str()))
@@ -6973,7 +7487,7 @@ fn watch_connection(c_backend: &Arc<Backend>, c_session: &Arc<LiveSession>, c_ha
                     l_backend.handle_session_dropped(&l_session, &z_handle).await;
                 } else {
                     close_session(&l_session, &dropped_status(&l_session).await, true, true);
-                    l_session.handle.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    lock_unpoison(&l_session.handle).take();
                 }
                 break;
             }
@@ -7006,7 +7520,7 @@ fn check_stale_opens(
     if *c_stale_hits < 2 {
         return;
     }
-    let _z_tx = c_session.terminal_tx.lock().unwrap_or_else(PoisonError::into_inner);
+    let _z_tx = lock_unpoison(&c_session.terminal_tx);
     if !c_session.shell.load(Ordering::Acquire) {
         record_link_disconnect(
             &c_session.main_link,
@@ -7146,6 +7660,29 @@ fn describe_ssh_error(c_err: &russh::Error) -> (String, String) {
     }
 }
 
+fn format_route_and_addrs(
+    c_via_proxy: bool,
+    c_local: Option<std::net::SocketAddr>,
+    c_peer: Option<std::net::SocketAddr>,
+) -> (&'static str, String) {
+    let z_fake_ip = !c_via_proxy
+        && (transfer::transport::is_fake_ip(c_peer)
+            || transfer::transport::is_fake_ip(c_local));
+    let z_route = if c_via_proxy {
+        "经代理"
+    } else if z_fake_ip {
+        "直连 (命中 Fake-IP/TUN)"
+    } else {
+        "直连"
+    };
+    let z_addrs = match (c_local, c_peer) {
+        (Some(l_local), Some(l_peer)) => format!("{l_local} -> {l_peer}"),
+        (_, Some(l_peer)) => format!("-> {l_peer}"),
+        _ => "-".into(),
+    };
+    (z_route, z_addrs)
+}
+
 // 汇总断连诊断: 写入首次原因供界面展示与复制, 已认证会话的意外断连同时追加无凭据日志到 disconnect.log.
 fn record_link_disconnect(
     c_link: &SshLinkState,
@@ -7164,7 +7701,7 @@ fn record_link_disconnect(
     let z_now_mono = mono_ms();
     let z_now_awake = awake_ms();
     let z_now_wall = epoch_ms();
-    let z_diag = c_link.diag.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let z_diag = lock_unpoison(&c_link.diag).clone();
     let z_rx_bytes = c_link.rx_bytes.load(Ordering::Relaxed);
     let z_tx_bytes = c_link.tx_bytes.load(Ordering::Relaxed);
     let z_data_mono = c_link.last_data_mono.load(Ordering::Relaxed);
@@ -7173,16 +7710,7 @@ fn record_link_disconnect(
     let z_tcp_tx_mono = c_link.last_tcp_tx_mono.load(Ordering::Relaxed);
     let z_rekeys = c_link.kex_count.load(Ordering::Relaxed).saturating_sub(1);
 
-    let z_fake_ip = !z_diag.via_proxy
-        && (transfer::transport::is_fake_ip(z_diag.peer_addr)
-            || transfer::transport::is_fake_ip(z_diag.local_addr));
-    let z_route = if z_diag.via_proxy {
-        "经代理"
-    } else if z_fake_ip {
-        "直连 (命中 Fake-IP/TUN)"
-    } else {
-        "直连"
-    };
+    let (z_route, z_addrs) = format_route_and_addrs(z_diag.via_proxy, z_diag.local_addr, z_diag.peer_addr);
 
     let z_authenticated = z_diag.connected_mono != 0;
     let z_uptime_secs = z_authenticated.then(|| {
@@ -7240,11 +7768,6 @@ fn record_link_disconnect(
     }
 
     // 完整诊断行 (不含密码、密钥、用户名和终端内容), 仅已认证会话用于一键复制与 disconnect.log 落盘.
-    let z_addrs = match (z_diag.local_addr, z_diag.peer_addr) {
-        (Some(l_local), Some(l_peer)) => format!("{l_local} -> {l_peer}"),
-        (_, Some(l_peer)) => format!("-> {l_peer}"),
-        _ => "-".into(),
-    };
     let z_fmt_ago = |c_mono: u64| z_ago(c_mono).map_or_else(|| "-".into(), |c| format!("{c}s"));
     let z_detail = format!(
         "[{}] {} {} | 原因: {} | 原始错误: {} | 路径: {} ({}) | 服务端: {} | 算法: cipher={} kex={} strict_kex={} rekeys={} | 已连接: {} | 流量: rx={} tx={} | 间隔: 业务={} 探活={} tcp收={} tcp发={} | 休眠: {}",
@@ -7281,7 +7804,7 @@ fn append_disconnect_log(c_dir: PathBuf, c_line: String) {
     static Z_LOG_LOCK: Mutex<()> = Mutex::new(());
     const MAX_LOG_BYTES: u64 = 256 * 1024;
     tokio::task::spawn_blocking(move || {
-        let _l_guard = Z_LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _l_guard = lock_unpoison(&Z_LOG_LOCK);
         let _ = std::fs::create_dir_all(&c_dir);
         let z_path = c_dir.join("disconnect.log");
         if std::fs::metadata(&z_path).is_ok_and(|c| c.len() >= MAX_LOG_BYTES) {
@@ -7307,21 +7830,7 @@ fn append_disconnect_log(c_dir: PathBuf, c_line: String) {
 }
 
 fn format_transfer_disconnect_log(c_target: &str, c_info: &TransferLinkDisconnect) -> String {
-    let z_fake_ip = !c_info.via_proxy
-        && (transfer::transport::is_fake_ip(c_info.peer_addr)
-            || transfer::transport::is_fake_ip(c_info.local_addr));
-    let z_route = if c_info.via_proxy {
-        "经代理"
-    } else if z_fake_ip {
-        "直连 (命中 Fake-IP/TUN)"
-    } else {
-        "直连"
-    };
-    let z_addrs = match (c_info.local_addr, c_info.peer_addr) {
-        (Some(l_local), Some(l_peer)) => format!("{l_local} -> {l_peer}"),
-        (_, Some(l_peer)) => format!("-> {l_peer}"),
-        _ => "-".into(),
-    };
+    let (z_route, z_addrs) = format_route_and_addrs(c_info.via_proxy, c_info.local_addr, c_info.peer_addr);
     let z_rekeys = c_info.kex_count.saturating_sub(1);
     format!(
         "[{}] transfer#{} {} | 原因: {} | 原始错误: {} | 路径: {} ({}) | 服务端: {} | 算法: cipher={} kex={} strict_kex={} rekeys={} | 已连接: {} | 流量: rx={} tx={}",
@@ -7468,15 +7977,10 @@ fn close_session(c_session: &Arc<LiveSession>, c_status: &str, c_dropped: bool, 
     }
     c_session.shell_ready.store(false, Ordering::Release);
     stop_monitor(c_session);
-    if let Some(l_browse) = c_session
-        .browse_sftp
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
+    if let Some(l_browse) = lock_unpoison(&c_session.browse_sftp).take() {
         l_browse.abort();
     }
-    if let Some(l_task) = c_session.file_details.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    if let Some(l_task) = lock_unpoison(&c_session.file_details).take() {
         l_task.abort.abort();
     }
     if c_dropped {
@@ -7493,7 +7997,7 @@ fn close_session(c_session: &Arc<LiveSession>, c_status: &str, c_dropped: bool, 
         }
     }
     {
-        let mut l_rs = c_session.reconnect_state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut l_rs = lock_unpoison(&c_session.reconnect_state);
         l_rs.active = false;
         l_rs.next_retry_at_ms = None;
     }
@@ -7505,22 +8009,17 @@ fn close_session(c_session: &Arc<LiveSession>, c_status: &str, c_dropped: bool, 
         return;
     }
     // 强制关闭会话: 清空内存凭据与代理并强制关闭整个传输池.
-    c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).take();
-    c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).take();
+    lock_unpoison(&c_session.transfer_auth).take();
+    lock_unpoison(&c_session.proxy).take();
     c_session.transfer_hub.force_close();
 }
 
 // 礼貌退役旧会话的全部专连并清空内存凭据与代理配置 (用于重连成功替换会话、自动重连耗尽或熔断):
 // 不强杀健康在途大文件, 所有租约释放后由连接池自动礼貌断开.
 fn retire_session_transfers(c_session: &Arc<LiveSession>) {
-    c_session.transfer_auth.lock().unwrap_or_else(PoisonError::into_inner).take();
-    c_session.proxy.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(l_browse) = c_session
-        .browse_sftp
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
+    lock_unpoison(&c_session.transfer_auth).take();
+    lock_unpoison(&c_session.proxy).take();
+    if let Some(l_browse) = lock_unpoison(&c_session.browse_sftp).take() {
         l_browse.abort();
     }
     c_session.transfer_hub.retire_graceful();
@@ -7541,7 +8040,7 @@ impl SocketGuard {
     }
 
     fn take(&self) -> Option<std::net::TcpStream> {
-        self.socket.lock().unwrap_or_else(PoisonError::into_inner).take()
+        lock_unpoison(&self.socket).take()
     }
 }
 impl Drop for SocketGuard {
@@ -7554,7 +8053,7 @@ impl Drop for SocketGuard {
 }
 // 直接关闭主连接的套接字 (见 ssh_connect), russh 的读写随即出错, 会话任务结束.
 fn kill_socket(c_session: &LiveSession) {
-    if let Some(l_stream) = c_session.socket.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    if let Some(l_stream) = lock_unpoison(&c_session.socket).take() {
         let _ = l_stream.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -7566,7 +8065,7 @@ fn safe_error(c_error: &str) -> String {
         .collect()
 }
 fn terminal_size(c_session: &LiveSession) -> (u16, u16) {
-    screen_size(c_session.terminal.lock().unwrap_or_else(PoisonError::into_inner).parser.screen())
+    screen_size(lock_unpoison(&c_session.terminal).parser.screen())
 }
 // 解析控制序列中的十进制参数, 空参数或非法内容取默认值.
 fn csi_number(c_param: &[u8], c_default: u32) -> u32 {
@@ -7945,11 +8444,11 @@ async fn open_channel(c_handle: &Arc<client::Handle<SshHandler>>, c_seconds: u64
         return Err(anyhow::Error::new(russh::Error::SendError).context("服务器长时间未答复通道打开请求"));
     }
     let z_started = Instant::now();
-    PENDING_OPENS.lock().unwrap_or_else(PoisonError::into_inner).entry(z_key).or_default().push(z_started);
+    lock_unpoison(&PENDING_OPENS).entry(z_key).or_default().push(z_started);
     let z_handle = c_handle.clone();
     let z_open = tokio::spawn(async move {
         let l_result = z_handle.channel_open_session().await.map(|c| ClosingChannel(Some(c)));
-        let mut l_pending = PENDING_OPENS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut l_pending = lock_unpoison(&PENDING_OPENS);
         if let Some(l_list) = l_pending.get_mut(&z_key) {
             if let Some(i) = l_list.iter().position(|c| *c == z_started) {
                 l_list.swap_remove(i);
@@ -7971,7 +8470,7 @@ async fn open_channel(c_handle: &Arc<client::Handle<SshHandler>>, c_seconds: u64
 static PENDING_OPENS: std::sync::LazyLock<Mutex<HashMap<usize, Vec<Instant>>>> = std::sync::LazyLock::new(Mutex::default);
 // 连接上发出已超过 c_age 仍未答复的通道打开请求数.
 fn stale_opens(c_key: usize, c_age: Duration) -> usize {
-    PENDING_OPENS.lock().unwrap_or_else(PoisonError::into_inner).get(&c_key).map_or(0, |c| c.iter().filter(|l| l.elapsed() >= c_age).count())
+    lock_unpoison(&PENDING_OPENS).get(&c_key).map_or(0, |c| c.iter().filter(|l| l.elapsed() >= c_age).count())
 }
 fn channel_open_refused(c_err: &anyhow::Error) -> bool {
     transfer::pipeline::is_channel_limit_error(c_err)
@@ -8001,24 +8500,16 @@ async fn remote_entry_exists(c_raw: &dyn SftpClient, c_path: &str) -> Result<boo
 }
 
 async fn open_remote_directory(c_browse: &BrowseClient, c_session: &LiveSession, c_path: &str) -> Result<SftpHandle> {
-    let z_opened = tokio::time::timeout(Duration::from_secs(20), c_browse.sftp().opendir(c_path))
-        .await
-        .context("打开远端目录超时")
-        .and_then(|c| c.map_err(Into::into));
     // 外层计时或 SFTP 传输超时: 迟到的句柄无从关闭, 立即作废复用会话或标可疑.
-    if z_opened.as_ref().is_err_and(is_browse_retryable) {
-        c_browse.invalidate(c_session);
-    }
-    z_opened
+    c_browse
+        .run_timed(c_session, Duration::from_secs(20), "打开远端目录超时", c_browse.sftp().opendir(c_path))
+        .await
 }
 
 // 只丢弃出错的那个主连接复用会话: 期间其他请求已重建的新会话不受影响.
 fn drop_browse_sftp(c_session: &LiveSession, c_raw: &Arc<dyn SftpClient>) {
     let z_removed = {
-        let mut l_slot = c_session
-            .browse_sftp
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut l_slot = lock_unpoison(&c_session.browse_sftp);
         if l_slot
             .as_ref()
             .is_some_and(|c| std::ptr::addr_eq(Arc::as_ptr(c), Arc::as_ptr(c_raw)))
@@ -8150,18 +8641,13 @@ fn missing_tree_ancestors(c_path: &str, c_expanded: Option<&std::collections::Ha
 // 读取目录树节点的子目录; 句柄交给调用方在返回结果后统一关闭.
 async fn read_tree_directory(c_browse: Arc<BrowseClient>, c_session: Arc<LiveSession>, c_path: String) -> (Option<Value>, Option<SftpHandle>) {
     let Ok(z_handle) = open_remote_directory(&c_browse, &c_session, &c_path).await else { return (None, None); };
-    let z_listed = match read_remote_entries(c_browse.sftp().as_ref(), &z_handle, true).await {
-        Ok((mut l_dirs, l_truncated, _)) => {
+    let z_listed = c_browse
+        .check(&c_session, read_remote_entries(c_browse.sftp().as_ref(), &z_handle, true).await)
+        .ok()
+        .map(|(mut l_dirs, l_truncated, _)| {
             sort_remote_entries(&mut l_dirs);
-            Some(json!({"path":c_path,"entries":l_dirs,"truncated":l_truncated}))
-        }
-        Err(err) => {
-            if is_browse_retryable(&err) {
-                c_browse.invalidate(&c_session);
-            }
-            None
-        }
-    };
+            json!({"path":c_path,"entries":l_dirs,"truncated":l_truncated})
+        });
     (z_listed, Some(z_handle))
 }
 
@@ -8177,7 +8663,7 @@ async fn ssh_connect(
     let z_prepared =
         transfer::transport::open_ssh_tcp_stream(&c_conn.host, c_conn.port, c_proxy, LinkRole::Primary)
             .await?;
-    *c_socket.lock().unwrap_or_else(PoisonError::into_inner) = Some(z_prepared.shutdown_handle);
+    *lock_unpoison(c_socket) = Some(z_prepared.shutdown_handle);
     let z_link = c_handler.link.clone();
     z_link.mark_route(z_prepared.via_proxy, z_prepared.local_addr, z_prepared.peer_addr);
     let z_stream = transfer::transport::wrap_buffered_ssh_stream(
@@ -8272,7 +8758,8 @@ fn collect_viewport_runs(
     let z_rows_i32 = i32::from(c_rows);
     let z_covered_start = z_base;
     let z_covered_end = z_base + z_rows_i32;
-    let mut z_runs = Vec::new();
+    let z_cap = usize::from(c_rows).saturating_mul(if c_actual_offset > 0 && !c_alternate { 6 } else { 2 });
+    let mut z_runs = Vec::with_capacity(z_cap);
     page_runs_typed(c_screen, 0..c_rows, z_base, &mut z_runs);
     if c_actual_offset > 0 && !c_alternate {
         // 向上预加载一页: 仅生成全局行号严格小于 z_covered_start 的行.
@@ -8311,7 +8798,7 @@ fn page_runs_typed(
     let z_cols = screen_size(c_screen).1.min(MAX_TERMINAL_COLS);
     for r in c_row_range {
         let mut c = 0;
-        let mut run: Option<(u16, String, CellStyle, u16)> = None;
+        let mut run: Option<(u16, String, CellStyle, u16, bool)> = None;
         while c < z_cols {
             let Some(cell) = c_screen.cell(r, c) else {
                 c += 1;
@@ -8338,36 +8825,44 @@ fn page_runs_typed(
                 || style.3
                 || style.4;
             if !visible {
-                if let Some(active) = run.take() {
-                    c_runs.push(run_data(i32::from(r) + c_shift, active));
+                if let Some((start, run_text, run_style, run_width, _)) = run.take() {
+                    c_runs.push(run_data(i32::from(r) + c_shift, (start, run_text, run_style, run_width)));
                 }
                 c += width;
                 continue;
             }
+            let text_ascii = text.is_ascii();
             let can_extend = run.as_ref().is_some_and(
-                |(start, run_text, run_style, run_width)| {
+                |(start, _, run_style, run_width, run_ascii)| {
                     *run_style == style
                         && *start + *run_width == c
                         && width == 1
-                        && run_text.is_ascii()
-                        && text.is_ascii()
+                        && *run_ascii
+                        && text_ascii
                 },
             );
             if can_extend {
-                if let Some((_, run_text, _, run_width)) = run.as_mut() {
+                if let Some((_, run_text, _, run_width, _)) = run.as_mut() {
                     run_text.push_str(text);
                     *run_width += width;
                 }
             } else {
-                if let Some(active) = run.take() {
-                    c_runs.push(run_data(i32::from(r) + c_shift, active));
+                if let Some((start, run_text, run_style, run_width, _)) = run.take() {
+                    c_runs.push(run_data(i32::from(r) + c_shift, (start, run_text, run_style, run_width)));
                 }
-                run = Some((c, text.to_owned(), style, width));
+                let l_buf = if text_ascii && width == 1 {
+                    let mut s = String::with_capacity(16);
+                    s.push_str(text);
+                    s
+                } else {
+                    text.to_owned()
+                };
+                run = Some((c, l_buf, style, width, text_ascii));
             }
             c += width;
         }
-        if let Some(active) = run {
-            c_runs.push(run_data(i32::from(r) + c_shift, active));
+        if let Some((start, run_text, run_style, run_width, _)) = run {
+            c_runs.push(run_data(i32::from(r) + c_shift, (start, run_text, run_style, run_width)));
         }
     }
 }
@@ -9156,7 +9651,7 @@ async fn monitor_loop(c_session: Weak<LiveSession>, c_gen: u64, mut c_stop: ones
     let z_online = |c: &LiveSession| {
         c.status.lock().is_ok_and(|s| s.as_str() == "connected")
             && c.shell_ready.load(Ordering::Acquire)
-            && c.handle.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|l| !l.is_closed())
+            && lock_unpoison(&c.handle).as_ref().is_some_and(|l| !l.is_closed())
     };
     loop {
         if !matches!(c_stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -9301,7 +9796,7 @@ async fn monitor_stream(
     tokio::pin!(z_send);
     let mut z_sent = false;
     let mut z_previous: Option<ProcSample> = None;
-    let mut z_previous_proc: Option<ProcSample> = None;
+    let mut z_previous_proc: Option<ProcProcessSample> = None;
     let mut z_buffer = Vec::with_capacity(64 * 1024);
     let mut z_last_sample = Instant::now();
     let mut z_exit_code = None;
@@ -9335,15 +9830,27 @@ async fn monitor_stream(
         };
         match z_message {
             Some(ChannelMsg::Data { data }) => {
+                let l_prev_len = z_buffer.len();
                 z_buffer.extend_from_slice(&data);
-                while let Some(l_end) = z_buffer.windows(SAMPLE_END.len()).position(|c| c == SAMPLE_END) {
+                let mut l_scan_from = l_prev_len.saturating_sub(SAMPLE_END.len().saturating_sub(1));
+                let mut l_offset = 0usize;
+                while let Some(l_rel) = z_buffer[l_scan_from..]
+                    .windows(SAMPLE_END.len())
+                    .position(|c| c == SAMPLE_END)
+                {
+                    let l_end = l_scan_from + l_rel;
+                    let l_frame_len = l_end - l_offset;
                     // 单帧上限在解析前检查, 一帧跨过上限且恰好带结束标记时也不会被解析.
-                    ensure!(l_end <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
-                    let l_chunk = z_buffer.drain(..l_end + SAMPLE_END.len()).collect::<Vec<_>>();
-                    let l_sample = parse_proc_sample(&String::from_utf8_lossy(&l_chunk))?;
+                    ensure!(l_frame_len <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
+                    let l_sample = parse_proc_sample(&String::from_utf8_lossy(&z_buffer[l_offset..l_end]))?;
                     apply_monitor_sample(c_session, c_gen, &mut z_previous, &mut z_previous_proc, l_sample);
                     *c_sampled = true;
                     z_last_sample = Instant::now();
+                    l_offset = l_end + SAMPLE_END.len();
+                    l_scan_from = l_offset;
+                }
+                if l_offset > 0 {
+                    z_buffer.drain(..l_offset);
                 }
                 // 取出完整采样后再检查: 只限制单帧未完成部分的长度, 一次到达多帧时不误报.
                 ensure!(z_buffer.len() <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
@@ -9370,11 +9877,16 @@ async fn monitor_stream(
 }
 
 // 两次采样的间隔: 优先用服务器运行时间, 缺少时退回本机收到的时间.
-fn sample_elapsed(c_new: &ProcSample, c_old: &ProcSample) -> f64 {
-    match (c_new.uptime, c_old.uptime) {
+fn sample_elapsed_parts(
+    c_new_uptime: Option<f64>,
+    c_new_at: Instant,
+    c_old_uptime: Option<f64>,
+    c_old_at: Instant,
+) -> f64 {
+    match (c_new_uptime, c_old_uptime) {
         (Some(l_new), Some(l_old)) if l_new > l_old => (l_new - l_old).max(0.001),
         // 本机接收间隔: 积压的多帧集中到达时会接近 0, 产生尖峰; 远端脚本每次采样至少间隔 1 秒, 以此为下限.
-        _ => c_new.sampled_at.duration_since(c_old.sampled_at).as_secs_f64().max(1.0),
+        _ => c_new_at.duration_since(c_old_at).as_secs_f64().max(1.0),
     }
 }
 
@@ -9382,13 +9894,18 @@ fn apply_monitor_sample(
     c_session: &LiveSession,
     c_gen: u64,
     c_previous: &mut Option<ProcSample>,
-    c_previous_proc: &mut Option<ProcSample>,
-    z_sample: ProcSample,
+    c_previous_proc: &mut Option<ProcProcessSample>,
+    mut z_sample: ProcSample,
 ) {
     let z_has_delta = c_previous.is_some();
     let (z_cpu_percent, z_rx_rate, z_tx_rate, mut z_interfaces) =
         if let Some(z_old) = c_previous.take() {
-            let z_elapsed = sample_elapsed(&z_sample, &z_old);
+            let z_elapsed = sample_elapsed_parts(
+                z_sample.uptime,
+                z_sample.sampled_at,
+                z_old.uptime,
+                z_old.sampled_at,
+            );
             let z_cpu_percent = if z_sample.cpu_total > z_old.cpu_total {
                 (z_sample
                     .cpu_total
@@ -9419,145 +9936,147 @@ fn apply_monitor_sample(
     // 进程列表每 3 次采样才有一次, 其间沿用上一次的结果; 进程 CPU 按相邻两次进程采样计算.
     let z_processes = z_sample.has_processes.then(|| {
         let l_processes = match c_previous_proc.as_ref() {
-            Some(l_old) => build_process_metrics(&z_sample, l_old, sample_elapsed(&z_sample, l_old)),
-            None => build_process_metrics(&z_sample, &z_sample, 1.0),
+            Some(l_old) => build_process_metrics(
+                &z_sample,
+                &l_old.processes,
+                sample_elapsed_parts(
+                    z_sample.uptime,
+                    z_sample.sampled_at,
+                    l_old.uptime,
+                    l_old.sampled_at,
+                ),
+            ),
+            None => build_process_metrics(&z_sample, &z_sample.processes, 1.0),
         };
         (l_processes, z_sample.processes_truncated || z_sample.processes.len() > 128)
     });
     // 沿用 monitor_ctrl -> monitor 固定锁序校验代次, 防止已停用的旧流在途包覆盖新流或已清空状态.
-    let z_ctrl = c_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+    let z_ctrl = lock_unpoison(&c_session.monitor_ctrl);
     if z_ctrl.0 == c_gen
         && let Ok(mut monitor) = c_session.monitor.lock()
     {
-        let z_prior_valid = monitor.as_ref().is_some_and(|m| m.memory_total_bytes > 0);
+        let mut z_prev = monitor.take().map(|c| c.data);
+        let z_prior_valid = z_prev.as_ref().is_some_and(|m| m.memory_total_bytes > 0);
         // 最小化恢复或短暂断流重连后的首帧尚无增量: 保留已有历史与速率不注入伪 0 谷值, 待 1 秒后次帧写入真实速率.
         let z_keep_prior_rates = !z_has_delta && z_prior_valid;
-        let mut history = monitor
-            .as_ref()
-            .map(|m| m.history.clone())
+        let mut history = z_prev
+            .as_mut()
+            .map(|m| std::mem::take(&mut m.history))
             .unwrap_or_default();
         if z_has_delta {
-            push_monitor_history(&mut history, z_rx_rate, z_tx_rate);
+            history.push(z_rx_rate, z_tx_rate);
         }
         for z_interface in &mut z_interfaces {
-            if let Some(z_old_monitor) = monitor.as_ref() {
-                if let Some(z_old_interface) = z_old_monitor
+            if let Some(z_old_monitor) = z_prev.as_mut()
+                && let Some(z_old_interface) = z_old_monitor
                     .interfaces
-                    .iter()
+                    .iter_mut()
                     .find(|i| i.name == z_interface.name)
-                {
-                    z_interface.history = z_old_interface.history.clone();
-                    if z_keep_prior_rates {
-                        z_interface.rx_bytes_per_sec = z_old_interface.rx_bytes_per_sec;
-                        z_interface.tx_bytes_per_sec = z_old_interface.tx_bytes_per_sec;
-                    }
+            {
+                z_interface.history = std::mem::take(&mut z_old_interface.history);
+                if z_keep_prior_rates {
+                    z_interface.rx_bytes_per_sec = z_old_interface.rx_bytes_per_sec;
+                    z_interface.tx_bytes_per_sec = z_old_interface.tx_bytes_per_sec;
                 }
             }
             if z_has_delta {
-                push_interface_history(
-                    &mut z_interface.history,
-                    z_interface.rx_bytes_per_sec,
-                    z_interface.tx_bytes_per_sec,
-                );
+                z_interface
+                    .history
+                    .push(z_interface.rx_bytes_per_sec, z_interface.tx_bytes_per_sec);
             }
         }
         let z_eff_cpu = if z_keep_prior_rates {
-            monitor.as_ref().map_or(0.0, |m| m.cpu_percent)
+            z_prev.as_ref().map_or(0.0, |m| m.cpu_percent)
         } else {
             z_cpu_percent
         };
         let z_eff_rx = if z_keep_prior_rates {
-            monitor.as_ref().map_or(0, |m| m.rx_bytes_per_sec)
+            z_prev.as_ref().map_or(0, |m| m.rx_bytes_per_sec)
         } else {
             z_rx_rate
         };
         let z_eff_tx = if z_keep_prior_rates {
-            monitor.as_ref().map_or(0, |m| m.tx_bytes_per_sec)
+            z_prev.as_ref().map_or(0, |m| m.tx_bytes_per_sec)
         } else {
             z_tx_rate
         };
-        *monitor = Some(Monitor {
-            cpu_percent: z_eff_cpu,
-            memory_used_bytes: z_sample.memory_used,
-            memory_total_bytes: z_sample.memory_total,
-            swap_used_bytes: z_sample.swap_used,
-            swap_total_bytes: z_sample.swap_total,
-            memory_cache_bytes: z_sample.memory_cache,
-            rx_bytes_per_sec: z_eff_rx,
-            tx_bytes_per_sec: z_eff_tx,
-            processes_truncated: z_processes.as_ref().map(|c| c.1).unwrap_or_else(|| monitor.as_ref().is_some_and(|m| m.processes_truncated)),
-            processes: match z_processes {
-                Some((l_processes, _)) => l_processes,
-                None => monitor.as_ref().map(|m| m.processes.clone()).unwrap_or_default(),
+        let (z_procs, z_procs_truncated) = match z_processes {
+            Some((l_processes, l_trunc)) => (l_processes, l_trunc),
+            None => match z_prev.as_mut() {
+                Some(m) => (std::mem::take(&mut m.processes), m.processes_truncated),
+                None => (Vec::new(), false),
             },
-            interfaces: z_interfaces,
-            interfaces_truncated: z_sample.interfaces_truncated,
-            error: None,
-            history,
+        };
+        *monitor = Some(CachedMonitor {
+            data: Monitor {
+                cpu_percent: z_eff_cpu,
+                memory_used_bytes: z_sample.memory_used,
+                memory_total_bytes: z_sample.memory_total,
+                swap_used_bytes: z_sample.swap_used,
+                swap_total_bytes: z_sample.swap_total,
+                memory_cache_bytes: z_sample.memory_cache,
+                rx_bytes_per_sec: z_eff_rx,
+                tx_bytes_per_sec: z_eff_tx,
+                processes_truncated: z_procs_truncated,
+                processes: z_procs,
+                interfaces: z_interfaces,
+                interfaces_truncated: z_sample.interfaces_truncated,
+                error: None,
+                history,
+            },
+            json: None,
         });
         c_session.bump_state();
     }
     drop(z_ctrl);
     if z_sample.has_processes {
-        *c_previous_proc = Some(z_sample.clone());
+        *c_previous_proc = Some(ProcProcessSample {
+            processes: std::mem::take(&mut z_sample.processes),
+            uptime: z_sample.uptime,
+            sampled_at: z_sample.sampled_at,
+        });
     }
     *c_previous = Some(z_sample);
 }
 
 fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error) {
-    let z_ctrl = c_session.monitor_ctrl.lock().unwrap_or_else(PoisonError::into_inner);
+    let z_ctrl = lock_unpoison(&c_session.monitor_ctrl);
     if z_ctrl.0 != c_gen {
         return;
     }
     if let Ok(mut monitor) = c_session.monitor.lock() {
-        let prior = monitor.as_ref();
-        *monitor = Some(Monitor {
-            cpu_percent: prior.as_ref().map(|m| m.cpu_percent).unwrap_or(0.0),
-            memory_used_bytes: prior.as_ref().map(|m| m.memory_used_bytes).unwrap_or(0),
-            memory_total_bytes: prior
-                .as_ref()
-                .map(|m| m.memory_total_bytes)
-                .unwrap_or(0),
-            swap_used_bytes: prior.as_ref().map(|m| m.swap_used_bytes).unwrap_or(0),
-            swap_total_bytes: prior.as_ref().map(|m| m.swap_total_bytes).unwrap_or(0),
-            memory_cache_bytes: prior
-                .as_ref()
-                .map(|m| m.memory_cache_bytes)
-                .unwrap_or(0),
-            rx_bytes_per_sec: 0,
-            tx_bytes_per_sec: 0,
-            processes: prior.map(|m| m.processes.clone()).unwrap_or_default(),
-            processes_truncated: prior.map(|m| m.processes_truncated).unwrap_or(false),
-            interfaces: prior
-                .map(|m| {
-                    m.interfaces
-                        .iter()
-                        .cloned()
-                        .map(|mut c_interface| {
-                            c_interface.rx_bytes_per_sec = 0;
-                            c_interface.tx_bytes_per_sec = 0;
-                            c_interface
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            interfaces_truncated: prior
-                .map(|m| m.interfaces_truncated)
-                .unwrap_or(false),
-            error: Some(safe_error(&format!("{err:#}"))),
-            history: prior.map(|m| m.history.clone()).unwrap_or_default(),
-        });
+        let z_msg = safe_error(&format!("{err:#}"));
+        let z_next = match monitor.take().map(|c| c.data) {
+            Some(mut m) => {
+                m.rx_bytes_per_sec = 0;
+                m.tx_bytes_per_sec = 0;
+                for l_iface in &mut m.interfaces {
+                    l_iface.rx_bytes_per_sec = 0;
+                    l_iface.tx_bytes_per_sec = 0;
+                }
+                m.error = Some(z_msg);
+                m
+            }
+            None => Monitor {
+                cpu_percent: 0.0,
+                memory_used_bytes: 0,
+                memory_total_bytes: 0,
+                swap_used_bytes: 0,
+                swap_total_bytes: 0,
+                memory_cache_bytes: 0,
+                rx_bytes_per_sec: 0,
+                tx_bytes_per_sec: 0,
+                processes: Vec::new(),
+                processes_truncated: false,
+                interfaces: Vec::new(),
+                interfaces_truncated: false,
+                error: Some(z_msg),
+                history: MonitorHistory::default(),
+            },
+        };
+        *monitor = Some(CachedMonitor { data: z_next, json: None });
         c_session.bump_state();
     }
-}
-
-fn push_monitor_history(c_history: &mut MonitorHistory, c_rx: u64, c_tx: u64) {
-    if c_history.rx_bytes_per_sec.len() >= MAX_MONITOR_HISTORY {
-        c_history.rx_bytes_per_sec.pop_front();
-        c_history.tx_bytes_per_sec.pop_front();
-    }
-    c_history.rx_bytes_per_sec.push_back(c_rx);
-    c_history.tx_bytes_per_sec.push_back(c_tx);
 }
 
 fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
@@ -9819,11 +10338,14 @@ fn parse_process_stat(c_text: &str, c_page_size: u64) -> Option<RawProcess> {
 
 fn build_process_metrics(
     c_sample: &ProcSample,
-    c_old: &ProcSample,
+    c_old_processes: &[RawProcess],
     c_elapsed: f64,
 ) -> Vec<ProcessMetric> {
-    let z_old: HashMap<u32, &RawProcess> = c_old.processes.iter().map(|p| (p.pid, p)).collect();
-    let z_all: Vec<ProcessMetric> = c_sample
+    let z_old: HashMap<u32, &RawProcess> = c_old_processes.iter().map(|p| (p.pid, p)).collect();
+    let z_len = c_sample.processes.len();
+    let z_denom = c_sample.clock_ticks as f64 * c_elapsed * f64::from(c_sample.cpu_count);
+    // 先仅计算轻量 (cpu_percent, rss_bytes), 选出至多 128 个展示进程后再克隆进程名, 避免为最多 2048 个进程构造双份 String.
+    let z_scores: Vec<(f64, u64)> = c_sample
         .processes
         .iter()
         .map(|p| {
@@ -9832,50 +10354,51 @@ fn build_process_metrics(
                 .filter(|old| old.start_time == p.start_time && p.ticks >= old.ticks)
                 .map(|old| {
                     // 按整机占比 (所有逻辑 CPU 合计 100%) 并钳位到 0..=100, 避免采样时差导致单进程显示超过 100%.
-                    (p.ticks.saturating_sub(old.ticks) as f64 * 100.0
-                        / c_sample.clock_ticks as f64
-                        / c_elapsed
-                        / f64::from(c_sample.cpu_count))
-                    .clamp(0.0, 100.0)
+                    (p.ticks.saturating_sub(old.ticks) as f64 * 100.0 / z_denom).clamp(0.0, 100.0)
                 })
                 .unwrap_or(0.0);
+            (z_cpu, p.rss_bytes)
+        })
+        .collect();
+    let mut z_cpu_order: Vec<usize> = (0..z_len).collect();
+    z_cpu_order.sort_by(|a, b| {
+        z_scores[*b]
+            .0
+            .partial_cmp(&z_scores[*a].0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut z_mem_order: Vec<usize> = (0..z_len).collect();
+    z_mem_order.sort_by_key(|i| std::cmp::Reverse(z_scores[*i].1));
+    let mut z_picked = vec![false; z_len];
+    let mut z_selected = Vec::with_capacity(128.min(z_len));
+    for &i in z_cpu_order.iter().take(64).chain(z_mem_order.iter().take(64)) {
+        if !z_picked[i] {
+            z_picked[i] = true;
+            z_selected.push(i);
+        }
+    }
+    for &i in &z_cpu_order {
+        if z_selected.len() >= 128 {
+            break;
+        }
+        if !z_picked[i] {
+            z_picked[i] = true;
+            z_selected.push(i);
+        }
+    }
+    let mut z_result: Vec<ProcessMetric> = z_selected
+        .into_iter()
+        .map(|i| {
+            let p = &c_sample.processes[i];
+            let (z_cpu, z_mem) = z_scores[i];
             ProcessMetric {
                 pid: p.pid,
                 name: p.name.clone(),
                 cpu_percent: z_cpu,
-                memory_bytes: p.rss_bytes,
+                memory_bytes: z_mem,
             }
         })
         .collect();
-    let mut z_cpu_order: Vec<usize> = (0..z_all.len()).collect();
-    z_cpu_order.sort_by(|a, b| {
-        z_all[*b]
-            .cpu_percent
-            .partial_cmp(&z_all[*a].cpu_percent)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut z_mem_order: Vec<usize> = (0..z_all.len()).collect();
-    z_mem_order.sort_by_key(|i| std::cmp::Reverse(z_all[*i].memory_bytes));
-    let mut z_selected = Vec::with_capacity(128);
-    for i in z_cpu_order
-        .iter()
-        .take(64)
-        .chain(z_mem_order.iter().take(64))
-    {
-        if !z_selected.contains(i) {
-            z_selected.push(*i);
-        }
-    }
-    for i in z_cpu_order.iter() {
-        if z_selected.len() >= 128 {
-            break;
-        }
-        if !z_selected.contains(i) {
-            z_selected.push(*i);
-        }
-    }
-    let mut z_result: Vec<ProcessMetric> =
-        z_selected.into_iter().map(|i| z_all[i].clone()).collect();
     z_result.sort_by(|a, b| {
         b.cpu_percent
             .partial_cmp(&a.cpu_percent)
@@ -9936,20 +10459,11 @@ fn build_interface_metrics(
                 tx_bytes: current.tx_bytes,
                 rx_bytes_per_sec: z_rx_rate,
                 tx_bytes_per_sec: z_tx_rate,
-                history: InterfaceHistory::default(),
+                history: RateHistory::default(),
             }
         })
         .collect();
     (z_interfaces, z_rx_total, z_tx_total)
-}
-
-fn push_interface_history(c_history: &mut InterfaceHistory, c_rx: u64, c_tx: u64) {
-    if c_history.rx_bytes_per_sec.len() >= MAX_MONITOR_HISTORY {
-        c_history.rx_bytes_per_sec.pop_front();
-        c_history.tx_bytes_per_sec.pop_front();
-    }
-    c_history.rx_bytes_per_sec.push_back(c_rx);
-    c_history.tx_bytes_per_sec.push_back(c_tx);
 }
 
 #[cfg(test)]
@@ -9958,17 +10472,17 @@ mod tests {
     use super::{
         AUTO_RECONNECT_MAX_ATTEMPTS, AUTO_RECONNECT_STABLE_SECS, AutoReconnectCheck, Backend,
         InterfaceSample, MONITOR_SCRIPT, Monitor, MonitorHistory, ResumeSessionIdentity,
-        SshLinkState, Task, Terminal, TerminalColor, ansi_rgb, auto_reconnect_delay_ms,
-        build_interface_metrics, build_posix_cp_script, build_posix_rm_script,
-        check_local_download_metadata, collect_viewport_runs, color_hex, ensure_task_running_locked,
-        is_browse_retryable, is_permanent_monitor_exit, is_pool_retired, is_transfer_cancelled,
-        is_transfer_retryable, is_virtual_interface, is_windows_reserved_name, line_pending,
-        mcp_cursor_sequence, mcp_monitor_summary, next_auto_reconnect_streak,
-        normalize_terminal_command, parse_osc7_cwd, parse_proc_sample, posix_single_quote,
-        read_directory_pages, read_remote_entries, remote_part_path, run_data, runs_to_json,
-        select_screen_cells, should_auto_reconnect, sleep_gap_secs, strip_bracketed_paste_end,
-        strip_verbatim_str, trim_file_time_cache, validate_windows_path_segment,
-        watch_sleep_duration,
+        SshLinkState, Task, Terminal, TerminalColor, ansi_rgb, apply_directory_progress_snapshot,
+        apply_progress_update, auto_reconnect_delay_ms, build_interface_metrics,
+        build_posix_cp_script, build_posix_rm_script, check_local_download_metadata,
+        collect_viewport_runs, color_hex, ensure_task_running_locked, is_browse_retryable,
+        is_permanent_monitor_exit, is_pool_retired, is_transfer_cancelled, is_transfer_retryable,
+        is_virtual_interface, is_windows_reserved_name, line_pending, mcp_cursor_sequence,
+        mcp_monitor_summary, next_auto_reconnect_streak, normalize_terminal_command,
+        parse_osc7_cwd, parse_proc_sample, posix_single_quote, read_directory_pages,
+        read_remote_entries, remote_part_path, run_data, runs_to_json, select_screen_cells,
+        should_auto_reconnect, sleep_gap_secs, strip_bracketed_paste_end, strip_verbatim_str,
+        trim_file_time_cache, validate_windows_path_segment, watch_sleep_duration,
     };
     use crate::transfer::{
         PoolError,
@@ -10341,7 +10855,6 @@ mod tests {
                 mcp_allowed: false,
             },
             created_at_ms: 0,
-            created_at: z_t0,
             source: "user".into(),
             client: String::new(),
             kind: "upload".into(),
@@ -10372,8 +10885,14 @@ mod tests {
             error: Some("重连中".into()),
             cancel: Some(z_cancel_tx),
             revision: 1,
+            rev_atomic: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             state_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            tasks_rev: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             running_transfers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            running_transfer: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            done_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            task_output_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tracked_output_bytes: 0,
             counted_running: false,
         };
         ensure_task_running_locked(&mut z_task);
@@ -11136,6 +11655,259 @@ mod tests {
             assert_eq!(l_tab1_after["status"], json!("empty"));
             assert!(l_tab1_after["connection_id"].is_null());
         });
+        let _ = std::fs::remove_dir_all(&z_dir);
+    }
+
+    #[test]
+    fn p0_4_directory_progress_no_double_decay_and_single_bump() {
+        use crate::model::{AdminPassword, AuthMethod, Connection};
+        use crate::transfer::{DirectoryProgressSnapshot, ProgressUpdate};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        };
+        use std::time::{Duration, Instant};
+
+        let z_t0 = Instant::now();
+        let (z_cancel_tx, _z_cancel_rx) = tokio::sync::oneshot::channel();
+        let mut z_task = Task {
+            task_id: "dir-p04".into(),
+            session_id: "s1".into(),
+            connection: Connection {
+                id: "c1".into(),
+                name: "demo".into(),
+                group: "默认".into(),
+                host: "127.0.0.1".into(),
+                port: 22,
+                username: "root".into(),
+                auth: AuthMethod::Password,
+                private_key_path: None,
+                proxy_id: None,
+                admin_password: AdminPassword::None,
+                mcp_allowed: false,
+            },
+            created_at_ms: 0,
+            source: "user".into(),
+            client: String::new(),
+            kind: "upload".into(),
+            label: "/data".into(),
+            local: String::new(),
+            started_at_ms: None,
+            finished_at_ms: None,
+            status: "preparing".into(),
+            bytes: 0,
+            total: None,
+            speed_bytes_per_sec: 0,
+            last_progress_at: z_t0,
+            directory: true,
+            files_done: 0,
+            files_failed: 0,
+            files_total: 0,
+            current: String::new(),
+            file_bytes: 0,
+            file_total: 0,
+            transfer_diagnostics: None,
+            transfer_retries: 0,
+            last_transfer_error: None,
+            via_main_link: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            exit_code: None,
+            error: None,
+            cancel: Some(z_cancel_tx),
+            revision: 1,
+            rev_atomic: Arc::new(AtomicU64::new(1)),
+            state_rev: Arc::new(AtomicU64::new(1)),
+            tasks_rev: Arc::new(AtomicU64::new(1)),
+            running_transfers: Arc::new(AtomicUsize::new(0)),
+            running_transfer: Arc::new(AtomicBool::new(false)),
+            done_notify: Arc::new(tokio::sync::Notify::new()),
+            task_output_bytes: Arc::new(AtomicUsize::new(0)),
+            tracked_output_bytes: 0,
+            counted_running: false,
+        };
+
+        // 1) 尚未收到数据回调前, 目录级快照仅在速度为 0 时提供兜底初值.
+        let z_has_data = AtomicBool::new(false);
+        assert!(apply_directory_progress_snapshot(
+            &mut z_task,
+            DirectoryProgressSnapshot {
+                current_file: "init.bin".into(),
+                files_total: 10,
+                files_done: 0,
+                files_failed: 0,
+                bytes_done: 0,
+                bytes_total: 2_000_000,
+                speed_bytes_per_sec: 2_000_000,
+            },
+            false,
+            z_has_data.load(Ordering::Acquire),
+        ));
+        assert_eq!(z_task.status, "running");
+        assert_eq!(z_task.speed_bytes_per_sec, 2_000_000);
+
+        // 2) 数据流 ProgressSink 推进后, 置位 has_data_progress 并由数据回调独占速率与 last_progress_at.
+        apply_progress_update(
+            &mut z_task,
+            ProgressUpdate {
+                reported_bytes: 512_000,
+                actual_bytes: 512_000,
+                total_bytes: 2_000_000,
+                speed_bytes_per_sec: 10_000_000,
+                is_data: true,
+                committed: false,
+            },
+            false,
+            true,
+            Some(&z_has_data),
+        );
+        assert!(z_has_data.load(Ordering::Acquire));
+        assert_eq!(z_task.speed_bytes_per_sec, 10_000_000);
+        let z_ts_before = Instant::now().checked_sub(Duration::from_millis(800)).unwrap_or(z_t0);
+        z_task.last_progress_at = z_ts_before;
+        let z_rev_before = z_task.revision;
+
+        // 3) 目录级快照只更新文件计数与当前文件名, 严禁覆写速率或重置 last_progress_at (防止双衰减), 且仅单次 bump.
+        assert!(apply_directory_progress_snapshot(
+            &mut z_task,
+            DirectoryProgressSnapshot {
+                current_file: "a.bin".into(),
+                files_total: 10,
+                files_done: 3,
+                files_failed: 0,
+                bytes_done: 512_000,
+                bytes_total: 2_000_000,
+                speed_bytes_per_sec: 1_234_567,
+            },
+            false,
+            z_has_data.load(Ordering::Acquire),
+        ));
+        assert_eq!(z_task.files_done, 3);
+        assert_eq!(z_task.current, "a.bin");
+        assert_eq!(z_task.speed_bytes_per_sec, 10_000_000, "目录快照不得用衰减速率覆写实时数据速率");
+        assert_eq!(z_task.last_progress_at, z_ts_before, "目录快照不得重置 last_progress_at");
+        assert_eq!(z_task.revision, z_rev_before + 1, "单次目录快照只应触发 1 次 bump");
+
+        // 4) 重复或滞后字节快照不得回退 bytes, 也不得重复 bump.
+        assert!(!apply_directory_progress_snapshot(
+            &mut z_task,
+            DirectoryProgressSnapshot {
+                current_file: "a.bin".into(),
+                files_total: 10,
+                files_done: 3,
+                files_failed: 0,
+                bytes_done: 400_000,
+                bytes_total: 2_000_000,
+                speed_bytes_per_sec: 500_000,
+            },
+            false,
+            z_has_data.load(Ordering::Acquire),
+        ));
+        assert_eq!(z_task.bytes, 512_000);
+        assert_eq!(z_task.revision, z_rev_before + 1);
+    }
+
+    #[test]
+    fn p1_2_state_snapshot_section_revisions_and_cache_reuse() {
+        use crate::config::ConfigStore;
+        use crate::model::{Actor, AdminPassword, AuthMethod, Connection};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let z_rt = tokio::runtime::Runtime::new().unwrap();
+        let z_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let z_dir = std::env::temp_dir().join(format!(
+            "hipshell-test-p12-snapshot-{}-{z_nanos}",
+            std::process::id()
+        ));
+        let z_store = Arc::new(ConfigStore::load(z_dir.clone()).unwrap());
+        let z_backend = Backend::new(z_store.clone());
+
+        // 1) 无变化时连续读取 state_snapshot 应全部复用同一 Arc 缓存.
+        let z_s1 = z_backend.state_snapshot().unwrap();
+        let z_s2 = z_backend.state_snapshot().unwrap();
+        assert_eq!(z_s1.connections_rev, z_s2.connections_rev);
+        assert_eq!(z_s1.proxies_rev, z_s2.proxies_rev);
+        assert_eq!(z_s1.settings_rev, z_s2.settings_rev);
+        assert_eq!(z_s1.commands_rev, z_s2.commands_rev);
+        assert_eq!(z_s1.sessions_rev, z_s2.sessions_rev);
+        assert_eq!(z_s1.tasks_rev, z_s2.tasks_rev);
+        assert_eq!(z_s1.mcp_status_rev, z_s2.mcp_status_rev);
+        assert!(Arc::ptr_eq(&z_s1.connections, &z_s2.connections));
+        assert!(Arc::ptr_eq(&z_s1.proxies, &z_s2.proxies));
+        assert!(Arc::ptr_eq(&z_s1.settings, &z_s2.settings));
+        assert!(Arc::ptr_eq(&z_s1.quick_commands, &z_s2.quick_commands));
+        assert!(Arc::ptr_eq(&z_s1.command_groups, &z_s2.command_groups));
+        assert!(Arc::ptr_eq(&z_s1.sessions, &z_s2.sessions));
+        assert!(Arc::ptr_eq(&z_s1.tasks, &z_s2.tasks));
+        assert!(Arc::ptr_eq(&z_s1.mcp_status, &z_s2.mcp_status));
+
+        // 2) 仅修改设置: 仅 settings_rev 递增, 其余分区零重建且 settings_raw 立即生效.
+        z_store.set_dark_theme(false).unwrap();
+        assert!(!z_backend.settings_raw().dark_theme);
+        let z_s3 = z_backend.state_snapshot().unwrap();
+        assert!(z_s3.settings_rev > z_s2.settings_rev);
+        assert!(!Arc::ptr_eq(&z_s3.settings, &z_s2.settings));
+        assert!(Arc::ptr_eq(&z_s3.connections, &z_s2.connections));
+        assert!(Arc::ptr_eq(&z_s3.proxies, &z_s2.proxies));
+        assert!(Arc::ptr_eq(&z_s3.quick_commands, &z_s2.quick_commands));
+        assert!(Arc::ptr_eq(&z_s3.sessions, &z_s2.sessions));
+        assert!(Arc::ptr_eq(&z_s3.tasks, &z_s2.tasks));
+        assert!(Arc::ptr_eq(&z_s3.mcp_status, &z_s2.mcp_status));
+
+        // 3) 仅新增标签: 仅 sessions_rev 递增, 其余分区保持复用.
+        z_rt.block_on(async {
+            z_backend.call("new_tab", json!({}), Actor::User).await.unwrap();
+        });
+        let z_s4 = z_backend.state_snapshot().unwrap();
+        assert!(z_s4.sessions_rev > z_s3.sessions_rev);
+        assert!(!Arc::ptr_eq(&z_s4.sessions, &z_s3.sessions));
+        assert!(Arc::ptr_eq(&z_s4.connections, &z_s3.connections));
+        assert!(Arc::ptr_eq(&z_s4.settings, &z_s3.settings));
+        assert!(Arc::ptr_eq(&z_s4.tasks, &z_s3.tasks));
+
+        // 4) 修改连接: connections 与联动分区 settings/sessions 同步刷新, proxies/commands/tasks/mcp 仍复用.
+        z_store
+            .save(
+                Connection {
+                    id: String::new(),
+                    name: "snap-srv".into(),
+                    host: "10.0.0.5".into(),
+                    port: 22,
+                    username: "root".into(),
+                    group: "测试".into(),
+                    auth: AuthMethod::Password,
+                    private_key_path: None,
+                    mcp_allowed: false,
+                    proxy_id: None,
+                    admin_password: AdminPassword::None,
+                },
+                None,
+            )
+            .unwrap();
+        let z_s5 = z_backend.state_snapshot().unwrap();
+        assert!(z_s5.connections_rev > z_s4.connections_rev);
+        assert!(z_s5.settings_rev > z_s4.settings_rev);
+        assert!(z_s5.sessions_rev > z_s4.sessions_rev);
+        assert!(Arc::ptr_eq(&z_s5.proxies, &z_s4.proxies));
+        assert!(Arc::ptr_eq(&z_s5.quick_commands, &z_s4.quick_commands));
+        assert!(Arc::ptr_eq(&z_s5.tasks, &z_s4.tasks));
+        assert!(Arc::ptr_eq(&z_s5.mcp_status, &z_s4.mcp_status));
+
+        // 5) state_json(Actor::User) 与 state_snapshot() 保持字段语义一致.
+        let z_json = z_rt
+            .block_on(z_backend.call("state", json!({}), Actor::User))
+            .unwrap();
+        assert_eq!(z_json["connections"], *z_s5.connections);
+        assert_eq!(z_json["settings"], *z_s5.settings);
+        assert_eq!(z_json["sessions"], *z_s5.sessions);
+        assert_eq!(z_json["proxies"], *z_s5.proxies);
+        assert_eq!(z_json["quick_commands"], *z_s5.quick_commands);
+
         let _ = std::fs::remove_dir_all(&z_dir);
     }
 }

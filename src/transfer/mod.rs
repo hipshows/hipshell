@@ -171,38 +171,6 @@ impl Drop for ClosingSftpChannel {
     }
 }
 
-/// 在独立后台任务内完成 `RusshSftpV3::start_on_channel`:
-/// 即使调用方在 `select!`/超时/任务 `abort` 中提前丢弃 Future, 后台任务仍会收尾关闭或中止迟到通道, 杜绝 `MaxSessions` 泄漏.
-async fn start_sftp_on_channel_drop_safe(
-    channel: russh::Channel<client::Msg>,
-    deadline: tokio::time::Instant,
-) -> Result<Arc<dyn SftpClient>> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        close_channel_detached(channel);
-        return Err(PoolError::ChannelOpenTimeout.into());
-    }
-    let (tx, rx) = oneshot::channel::<Result<Arc<dyn SftpClient>>>();
-    tokio::spawn(async move {
-        if tx.is_closed() {
-            close_channel_detached(channel);
-            return;
-        }
-        let res = RusshSftpV3::start_on_channel(channel, remaining)
-            .await
-            .map(|c| Arc::new(c) as Arc<dyn SftpClient>)
-            .context("初始化 SFTP 通道失败");
-        if let Err(Ok(unsent_client)) = tx.send(res) {
-            unsent_client.abort();
-        }
-    });
-    match tokio::time::timeout_at(deadline, rx).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(PoolError::LinkClosed.into()),
-        Err(_) => Err(PoolError::ChannelOpenTimeout.into()),
-    }
-}
-
 /// 在持有 `Arc<client::Handle<H>>` 的连接上防泄漏地打开 SFTP v3 通道:
 /// 将 `channel_open_session` 与 SFTP 握手整体托管给独立后台任务, 任何外层取消/超时均自动关闭迟到通道并追踪陈旧挂起数.
 pub async fn open_sftp_channel_v3_arc<H: client::Handler + 'static>(
@@ -290,19 +258,6 @@ pub type TransferDisconnectHook = Arc<dyn Fn(&TransferLinkDisconnect) + Send + S
 /// 建连/重协商时用于复核 MCP 授权是否仍然有效的回调类型.
 pub type McpPermitCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// 在已认证的 `russh` 会话句柄上打开 SFTP v3 通道并完成握手 (保留 `russh::Error::ChannelOpenFailure` 以便池识别限额).
-pub async fn open_sftp_channel_v3<H: client::Handler + 'static>(
-    handle: &client::Handle<H>,
-    timeout: Duration,
-) -> Result<Arc<dyn SftpClient>> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let channel = tokio::time::timeout_at(deadline, handle.channel_open_session())
-        .await
-        .map_err(|_| Error::from(PoolError::ChannelOpenTimeout))?
-        .context("打开 SFTP 通道失败")?;
-    start_sftp_on_channel_drop_safe(channel, deadline).await
-}
-
 /// 使用密码执行 SSH 认证 (供主连接与独立传输连接共用).
 pub async fn authenticate_password<H: client::Handler>(
     handle: &mut client::Handle<H>,
@@ -355,10 +310,6 @@ fn host_key_fingerprint(key: &PublicKeyOrCertificate) -> String {
             .fingerprint(HashAlg::Sha256)
             .to_string(),
     }
-}
-
-fn sanitize_line(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(512).collect()
 }
 
 // ============================================================================
@@ -451,7 +402,7 @@ impl client::Handler for TransferSshHandler {
     ) -> std::result::Result<(), Self::Error> {
         let (summary, raw_reason, result) = match reason {
             client::DisconnectReason::ReceivedDisconnect(info) => {
-                let msg = sanitize_line(&info.message);
+                let msg = transport::sanitize_single_line(&info.message);
                 (
                     format!("服务器断开 ({:?}) {msg}", info.reason_code),
                     format!("ReceivedDisconnect({:?}: {msg})", info.reason_code),
@@ -459,7 +410,7 @@ impl client::Handler for TransferSshHandler {
                 )
             }
             client::DisconnectReason::Error(err) => {
-                let raw = sanitize_line(&err.to_string());
+                let raw = transport::sanitize_single_line(&err.to_string());
                 (format!("独立传输连接异常断开: {raw}"), raw, Err(err))
             }
         };
@@ -960,11 +911,10 @@ impl SessionTransferHub {
                 .unwrap_or_else(PoisonError::into_inner);
             (state.active.clone(), state.draining.clone())
         };
-        if let Some(pool) = active {
-            let snap = pool.snapshot();
-            if snap.active_links > 0 || snap.draining_links > 0 {
-                return false;
-            }
+        if let Some(pool) = active
+            && pool.has_dedicated_links()
+        {
+            return false;
         }
         if draining.is_empty() {
             return true;
@@ -972,8 +922,7 @@ impl SessionTransferHub {
         let mut any_dedicated = false;
         let mut finished_ids = Vec::new();
         for (id, pool) in &draining {
-            let snap = pool.snapshot();
-            if snap.active_links > 0 || snap.draining_links > 0 {
+            if pool.has_dedicated_links() {
                 any_dedicated = true;
             } else {
                 finished_ids.push(*id);
@@ -1002,10 +951,7 @@ impl SessionTransferHub {
         }
         let finished_ids: Vec<u64> = candidates
             .into_iter()
-            .filter_map(|(id, pool)| {
-                let snap = pool.snapshot();
-                (snap.active_links == 0 && snap.draining_links == 0).then_some(id)
-            })
+            .filter_map(|(id, pool)| (!pool.has_dedicated_links()).then_some(id))
             .collect();
         if finished_ids.is_empty() {
             return;
@@ -1156,8 +1102,7 @@ impl SessionTransferHub {
         }
         if let Some(old) = old_pool {
             old.retire_graceful();
-            let snap = old.snapshot();
-            if snap.active_links > 0 || snap.draining_links > 0 {
+            if old.has_dedicated_links() {
                 let mut must_force_close = false;
                 {
                     let mut state = self

@@ -7,10 +7,18 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     // 锁中毒只在持锁线程 panic 后出现, 数据仍可用, 统一直接取回而不逐处转换为错误.
-    sync::{Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
+
+#[inline]
+pub(crate) fn lock_unpoison<T>(c_mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    c_mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 // 终端历史行数可选值; 每行约占 列数 x 32 字节, 1 万行 160 列约 50 MiB.
@@ -134,12 +142,25 @@ struct Volatile {
     proxies: Option<Vec<Proxy>>,
 }
 
+// 单个连接文件的解析缓存: 外层按 (mtime, len) 校验, 外部修改磁盘文件时立即失效重读.
+struct CachedConnectionFile {
+    conn: Connection,
+    password_encoded: String,
+    admin_encoded: String,
+}
+
 pub struct ConfigStore {
     directory: PathBuf,
     state: Mutex<Volatile>,
     write_lock: Mutex<()>,
-    // 连接文件解析缓存: 路径 -> (修改时间, 大小, 内容). 状态每 500ms 刷新一次, 文件未变时不再重复读取和解析.
-    file_cache: Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, serde_json::Value)>>,
+    // 操作日志独立串行锁, 与配置/设置读写彻底解耦.
+    log_lock: Mutex<()>,
+    // 分区原子修订号: 供桌面端状态快照按需复用未变分区.
+    connections_rev: AtomicU64,
+    proxies_rev: AtomicU64,
+    settings_rev: AtomicU64,
+    // 连接文件解析缓存: 路径 -> (修改时间, 大小, 已解析连接与密文密码), 避免热路径重复反序列化与 MD5 校验.
+    file_cache: Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<CachedConnectionFile>)>>,
 }
 
 impl ConfigStore {
@@ -177,7 +198,7 @@ impl ConfigStore {
             None
         };
         let mut z_settings: AppSettings = match &z_raw {
-            Some(l_raw) => serde_json::from_value(l_raw.clone()).context("解析配置 JSON 失败")?,
+            Some(l_raw) => AppSettings::deserialize(l_raw).context("解析配置 JSON 失败")?,
             None => AppSettings::default(),
         };
         normalize_settings(&mut z_settings);
@@ -194,45 +215,67 @@ impl ConfigStore {
                 proxies: None,
             }),
             write_lock: Mutex::new(()),
+            log_lock: Mutex::new(()),
+            connections_rev: AtomicU64::new(1),
+            proxies_rev: AtomicU64::new(1),
+            settings_rev: AtomicU64::new(1),
             file_cache: Mutex::new(HashMap::new()),
         })
     }
 
-    fn local_path(&self, c_id: &str) -> Result<Option<PathBuf>> {
-        Ok(self.local_record(c_id)?.map(|c| c.0))
+    pub fn connections_revision(&self) -> u64 {
+        self.connections_rev.load(Ordering::Acquire)
     }
 
-    // 返回已解析内容, 读取连接时不必再次打开和解析同一文件.
-    // 文件修改时间与大小都未变时直接返回缓存; 进程内每次保存或删除后主动移除对应缓存条目, 避免同精度时间戳内等长覆写命中旧缓存.
-    fn read_cached(&self, c_path: &Path) -> Result<serde_json::Value> {
-        let z_meta = fs::symlink_metadata(c_path).context("读取配置文件信息失败")?;
+    pub fn proxies_revision(&self) -> u64 {
+        self.proxies_rev.load(Ordering::Acquire)
+    }
+
+    pub fn settings_revision(&self) -> u64 {
+        self.settings_rev.load(Ordering::Acquire)
+    }
+
+    // 仅读内存配置快照, 不触发磁盘目录扫描或最近连接过滤, 供启动期与单字段读取零 I/O 使用.
+    pub fn settings_raw(&self) -> AppSettings {
+        lock_unpoison(&self.state).settings.clone()
+    }
+
+    // 单次 symlink_metadata 校验并缓存已解析连接与密文密码; 进程内每次保存或删除后主动移除缓存条目.
+    fn read_cached_connection(&self, c_path: &Path) -> Result<Option<Arc<CachedConnectionFile>>> {
+        let z_meta = match fs::symlink_metadata(c_path) {
+            Ok(l_meta) => l_meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).context("读取配置文件信息失败"),
+        };
+        ensure!(z_meta.file_type().is_file(), "路径必须是普通文件");
+        ensure!(z_meta.len() <= MAX_FILE_SIZE, "文件超过 1 MiB 限制");
         let z_key = (z_meta.modified().ok(), z_meta.len());
-        if let Some((l_time, l_len, l_value)) = self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).get(c_path) {
+        if let Some((l_time, l_len, l_entry)) = lock_unpoison(&self.file_cache).get(c_path) {
             if (*l_time, *l_len) == z_key && l_time.is_some() {
-                return Ok(l_value.clone());
+                return Ok(Some(l_entry.clone()));
             }
         }
-        let z_value: serde_json::Value = read_json_limited(c_path)?;
-        self.file_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(c_path.to_owned(), (z_key.0, z_key.1, z_value.clone()));
-        Ok(z_value)
-    }
-
-    // 每个连接一个 {id}_connect_config.json (FinalShell 格式 + hipshell 扩展字段), 不存在时返回 None.
-    fn local_record(&self, c_id: &str) -> Result<Option<(PathBuf, serde_json::Value)>> {
-        let z_path = native_path(&self.directory, c_id)?;
-        if !z_path.exists() {
-            return Ok(None);
-        }
-        let z_value = self.read_cached(&z_path)?;
-        Ok(Some((z_path, z_value)))
+        let z_bytes = read_limited_bytes_from_file(c_path)?;
+        let z_value: serde_json::Value =
+            serde_json::from_slice(&z_bytes).context("解析配置 JSON 失败")?;
+        let z_conn = connection_from_value(&z_value).context("读取连接配置失败")?;
+        let z_password_encoded = match z_value.get("password") {
+            None => String::new(),
+            Some(l_val) => l_val.as_str().context("解析 FinalShell 密码失败")?.to_owned(),
+        };
+        let z_admin_encoded = stored_admin(&z_value).to_owned();
+        let z_entry = Arc::new(CachedConnectionFile {
+            conn: z_conn,
+            password_encoded: z_password_encoded,
+            admin_encoded: z_admin_encoded,
+        });
+        lock_unpoison(&self.file_cache).insert(c_path.to_owned(), (z_key.0, z_key.1, z_entry.clone()));
+        Ok(Some(z_entry))
     }
 
     pub fn settings(&self) -> Result<AppSettings> {
         let mut z_settings = {
-            let l_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let l_state = lock_unpoison(&self.state);
             let mut l_settings = l_state.settings.clone();
             if let Some(l_conns) = l_state.connections.as_ref() {
                 if !l_settings.recent_connections.is_empty() {
@@ -243,12 +286,11 @@ impl ConfigStore {
             }
             l_settings
         };
+        // 连接列表尚未冷加载时仅按需核对最多 20 条最近连接, 避免启动期触发全目录扫描.
         if !z_settings.recent_connections.is_empty() {
-            let z_conns = self.list();
-            let z_ids: HashSet<&str> = z_conns.iter().map(|c| c.id.as_str()).collect();
             z_settings
                 .recent_connections
-                .retain(|c_id| z_ids.contains(c_id.as_str()));
+                .retain(|c_id| self.get(c_id).is_ok());
         }
         Ok(z_settings)
     }
@@ -356,7 +398,7 @@ impl ConfigStore {
         );
         let z_old = c_old.trim();
         let z_connections = self.list();
-        let mut z_groups = self.settings()?.connection_groups;
+        let mut z_groups = self.settings_raw().connection_groups;
         let z_exists = |c: &str| z_groups.iter().any(|l| l == c) || z_connections.iter().any(|l| l.group == c);
         if z_old.is_empty() {
             ensure!(!z_exists(z_name) && z_name != "默认", "分组名称重复");
@@ -423,27 +465,33 @@ impl ConfigStore {
 
     // 修改函数返回是否有变化; 无变化时不写文件.
     fn update_settings(&self, c_change: impl FnOnce(&mut AppSettings) -> bool) -> Result<()> {
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         self.update_settings_locked(c_change)
     }
 
     // 调用方持有 write_lock, 连接文件操作和设置更新可以串行提交.
     fn update_settings_locked(&self, c_change: impl FnOnce(&mut AppSettings) -> bool) -> Result<()> {
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         let mut z_settings = z_state.settings.clone();
         if !c_change(&mut z_settings) {
             return Ok(());
         }
         write_json_atomic(&self.directory.join("settings.json"), &z_settings)?;
-        if z_state.settings.connection_order != z_settings.connection_order {
+        let z_order_changed = z_state.settings.connection_order != z_settings.connection_order;
+        if z_order_changed {
             z_state.connections = None;
         }
         z_state.settings = z_settings;
+        drop(z_state);
+        self.settings_rev.fetch_add(1, Ordering::Release);
+        if z_order_changed {
+            self.connections_rev.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
     pub fn record_recent(&self, c_id: &str) -> Result<()> {
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         self.get(c_id)?;
         self.update_settings_locked(|c| {
             if c.recent_connections.first().is_some_and(|l| l == c_id) {
@@ -458,7 +506,7 @@ impl ConfigStore {
 
     // c_id 为 None 时清空全部最近连接, 否则只移除该条; 无变化不写盘.
     pub fn clear_recent(&self, c_id: Option<&str>) -> Result<()> {
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         self.clear_recent_locked(c_id)
     }
 
@@ -471,11 +519,11 @@ impl ConfigStore {
     }
 
     pub fn list(&self) -> Vec<Connection> {
-        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).connections.as_ref() {
+        if let Some(z_cached) = lock_unpoison(&self.state).connections.as_ref() {
             return z_cached.clone();
         }
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).connections.as_ref() {
+        let _z_write = lock_unpoison(&self.write_lock);
+        if let Some(z_cached) = lock_unpoison(&self.state).connections.as_ref() {
             return z_cached.clone();
         }
         let mut z_connections = Vec::new();
@@ -500,7 +548,7 @@ impl ConfigStore {
                 z_connections.push(z_conn);
             }
         }
-        let mut z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut z_state = lock_unpoison(&self.state);
         let z_order_pos: HashMap<&str, usize> = z_state
             .settings
             .connection_order
@@ -515,10 +563,10 @@ impl ConfigStore {
     }
 
     pub fn get(&self, c_id: &str) -> Result<Connection> {
-        let (_, z_value) = self.local_record(c_id)?.context("连接配置不存在")?;
-        let z_conn = connection_from_value(&z_value).context("读取连接配置失败")?;
-        ensure!(z_conn.id == c_id, "连接 ID 与文件名不一致");
-        Ok(z_conn)
+        let z_path = native_path(&self.directory, c_id)?;
+        let z_entry = self.read_cached_connection(&z_path)?.context("连接配置不存在")?;
+        ensure!(z_entry.conn.id == c_id, "连接 ID 与文件名不一致");
+        Ok(z_entry.conn.clone())
     }
 
     pub fn save(&self, c_conn: Connection, c_secret: Option<&str>) -> Result<Connection> {
@@ -554,10 +602,14 @@ impl ConfigStore {
         }
         c_conn.validate()?;
         let z_path = native_path(&self.directory, &c_conn.id)?;
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let z_local_path = self.local_path(&c_conn.id)?;
-        let (z_existing, z_original, z_expected) = if let Some(z_path) = z_local_path.as_ref() {
-            let z_bytes = read_limited_bytes(z_path)?;
+        let _z_write = lock_unpoison(&self.write_lock);
+        let z_overwrite = match fs::symlink_metadata(&z_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err).context("读取配置文件信息失败"),
+        };
+        let (z_existing, z_original, z_expected) = if z_overwrite {
+            let z_bytes = read_limited_bytes(&z_path)?;
             let z_value: serde_json::Value = serde_json::from_slice(&z_bytes)?;
             let z_conn = connection_from_value(&z_value)?;
             ensure!(z_conn.id == c_conn.id, "连接 ID 与文件名不一致");
@@ -595,10 +647,11 @@ impl ConfigStore {
             z_file_password,
             c_admin,
             z_expected.as_deref(),
-            z_local_path.is_some(),
+            z_overwrite,
         )?;
-        self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).connections = None;
+        lock_unpoison(&self.file_cache).remove(&z_path);
+        lock_unpoison(&self.state).connections = None;
+        self.connections_rev.fetch_add(1, Ordering::Release);
         Ok(c_conn)
     }
 
@@ -662,31 +715,33 @@ impl ConfigStore {
 
     // 读取连接文件中保存的密码 (私钥连接为私钥口令).
     pub fn secret(&self, c_id: &str) -> Result<Option<Zeroizing<String>>> {
-        let z_conn = self.get(c_id)?;
-        if z_conn.auth == AuthMethod::KeyboardInteractive {
+        let z_path = native_path(&self.directory, c_id)?;
+        let z_entry = self.read_cached_connection(&z_path)?.context("连接配置不存在")?;
+        ensure!(z_entry.conn.id == c_id, "连接 ID 与文件名不一致");
+        if z_entry.conn.auth == AuthMethod::KeyboardInteractive || z_entry.password_encoded.is_empty() {
             return Ok(None);
         }
-        let z_path = self.local_path(c_id)?.context("连接配置不存在")?;
-        crate::finalshell::native_secret(&z_path, 0)
+        Ok(Some(Zeroizing::new(crate::finalshell::decrypt_password(&z_entry.password_encoded)?)))
     }
 
     // 读取单独设置的管理员密码, 未设置时返回 None.
     pub fn admin_secret(&self, c_id: &str) -> Result<Option<Zeroizing<String>>> {
-        let (_, z_value) = self.local_record(c_id)?.context("连接配置不存在")?;
-        let z_encoded = stored_admin(&z_value);
-        if z_encoded.is_empty() {
+        let z_path = native_path(&self.directory, c_id)?;
+        let z_entry = self.read_cached_connection(&z_path)?.context("连接配置不存在")?;
+        if z_entry.admin_encoded.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Zeroizing::new(crate::finalshell::decrypt_password(z_encoded)?)))
+        Ok(Some(Zeroizing::new(crate::finalshell::decrypt_password(&z_entry.admin_encoded)?)))
     }
 
     pub fn remove(&self, c_id: &str) -> Result<()> {
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         self.get(c_id)?;
         let z_path = native_path(&self.directory, c_id)?;
         retry_windows_io(|| fs::remove_file(&z_path)).context("删除连接配置失败")?;
-        self.file_cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&z_path);
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).connections = None;
+        lock_unpoison(&self.file_cache).remove(&z_path);
+        lock_unpoison(&self.state).connections = None;
+        self.connections_rev.fetch_add(1, Ordering::Release);
         self.update_settings_locked(|c| {
             let l_recent = c.recent_connections.len();
             let l_order = c.connection_order.len();
@@ -714,22 +769,26 @@ impl ConfigStore {
     }
 
     pub(super) fn native_record(&self, c_id: &str) -> Result<Option<serde_json::Value>> {
-        let z_path = self.local_path(c_id)?.context("连接配置不存在")?;
-        Ok(Some(read_json_limited(&z_path)?))
+        let z_path = native_path(&self.directory, c_id)?;
+        match fs::symlink_metadata(&z_path) {
+            Ok(_) => Ok(Some(read_json_limited(&z_path)?)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("连接配置不存在"),
+            Err(err) => Err(err).context("读取配置文件信息失败"),
+        }
     }
 
     // 代理列表保存在 proxies.json; 返回给界面时不含密码, 只标记是否已设置.
     pub fn proxies(&self) -> Result<Vec<Proxy>> {
-        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies.as_ref() {
+        if let Some(z_cached) = lock_unpoison(&self.state).proxies.as_ref() {
             return Ok(z_cached.clone());
         }
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         self.proxies_locked()
     }
 
     // 调用方已持 write_lock, 缺失缓存时从磁盘加载并回填写穿缓存.
     fn proxies_locked(&self) -> Result<Vec<Proxy>> {
-        if let Some(z_cached) = self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies.as_ref() {
+        if let Some(z_cached) = lock_unpoison(&self.state).proxies.as_ref() {
             return Ok(z_cached.clone());
         }
         let z_path = self.directory.join("proxies.json");
@@ -738,7 +797,7 @@ impl ConfigStore {
         } else {
             read_json_limited(&z_path)?
         };
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies.clone());
+        lock_unpoison(&self.state).proxies = Some(z_proxies.clone());
         Ok(z_proxies)
     }
 
@@ -760,7 +819,7 @@ impl ConfigStore {
         );
         ensure!(c_proxy.port != 0, "代理端口不能为 0");
         ensure!(c_proxy.username.len() <= 255 && !c_proxy.username.chars().any(char::is_control), "代理用户名无效");
-        let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _z_write = lock_unpoison(&self.write_lock);
         let mut z_proxies = self.proxies_locked()?;
         ensure!(!z_proxies.iter().any(|c| c.name == c_proxy.name && c.id != c_proxy.id), "代理名称重复");
         let z_existing = z_proxies.iter().position(|c| !c_proxy.id.is_empty() && c.id == c_proxy.id);
@@ -782,20 +841,22 @@ impl ConfigStore {
             }
         }
         write_json_atomic(&self.directory.join("proxies.json"), &z_proxies)?;
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies);
+        lock_unpoison(&self.state).proxies = Some(z_proxies);
+        self.proxies_rev.fetch_add(1, Ordering::Release);
         Ok(c_proxy)
     }
 
     // 删除代理, 使用它的连接改回直连; 返回改回直连的连接数.
     pub fn delete_proxy(&self, c_id: &str) -> Result<usize> {
         {
-            let _z_write = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _z_write = lock_unpoison(&self.write_lock);
             let mut z_proxies = self.proxies_locked()?;
             let z_count = z_proxies.len();
             z_proxies.retain(|c| c.id != c_id);
             ensure!(z_proxies.len() < z_count, "代理不存在");
             write_json_atomic(&self.directory.join("proxies.json"), &z_proxies)?;
-            self.state.lock().unwrap_or_else(PoisonError::into_inner).proxies = Some(z_proxies);
+            lock_unpoison(&self.state).proxies = Some(z_proxies);
+            self.proxies_rev.fetch_add(1, Ordering::Release);
         }
         let z_ids = self.list().into_iter().filter(|c| c.proxy_id.as_deref() == Some(c_id)).map(|c| c.id).collect::<Vec<_>>();
         self.set_connection_proxy(&z_ids, None)
@@ -830,7 +891,7 @@ impl ConfigStore {
     }
 
     pub fn known_host(&self, c_host: &str, c_port: u16) -> Result<Option<String>> {
-        let z_state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let z_state = lock_unpoison(&self.state);
         Ok(z_state.host_keys.0.get(&host_key(c_host, c_port)).cloned())
     }
 
@@ -839,16 +900,13 @@ impl ConfigStore {
             !c_host.is_empty() && c_port != 0 && !c_key.is_empty(),
             "主机密钥参数无效"
         );
-        let _z_write_guard = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut z_host_keys = self.state.lock().unwrap_or_else(PoisonError::into_inner)
-            .host_keys
-            .clone();
+        let _z_write_guard = lock_unpoison(&self.write_lock);
+        let mut z_host_keys = lock_unpoison(&self.state).host_keys.clone();
         z_host_keys
             .0
             .insert(host_key(c_host, c_port), c_key.to_owned());
         write_json_atomic(&self.directory.join("known_hosts.json"), &z_host_keys)?;
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-            .host_keys = z_host_keys;
+        lock_unpoison(&self.state).host_keys = z_host_keys;
         Ok(())
     }
 
@@ -856,12 +914,12 @@ impl ConfigStore {
         &self.directory
     }
 
-    pub fn record_operation(
-        &self,
+    // 同步编码单条操作记录字节 (≤2 KiB), 供异步调用方先编码再交由阻塞线程顺序落盘.
+    pub(crate) fn format_operation_record(
         c_actor: Actor,
         c_method: &str,
         c_result: &serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         ensure!(
             !c_method.is_empty()
                 && c_method.len() <= 64
@@ -870,9 +928,8 @@ impl ConfigStore {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "操作记录方法名无效"
         );
-        let _z_write_guard = self.write_lock.lock().unwrap_or_else(PoisonError::into_inner);
 
-        // 接受直接结果或 {success, result} 包装，只从成功结果挑选白名单字段。
+        // 接受直接结果或 {success, result} 包装, 只从成功结果挑选白名单字段.
         let z_payload = c_result.get("result").unwrap_or(c_result);
         let z_success = c_result
             .get("success")
@@ -914,43 +971,55 @@ impl ConfigStore {
             serde_json::to_vec(&serde_json::Value::Object(z_record)).context("编码操作记录失败")?;
         z_line.push(b'\n');
         ensure!(z_line.len() <= 2048, "单条操作记录超过 2 KiB 限制");
+        Ok(z_line)
+    }
 
+    // 独立日志锁串行追加并 sync_data(), 与配置写锁解耦; 达到 512 KiB 时滚动至 operations.previous.jsonl.
+    pub(crate) fn append_operation_bytes(&self, c_line: &[u8]) -> Result<()> {
         const MAX_LOG: u64 = 512 * 1024;
+        ensure!(c_line.len() <= 2048, "单条操作记录超过 2 KiB 限制");
+        let _z_log_guard = lock_unpoison(&self.log_lock);
         let z_current = self.directory.join("operations.jsonl");
         let z_previous = self.directory.join("operations.previous.jsonl");
         let z_current_size = checked_log_size(&z_current)?;
         let z_previous_size = checked_log_size(&z_previous)?;
         ensure!(z_current_size <= MAX_LOG, "当前操作记录超过容量上限");
         ensure!(z_previous_size <= MAX_LOG, "旧操作记录超过容量上限");
-        if z_current_size + z_line.len() as u64 > MAX_LOG {
+        let z_roll = z_current_size + c_line.len() as u64 > MAX_LOG;
+        let mut z_options = fs::OpenOptions::new();
+        if z_roll {
             if z_current_size > 0 {
                 retry_windows_io(|| fs::rename(&z_current, &z_previous)).context("滚动操作记录失败")?;
             }
-            // 新日志采用独占创建，避免链接到配置目录外的文件。
-            let mut z_options = fs::OpenOptions::new();
+            // 新日志采用独占创建, 避免链接到配置目录外的文件.
             z_options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                z_options.mode(0o600);
-            }
-            let mut z_file = z_options.open(&z_current).context("创建操作记录失败")?;
-            z_file.write_all(&z_line).context("写入操作记录失败")?;
-            z_file.sync_data().context("同步操作记录失败")?;
         } else {
-            let mut z_options = fs::OpenOptions::new();
             z_options.append(true).create(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                z_options.mode(0o600);
-            }
-            let mut z_file = z_options.open(&z_current).context("打开操作记录失败")?;
-            set_file_permissions(&z_current)?;
-            z_file.write_all(&z_line).context("写入操作记录失败")?;
-            z_file.sync_data().context("同步操作记录失败")?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            z_options.mode(0o600);
+        }
+        let mut z_file = z_options
+            .open(&z_current)
+            .context(if z_roll { "创建操作记录失败" } else { "打开操作记录失败" })?;
+        if !z_roll {
+            set_file_permissions(&z_current)?;
+        }
+        z_file.write_all(c_line).context("写入操作记录失败")?;
+        z_file.sync_data().context("同步操作记录失败")?;
         Ok(())
+    }
+
+    pub fn record_operation(
+        &self,
+        c_actor: Actor,
+        c_method: &str,
+        c_result: &serde_json::Value,
+    ) -> Result<()> {
+        let z_line = Self::format_operation_record(c_actor, c_method, c_result)?;
+        self.append_operation_bytes(&z_line)
     }
 }
 
@@ -1068,6 +1137,11 @@ pub(crate) fn read_limited_bytes(c_path: &Path) -> Result<Vec<u8>> {
     let z_meta = fs::symlink_metadata(c_path).context("读取文件信息失败")?;
     ensure!(z_meta.file_type().is_file(), "路径必须是普通文件");
     ensure!(z_meta.len() <= MAX_FILE_SIZE, "文件超过 1 MiB 限制");
+    read_limited_bytes_from_file(c_path)
+}
+
+// 调用方已校验普通文件与大小上限时直接打开读取, 避免重复 symlink_metadata.
+fn read_limited_bytes_from_file(c_path: &Path) -> Result<Vec<u8>> {
     let z_file = fs::File::open(c_path).context("打开文件失败")?;
     let mut z_data = Vec::new();
     z_file

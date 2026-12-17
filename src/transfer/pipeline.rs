@@ -82,6 +82,8 @@ pub const HEDGE_FAST_ABS_BPS: u64 = 400 * 1024;
 pub const THROUGHPUT_REPORT_INTERVAL: Duration = Duration::from_secs(3);
 /// 尾部等待态下快连复检是否满足 2s 竞速门槛的唤醒间隔 (仅在 pending 已空时生效).
 const HEDGE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// 下载热路径向调度器同步在途活跃时间戳的最小节流间隔 (250ms, 远小于 2s 失速阈值).
+const INFLIGHT_PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// 上下行统一的滑窗吞吐采样周期 (500ms).
 pub const WINDOW_RATE_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
@@ -121,6 +123,8 @@ pub const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CLOSE_HANDLE_OK_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CLOSE_HANDLE_ERR_TIMEOUT: Duration = Duration::from_secs(3);
+/// 下载被竞速淘汰或丢弃在途读的 worker 关句柄短超时 (500ms), 避免卡在 TCP 积压旧读包后拖慢 99% 提交.
+pub const CLOSE_HANDLE_OUTRACED_TIMEOUT: Duration = Duration::from_millis(500);
 
 // ============================================================================
 // 1. 错误分类与判定辅助
@@ -351,9 +355,11 @@ pub struct HedgeSegmentTask {
 struct InflightSegment {
     task: SegmentTask,
     flushed_end: u64,
+    reserved_end: u64,
     rate_bps: u64,
     has_rate_sample: bool,
     started_at: Instant,
+    last_progress_at: Instant,
     hedged: bool,
     active_runners: u8,
 }
@@ -363,9 +369,11 @@ impl InflightSegment {
         Self {
             task,
             flushed_end: task.start(),
+            reserved_end: task.start(),
             rate_bps: 0,
             has_rate_sample: false,
             started_at: now,
+            last_progress_at: now,
             hedged: false,
             active_runners: 1,
         }
@@ -592,16 +600,167 @@ impl RangeScheduler {
         }
     }
 
-    /// 实时更新在途分片的已落盘偏移与实测速率 (供下载尾片竞速接管判断是否拖尾).
+    /// 新分片起步时填入该连接历史稳态速率 (仅作初始参考, 不刷新 `last_progress_at`, 避免后续卡顿豁免失速接管).
+    pub fn seed_inflight_rate(&mut self, seg_start: u64, rate_bps: u64) {
+        if rate_bps == 0 {
+            return;
+        }
+        if let Some(entry) = self.inflight.get_mut(&seg_start)
+            && !entry.has_rate_sample
+        {
+            entry.rate_bps = rate_bps;
+            entry.has_rate_sample = true;
+        }
+    }
+
+    /// 实时更新在途分片的已落盘偏移、实测速率与最近活跃时间 (供下载尾片竞速接管判断是否拖尾或失速).
     pub fn update_inflight_progress(&mut self, seg_start: u64, flushed_end: u64, rate_bps: u64) {
+        self.update_inflight_progress_at(seg_start, flushed_end, rate_bps, Instant::now());
+    }
+
+    /// 在指定单调时刻更新在途分片进展与速率样本 (便于确定性单测).
+    pub fn update_inflight_progress_at(
+        &mut self,
+        seg_start: u64,
+        flushed_end: u64,
+        rate_bps: u64,
+        now: Instant,
+    ) {
         if let Some(entry) = self.inflight.get_mut(&seg_start) {
             let clamped = flushed_end.clamp(entry.task.start(), entry.task.end());
             if clamped > entry.flushed_end {
                 entry.flushed_end = clamped;
             }
+            entry.last_progress_at = now;
             if rate_bps > 0 {
                 entry.rate_bps = rate_bps;
                 entry.has_rate_sample = true;
+            }
+        }
+    }
+
+    /// 推进上传分片在调度器锁内的预留上界 (例如门控 3 探针已写入前缀), 防止尾部窃取越界覆盖已写区间.
+    pub fn advance_upload_reserved(&mut self, seg_start: u64, reserved_end: u64) {
+        if let Some(entry) = self.inflight.get_mut(&seg_start) {
+            let clamped = reserved_end.clamp(entry.task.start(), entry.task.end());
+            entry.reserved_end = entry.reserved_end.max(clamped);
+        }
+    }
+
+    /// 上传分片在调度器锁内预留下一段待读/待派发区间 `[next_offset, new_reserved_end)`:
+    /// - 单流非页对齐模式 (`align <= 1`) 始终按 `batch_bytes` (512 KiB) 步进, 避免 `pending` 为空时退化为 1 字节读盘;
+    /// - 并行页对齐模式 (`align > 1`) 在 `pending` 非空时按 `batch_bytes` 步进, `pending` 为空进入尾段时按 `align` (256 KiB) 步进,
+    ///   便于空闲快连即时窃取未预留尾部且数学上绝不重叠写入.
+    pub fn reserve_upload_span(
+        &mut self,
+        seg_start: u64,
+        next_offset: u64,
+        batch_bytes: u64,
+        align: u64,
+    ) -> Option<(u64, u64)> {
+        let entry = self.inflight.get_mut(&seg_start)?;
+        let cur_end = entry.task.end();
+        if next_offset >= cur_end {
+            entry.reserved_end = entry.reserved_end.max(cur_end);
+            return None;
+        }
+        let target = if align <= 1 {
+            next_offset
+                .saturating_add(batch_bytes.max(1))
+                .min(cur_end)
+        } else {
+            let pages = if self.pending.is_empty() {
+                1
+            } else {
+                (batch_bytes / align).max(1)
+            };
+            ((next_offset / align).saturating_add(pages))
+                .saturating_mul(align)
+                .min(cur_end)
+        };
+        let new_reserved = entry.reserved_end.max(target).min(cur_end);
+        entry.reserved_end = new_reserved;
+        if new_reserved > next_offset {
+            Some((new_reserved, cur_end))
+        } else {
+            None
+        }
+    }
+
+    /// 并行上传尾段零重叠工作窃取:
+    /// 当 `pending` 已空且有空闲快连时, 在调度器锁内寻找仍有 `>= min_align` (256 KiB) 未预留尾部的在途上传片,
+    /// 切取 `[split_at, old_end)` (满足 `split_at >= align_up(reserved_end, min_align)` 且页对齐) 并同步收缩原片终点.
+    pub fn try_steal_upload_tail(&mut self, min_align: u64) -> Option<SegmentTask> {
+        if self.aborted.is_some() || !self.pending.is_empty() {
+            return None;
+        }
+        let align = min_align.max(1);
+        let best = self
+            .inflight
+            .iter()
+            .filter_map(|(&seg_start, entry)| {
+                let min_keep = entry.task.start().saturating_add(align);
+                let floor = entry
+                    .reserved_end
+                    .max(min_keep)
+                    .div_ceil(align)
+                    .saturating_mul(align);
+                let unreserved = entry.task.end().saturating_sub(floor);
+                if unreserved < align {
+                    return None;
+                }
+                Some((unreserved, seg_start, floor, entry.task.end()))
+            })
+            .max_by_key(|&(unreserved, seg_start, _, _)| {
+                (unreserved, std::cmp::Reverse(seg_start))
+            })?;
+
+        let (unreserved, victim_start, floor, old_end) = best;
+        let split_at = if unreserved >= align.saturating_mul(2) {
+            let half_pages = (unreserved / align) / 2;
+            floor.saturating_add(half_pages.saturating_mul(align))
+        } else {
+            floor
+        };
+        if split_at >= old_end || split_at < floor {
+            return None;
+        }
+
+        let victim = self.inflight.get_mut(&victim_start)?;
+        victim.task.range.end = split_at;
+        let stolen = SegmentTask::new(ByteRange::new(split_at, old_end));
+        self.inflight
+            .insert(stolen.start(), InflightSegment::new(stolen, Instant::now()));
+        Some(stolen)
+    }
+
+    /// 按 `seg_start` 查表退回取消或随连失败的在途分片:
+    /// 严格以调度器当前权威 `entry.task.end()` (含尾部被窃取后的收缩终点) 为准, 不消耗重试次数且绝不把已窃取尾段重复入队.
+    pub fn requeue_cancelled(&mut self, seg_start: u64, done_end: u64) {
+        if self.completed_segments.contains(&seg_start) {
+            return;
+        }
+        if let Some(entry) = self.inflight.get_mut(&seg_start)
+            && entry.active_runners > 1
+        {
+            entry.active_runners = entry.active_runners.saturating_sub(1);
+            let done = done_end.clamp(entry.task.start(), entry.task.end());
+            entry.flushed_end = entry.flushed_end.max(done);
+            return;
+        }
+        if let Some(entry) = self.inflight.remove(&seg_start) {
+            let seg = entry.task;
+            let done = done_end.max(entry.flushed_end).clamp(seg.start(), seg.end());
+            if done > seg.start() {
+                self.completed.insert(seg.start(), done);
+            }
+            if done < seg.end() {
+                self.pending.push_front(SegmentTask {
+                    range: ByteRange::new(done, seg.end()),
+                    retries: seg.retries,
+                });
+            } else {
+                self.completed_segments.insert(seg_start);
             }
         }
     }
@@ -618,7 +777,7 @@ impl RangeScheduler {
         })
     }
 
-    /// 在 `pending` 已空且当前空闲 worker 为健康快连 (`>= 200 KiB/s`) 时, 尝试认领 1 个拖尾慢片竞速接管任务.
+    /// 在 `pending` 已空且当前空闲 worker 为健康快连 (`>= 200 KiB/s`) 时, 尝试认领 1 个拖尾慢片或失速片竞速接管任务.
     /// 每慢片至多允许 1 个竞速接管者 (`hedged = true`), 严防并发风暴与无谓重复流量.
     pub fn try_claim_hedge(
         &mut self,
@@ -642,6 +801,11 @@ impl RangeScheduler {
                 if remaining < HEDGE_MIN_REMAINING_BYTES {
                     return false;
                 }
+                // 连续 2s 无新数据进展即判定失速 (即使该连接历史速率很高), 杜绝前 95% 正常、尾段卡死干等 60s.
+                let idle = now.saturating_duration_since(entry.last_progress_at);
+                if idle >= HEDGE_MIN_ELAPSED {
+                    return true;
+                }
                 let elapsed = now.saturating_duration_since(entry.started_at);
                 if elapsed < HEDGE_MIN_ELAPSED && !entry.has_rate_sample {
                     return false;
@@ -650,8 +814,15 @@ impl RangeScheduler {
                     || (entry.rate_bps < HEDGE_SLOW_ABS_BPS && fast_rate_bps >= HEDGE_FAST_ABS_BPS)
             })
             .min_by_key(|&(seg_start, entry)| {
+                let effective_rate = if now.saturating_duration_since(entry.last_progress_at)
+                    >= HEDGE_MIN_ELAPSED
+                {
+                    0
+                } else {
+                    entry.rate_bps
+                };
                 (
-                    entry.rate_bps,
+                    effective_rate,
                     std::cmp::Reverse(entry.task.end().saturating_sub(entry.flushed_end)),
                     *seg_start,
                 )
@@ -2260,25 +2431,29 @@ impl Drop for InflightSlotGuard {
     }
 }
 
-fn estimate_worker_rate_bps(window: &WindowController, bytes: u64, elapsed: Duration) -> u64 {
-    if let Some(rate) = window.recent_rate()
-        && rate.is_finite()
-        && rate > 0.0
-    {
-        return rate.min(u64::MAX as f64) as u64;
-    }
-    if bytes == 0 {
-        return 0;
-    }
+fn window_recent_rate_bps(window: &WindowController) -> Option<u64> {
+    window
+        .recent_rate()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .map(|rate| rate.min(u64::MAX as f64) as u64)
+}
+
+fn elapsed_rate_bps(bytes: u64, elapsed: Duration) -> Option<u64> {
     let secs = elapsed.as_secs_f64();
     if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(((bytes as f64) / secs).min(u64::MAX as f64) as u64)
+}
+
+fn estimate_worker_rate_bps(window: &WindowController, bytes: u64, elapsed: Duration) -> u64 {
+    if let Some(rate) = window_recent_rate_bps(window) {
+        return rate;
+    }
+    if bytes == 0 || (elapsed < WINDOW_RATE_SAMPLE_INTERVAL && bytes < 64 * 1024) {
         return 0;
     }
-    if elapsed >= WINDOW_RATE_SAMPLE_INTERVAL || bytes >= 64 * 1024 {
-        ((bytes as f64) / secs).min(u64::MAX as f64) as u64
-    } else {
-        0
-    }
+    elapsed_rate_bps(bytes, elapsed).unwrap_or(0)
 }
 
 fn sampled_inflight_rate_bps(
@@ -2286,20 +2461,13 @@ fn sampled_inflight_rate_bps(
     seg_bytes: u64,
     seg_elapsed: Duration,
 ) -> u64 {
-    if let Some(rate) = window.recent_rate()
-        && rate.is_finite()
-        && rate > 0.0
-    {
-        return rate.min(u64::MAX as f64) as u64;
+    if let Some(rate) = window_recent_rate_bps(window) {
+        return rate;
     }
     if seg_elapsed < WINDOW_RATE_SAMPLE_INTERVAL || seg_bytes == 0 {
         return 0;
     }
-    let secs = seg_elapsed.as_secs_f64();
-    if !secs.is_finite() || secs <= 0.0 {
-        return 0;
-    }
-    ((seg_bytes as f64) / secs).min(u64::MAX as f64) as u64
+    elapsed_rate_bps(seg_bytes, seg_elapsed).unwrap_or(0)
 }
 
 fn sampled_pool_report_rate(
@@ -2307,20 +2475,13 @@ fn sampled_pool_report_rate(
     seg_bytes: u64,
     seg_elapsed: Duration,
 ) -> Option<u64> {
-    if let Some(rate) = window.recent_rate()
-        && rate.is_finite()
-        && rate > 0.0
-    {
-        return Some(rate.min(u64::MAX as f64) as u64);
+    if let Some(rate) = window_recent_rate_bps(window) {
+        return Some(rate);
     }
     if seg_elapsed < WINDOW_RATE_SAMPLE_INTERVAL {
         return None;
     }
-    let secs = seg_elapsed.as_secs_f64();
-    if !secs.is_finite() || secs <= 0.0 {
-        return None;
-    }
-    Some(((seg_bytes as f64) / secs).min(u64::MAX as f64) as u64)
+    elapsed_rate_bps(seg_bytes, seg_elapsed)
 }
 
 enum DownloadWork {
@@ -2459,6 +2620,7 @@ async fn run_download_worker(
     let mut worker_started_at: Option<Instant> = None;
     let mut last_pool_report_at = Instant::now();
     let mut was_outraced = false;
+    let mut had_abandoned_inflight = false;
 
     'outer: loop {
         if cancel.is_cancelled() {
@@ -2553,24 +2715,19 @@ async fn run_download_worker(
         let mut seg_err: Option<Error> = None;
         let mut seg_completed_by_peer = false;
         let seg_started_at = Instant::now();
+        let mut last_sched_progress_at = seg_started_at;
         let mut seg_bytes: u64 = 0;
         let stall_timeout = tokio::time::sleep(TRANSFER_STALL_TIMEOUT);
         tokio::pin!(stall_timeout);
 
-        // 若本连接已有历史低速样本, 新片起步即同步给调度器, 便于空闲快连及时识别慢连接.
+        // 若本连接已有历史速率样本, 新片起步仅作参考 (不刷新 last_progress_at, 避免后续卡顿豁免 2s 失速接管).
         if !is_hedge
-            && let Some(known_rate) = window.recent_rate()
-            && known_rate.is_finite()
-            && known_rate > 0.0
+            && let Some(known_rate) = window_recent_rate_bps(&window)
         {
             ctx.scheduler
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .update_inflight_progress(
-                    seg_start,
-                    flushed_end,
-                    known_rate.min(u64::MAX as f64) as u64,
-                );
+                .seed_inflight_rate(seg_start, known_rate);
         }
 
         while received_end < seg_end {
@@ -2588,76 +2745,79 @@ async fn run_download_worker(
                 break;
             }
 
-            // 1. 先按偏移顺序排干已到达的连续块并批量写入本地文件 (严格按区间去重累加 ProgressSink).
+            // 1. 先按偏移顺序排干已到达的连续块并批量写入本地文件 (按连续跨度合并去重记账减少锁竞争).
             while received_end < seg_end {
-                let Some(chunk) = ready_chunks.remove(&received_end) else {
-                    break;
-                };
-                ready_bytes = ready_bytes.saturating_sub(chunk.len());
-                let got = chunk.len() as u64;
-                let next_received = received_end.saturating_add(got);
-                if next_received > seg_end {
-                    seg_err = Some(
-                        TransferFailure::definite("服务器返回的数据块长度超出请求范围").into(),
-                    );
-                    break;
-                }
-                let (already_done, unique_delta) = {
-                    let mut sched = ctx
-                        .scheduler
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if sched.is_segment_complete(seg_start) {
-                        (true, 0)
-                    } else {
-                        (false, sched.record_unique_progress(received_end, next_received))
+                let span_start = received_end;
+                let mut flush_now = false;
+                while received_end < seg_end {
+                    let Some(chunk) = ready_chunks.remove(&received_end) else {
+                        break;
+                    };
+                    ready_bytes = ready_bytes.saturating_sub(chunk.len());
+                    let got = chunk.len() as u64;
+                    let next_received = received_end.saturating_add(got);
+                    if next_received > seg_end {
+                        seg_err = Some(
+                            TransferFailure::definite("服务器返回的数据块长度超出请求范围").into(),
+                        );
+                        break;
                     }
-                };
-                if already_done {
-                    seg_completed_by_peer = true;
-                    break;
+                    if batch_buf.is_empty() {
+                        batch_offset = received_end;
+                    }
+                    batch_buf.extend_from_slice(&chunk);
+                    received_end = next_received;
+                    if batch_buf.len() >= LOCAL_WRITE_BATCH_BYTES || received_end >= seg_end {
+                        flush_now = true;
+                        break;
+                    }
                 }
-                if unique_delta > 0 {
-                    ctx.progress.add_bytes(unique_delta);
-                }
-                if batch_buf.is_empty() {
-                    batch_offset = received_end;
-                }
-                batch_buf.extend_from_slice(&chunk);
-                received_end = next_received;
-
-                if batch_buf.len() >= LOCAL_WRITE_BATCH_BYTES || received_end >= seg_end {
-                    if ctx
-                        .scheduler
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .is_segment_complete(seg_start)
-                    {
+                if received_end > span_start {
+                    let (already_done, unique_delta) = {
+                        let mut sched = ctx
+                            .scheduler
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if sched.is_segment_complete(seg_start) {
+                            (true, 0)
+                        } else {
+                            (false, sched.record_unique_progress(span_start, received_end))
+                        }
+                    };
+                    if already_done {
                         seg_completed_by_peer = true;
                         break;
                     }
-                    let chunk_bytes = batch_buf.split().freeze();
-                    let chunk_len = chunk_bytes.len() as u64;
-                    if let Err(err) = ctx
-                        .local_client
-                        .write_batch(batch_offset, chunk_bytes, &cancel)
-                        .await
-                    {
-                        seg_err = Some(err);
-                        break;
+                    if unique_delta > 0 {
+                        ctx.progress.add_bytes(unique_delta);
                     }
-                    flushed_end = batch_offset.saturating_add(chunk_len);
-                    batch_offset = flushed_end;
-                    let sample_rate = if is_hedge {
-                        0
-                    } else {
-                        sampled_inflight_rate_bps(&window, seg_bytes, seg_started_at.elapsed())
-                    };
-                    ctx.scheduler
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .update_inflight_progress(seg_start, flushed_end, sample_rate);
                 }
+                if seg_err.is_some() || !flush_now {
+                    break;
+                }
+                let chunk_bytes = batch_buf.split().freeze();
+                let chunk_len = chunk_bytes.len() as u64;
+                if let Err(err) = ctx
+                    .local_client
+                    .write_batch(batch_offset, chunk_bytes, &cancel)
+                    .await
+                {
+                    seg_err = Some(err);
+                    break;
+                }
+                flushed_end = batch_offset.saturating_add(chunk_len);
+                batch_offset = flushed_end;
+                let now_flush = Instant::now();
+                let sample_rate = if is_hedge {
+                    0
+                } else {
+                    sampled_inflight_rate_bps(&window, seg_bytes, seg_started_at.elapsed())
+                };
+                ctx.scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .update_inflight_progress_at(seg_start, flushed_end, sample_rate, now_flush);
+                last_sched_progress_at = now_flush;
             }
             if seg_completed_by_peer || seg_err.is_some() || received_end >= seg_end {
                 break;
@@ -2818,6 +2978,8 @@ async fn run_download_worker(
                 .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
 
             let mut cur = Some(first_comp);
+            let mut batch_got_data = false;
+            let mut batch_now = Instant::now();
             while let Some(comp) = cur {
                 let data = match comp.res {
                     Ok(bytes) if !bytes.is_empty() => bytes,
@@ -2843,35 +3005,12 @@ async fn run_download_worker(
 
                 let got = data.len() as u64;
                 let now = Instant::now();
+                batch_got_data = true;
+                batch_now = now;
                 worker_started_at.get_or_insert(now);
                 worker_bytes = worker_bytes.saturating_add(got);
                 seg_bytes = seg_bytes.saturating_add(got);
                 window.record_ack(got, 1, now);
-
-                if !is_hedge {
-                    let sample_rate =
-                        sampled_inflight_rate_bps(&window, seg_bytes, seg_started_at.elapsed());
-                    if sample_rate > 0 {
-                        let should_wake_hedgers = {
-                            let mut sched = ctx
-                                .scheduler
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            sched.update_inflight_progress(seg_start, flushed_end, sample_rate);
-                            sched.pending_count() == 0 && sample_rate < HEDGE_SLOW_ABS_BPS
-                        };
-                        if should_wake_hedgers {
-                            ctx.sched_notify.notify_waiters();
-                        }
-                    }
-                }
-                if now.saturating_duration_since(last_pool_report_at) >= THROUGHPUT_REPORT_INTERVAL
-                    && let Some(rate) =
-                        sampled_pool_report_rate(&window, seg_bytes, seg_started_at.elapsed())
-                {
-                    lease.report_throughput(rate);
-                    last_pool_report_at = now;
-                }
 
                 if data.len() < comp.expected as usize {
                     // 服务端短读: 下调块长并将剩余缺口拆入同一 FuturesUnordered 补读, 避免阻塞轮询导致通道锁死.
@@ -2899,6 +3038,43 @@ async fn run_download_worker(
 
                 cur = poll_ready_stream(&mut inflight).await;
             }
+            if batch_got_data {
+                if !is_hedge {
+                    let sample_rate =
+                        sampled_inflight_rate_bps(&window, seg_bytes, seg_started_at.elapsed());
+                    let slow_trigger = sample_rate > 0 && sample_rate < HEDGE_SLOW_ABS_BPS;
+                    if slow_trigger
+                        || batch_now.saturating_duration_since(last_sched_progress_at)
+                            >= INFLIGHT_PROGRESS_UPDATE_INTERVAL
+                    {
+                        let should_wake_hedgers = {
+                            let mut sched = ctx
+                                .scheduler
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            sched.update_inflight_progress_at(
+                                seg_start,
+                                flushed_end,
+                                sample_rate,
+                                batch_now,
+                            );
+                            slow_trigger && sched.pending_count() == 0
+                        };
+                        last_sched_progress_at = batch_now;
+                        if should_wake_hedgers {
+                            ctx.sched_notify.notify_waiters();
+                        }
+                    }
+                }
+                if batch_now.saturating_duration_since(last_pool_report_at)
+                    >= THROUGHPUT_REPORT_INTERVAL
+                    && let Some(rate) =
+                        sampled_pool_report_rate(&window, seg_bytes, seg_started_at.elapsed())
+                {
+                    lease.report_throughput(rate);
+                    last_pool_report_at = batch_now;
+                }
+            }
             if seg_err.is_some() {
                 break;
             }
@@ -2916,6 +3092,9 @@ async fn run_download_worker(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .return_unstarted(pf.start());
+            }
+            if !inflight.is_empty() {
+                had_abandoned_inflight = true;
             }
             inflight.clear();
             ready_chunks.clear();
@@ -3015,14 +3194,17 @@ async fn run_download_worker(
         }
     }
 
-    // 清理挂起读请求与远端文件句柄 (被竞速淘汰的慢连接采用 3s 短超时关句柄, 避免阻塞整体提交).
+    // 清理挂起读请求与远端文件句柄:
+    // 被竞速淘汰或曾丢弃在途读的 worker 采用 500ms 短超时关句柄, 避免阻塞在 TCP 积压旧包后拖慢 99% 提交.
+    if !inflight.is_empty() {
+        had_abandoned_inflight = true;
+    }
     inflight.clear();
     ready_chunks.clear();
     gap_map.clear();
-    let close_timeout = if matches!(worker_exit, WorkerExit::Done)
-        && !cancel.is_cancelled()
-        && !was_outraced
-    {
+    let close_timeout = if was_outraced || had_abandoned_inflight {
+        CLOSE_HANDLE_OUTRACED_TIMEOUT
+    } else if matches!(worker_exit, WorkerExit::Done) && !cancel.is_cancelled() {
         CLOSE_HANDLE_OK_TIMEOUT
     } else {
         CLOSE_HANDLE_ERR_TIMEOUT
@@ -3432,21 +3614,20 @@ pub async fn run_upload(
         )
         .await
         {
-            if is_transfer_commit_uncertain(&err)
+            let keep = is_transfer_commit_uncertain(&err)
                 || is_transfer_retryable(&err)
-                || is_pool_retired(&err)
-            {
-                if is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err) {
-                    lease0.mark_link_suspect();
-                }
-                part_owner.keep_on_drop();
-            } else {
-                let _ = cleanup_remote_after_failure(pool, &part_owner, Some(&lease0)).await;
-            }
-            report_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .publish_with_outcome(TransferOutcome::Interrupted);
+                || is_pool_retired(&err);
+            let suspect = is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err);
+            finalize_upload_failure(
+                pool,
+                &part_owner,
+                Some(&lease0),
+                &report_state,
+                &err,
+                keep,
+                suspect,
+            )
+            .await;
             return Err(err);
         }
         part_owner.mark_committed();
@@ -3609,13 +3790,20 @@ pub async fn run_upload(
         let active_sftps = ActiveSftpRegistry::new();
         let gate3_remote_dirty = Arc::new(AtomicBool::new(false));
         let soft_reset = Arc::new(AtomicBool::new(false));
+        let gate3_verified_flag = Arc::new(AtomicBool::new(gate3_verified_this_run));
 
         let ctx = Arc::new(UploadWorkerCtx {
             part_path: part_path.clone(),
             profile: worker_profile,
+            session_target: total.saturating_sub(resumed_bytes),
+            parallel_align: cur_try_parallel,
             data_start,
             outer_cancel: cancel.clone(),
             soft_reset: Arc::clone(&soft_reset),
+            gate3_verified: Arc::clone(&gate3_verified_flag),
+            first_queued_recorded: AtomicBool::new(false),
+            tcp_cp5_recorded: AtomicBool::new(false),
+            tcp_cp25_recorded: AtomicBool::new(false),
             scheduler: Arc::clone(&scheduler),
             sched_notify: Arc::clone(&sched_notify),
             local_client: local_client.clone(),
@@ -3730,6 +3918,7 @@ pub async fn run_upload(
                         }) => {
                             pool.mark_parallel_upload_verified();
                             gate3_verified_this_run = true;
+                            gate3_verified_flag.store(true, Ordering::Release);
                             if worker_cancel.is_cancelled() || cancel.is_cancelled() || reset_reason.is_some() {
                                 close_handle_or_mark_unhealthy(&lease1, &handle1).await;
                                 drop(lease1);
@@ -3751,6 +3940,7 @@ pub async fn run_upload(
                                 let total_queued = session_queued
                                     .fetch_add(probe_len, Ordering::AcqRel)
                                     .saturating_add(probe_len);
+                                ctx.first_queued_recorded.store(true, Ordering::Release);
                                 {
                                     let elapsed = data_start.elapsed();
                                     let delta = collect_write_metrics_delta(&write_stats_trackers);
@@ -3766,6 +3956,12 @@ pub async fn run_upload(
                                         cur_in,
                                         Some(&delta),
                                     );
+                                    if g.report().milestones.pct_5.is_some() {
+                                        ctx.tcp_cp5_recorded.store(true, Ordering::Release);
+                                    }
+                                    if g.report().milestones.pct_25.is_some() {
+                                        ctx.tcp_cp25_recorded.store(true, Ordering::Release);
+                                    }
                                 }
                                 if next_start >= probe_seg.end() {
                                     scheduler
@@ -3773,6 +3969,11 @@ pub async fn run_upload(
                                         .unwrap_or_else(PoisonError::into_inner)
                                         .complete(probe_seg.start());
                                     sched_notify.notify_waiters();
+                                } else {
+                                    scheduler
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .advance_upload_reserved(probe_seg.start(), next_start);
                                 }
                                 let initial_work =
                                     (next_start < probe_seg.end()).then_some((probe_seg, next_start));
@@ -4160,16 +4361,17 @@ pub async fn run_upload(
     }
 
     if let Some(err) = fatal_err {
-        if (is_transfer_retryable(&err) || is_pool_retired(&err)) && resume.has_progress() {
-            part_owner.keep_on_drop();
-        } else {
-            let _ = cleanup_remote_after_failure(pool, &part_owner, retained_commit_lease.as_ref())
-                .await;
-        }
-        report_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish_with_outcome(TransferOutcome::Interrupted);
+        let keep = (is_transfer_retryable(&err) || is_pool_retired(&err)) && resume.has_progress();
+        finalize_upload_failure(
+            pool,
+            &part_owner,
+            retained_commit_lease.as_ref(),
+            &report_state,
+            &err,
+            keep,
+            false,
+        )
+        .await;
         return Err(err);
     }
 
@@ -4183,16 +4385,17 @@ pub async fn run_upload(
                 .to_owned();
             TransferFailure::retryable(reason).into()
         });
-        if (is_transfer_retryable(&err) || is_pool_retired(&err)) && resume.has_progress() {
-            part_owner.keep_on_drop();
-        } else {
-            let _ = cleanup_remote_after_failure(pool, &part_owner, retained_commit_lease.as_ref())
-                .await;
-        }
-        report_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish_with_outcome(TransferOutcome::Interrupted);
+        let keep = (is_transfer_retryable(&err) || is_pool_retired(&err)) && resume.has_progress();
+        finalize_upload_failure(
+            pool,
+            &part_owner,
+            retained_commit_lease.as_ref(),
+            &report_state,
+            &err,
+            keep,
+            false,
+        )
+        .await;
         return Err(err);
     }
 
@@ -4214,20 +4417,9 @@ pub async fn run_upload(
                 sftp
             }
             Err(err) => {
-                if is_transfer_retryable(&err) || is_pool_retired(&err) {
-                    part_owner.keep_on_drop();
-                } else {
-                    let _ = cleanup_remote_after_failure(pool, &part_owner, None).await;
-                }
-                let outcome = if is_transfer_cancelled(&err) {
-                    TransferOutcome::Cancelled
-                } else {
-                    TransferOutcome::Interrupted
-                };
-                report_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .publish_with_outcome(outcome);
+                let keep = is_transfer_retryable(&err) || is_pool_retired(&err);
+                finalize_upload_failure(pool, &part_owner, None, &report_state, &err, keep, false)
+                    .await;
                 return Err(err);
             }
         }
@@ -4243,24 +4435,20 @@ pub async fn run_upload(
     )
     .await
     {
-        if is_transfer_commit_uncertain(&err)
+        let keep = is_transfer_commit_uncertain(&err)
             || is_transfer_retryable(&err)
-            || is_pool_retired(&err)
-        {
-            if (is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err))
-                && let Some(lease) = retained_commit_lease.as_ref()
-            {
-                lease.mark_link_suspect();
-            }
-            part_owner.keep_on_drop();
-        } else {
-            let _ = cleanup_remote_after_failure(pool, &part_owner, retained_commit_lease.as_ref())
-                .await;
-        }
-        report_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish_with_outcome(TransferOutcome::Interrupted);
+            || is_pool_retired(&err);
+        let suspect = is_transfer_commit_uncertain(&err) || is_transfer_retryable(&err);
+        finalize_upload_failure(
+            pool,
+            &part_owner,
+            retained_commit_lease.as_ref(),
+            &report_state,
+            &err,
+            keep,
+            suspect,
+        )
+        .await;
         return Err(err);
     }
 
@@ -4731,9 +4919,15 @@ enum UploadWorkerExit {
 struct UploadWorkerCtx {
     part_path: String,
     profile: WindowProfile,
+    session_target: u64,
+    parallel_align: bool,
     data_start: Instant,
     outer_cancel: CancellationToken,
     soft_reset: Arc<AtomicBool>,
+    gate3_verified: Arc<AtomicBool>,
+    first_queued_recorded: AtomicBool,
+    tcp_cp5_recorded: AtomicBool,
+    tcp_cp25_recorded: AtomicBool,
     scheduler: Arc<Mutex<RangeScheduler>>,
     sched_notify: Arc<Notify>,
     local_client: LocalFileClient,
@@ -4748,7 +4942,39 @@ struct UploadWorkerCtx {
     inflight_semaphore: Option<Arc<Semaphore>>,
 }
 
-type BoxedWriteFut = Pin<Box<dyn Future<Output = Result<(u64, u64), SftpError>> + Send>>;
+struct ActiveUploadSeg {
+    seg_start: u64,
+    seg_end: u64,
+    next_offset: u64,
+    reserved_end: u64,
+    unconfirmed: BTreeSet<u64>,
+    dispatched_any: bool,
+    dispatch_done: bool,
+}
+
+impl ActiveUploadSeg {
+    fn new(seg: SegmentTask, start_offset: u64) -> Self {
+        Self {
+            seg_start: seg.start(),
+            seg_end: seg.end(),
+            next_offset: start_offset,
+            reserved_end: start_offset,
+            unconfirmed: BTreeSet::new(),
+            dispatched_any: start_offset > seg.start(),
+            dispatch_done: start_offset >= seg.end(),
+        }
+    }
+
+    fn confirmed_end(&self) -> u64 {
+        self.unconfirmed.first().copied().unwrap_or(self.next_offset)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.dispatch_done && self.unconfirmed.is_empty()
+    }
+}
+
+type BoxedWriteFut = Pin<Box<dyn Future<Output = Result<(u64, u64, u64), SftpError>> + Send>>;
 
 async fn run_upload_worker(
     ctx: Arc<UploadWorkerCtx>,
@@ -4808,38 +5034,78 @@ async fn run_upload_worker(
     }
 
     let mut worker_err: Option<(Error, bool)> = None;
-    let mut prefetched: Option<SegmentTask> = None;
+    let mut active_segs: VecDeque<ActiveUploadSeg> = VecDeque::with_capacity(2);
+    let mut inflight: FuturesUnordered<BoxedWriteFut> = FuturesUnordered::new();
+    let mut read_buf = Bytes::new();
+    let mut read_buf_seg_start: u64 = 0;
+    let mut read_buf_offset: u64 = 0;
     let mut worker_bytes: u64 = 0;
     let mut worker_started_at: Option<Instant> = None;
     let mut last_pool_report_at = Instant::now();
+    let mut seg_err: Option<Error> = None;
+    let reserve_align = if ctx.parallel_align {
+        PARALLEL_UPLOAD_PAGE_ALIGN
+    } else {
+        1
+    };
+
+    if let Some((seg, start_offset)) = initial_work.take() {
+        active_segs.push_back(ActiveUploadSeg::new(seg, start_offset));
+    }
+
+    let ack_timeout = tokio::time::sleep(TRANSFER_STALL_TIMEOUT);
+    tokio::pin!(ack_timeout);
 
     'outer: loop {
+        complete_finished_upload_segs(
+            &ctx,
+            &lease,
+            &window,
+            &mut active_segs,
+            worker_bytes,
+            worker_started_at,
+            &mut last_pool_report_at,
+        );
+
         if cancel.is_cancelled() {
-            if let Some(pf) = prefetched.take() {
-                ctx.scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .return_unstarted(pf.start());
+            if !active_segs.is_empty() || !inflight.is_empty() {
+                seg_err = Some(TransferFailure::cancelled().into());
             }
             break;
         }
 
-        let (seg, start_offset) = if let Some(init) = initial_work.take() {
-            init
-        } else if let Some(pf) = prefetched.take() {
-            (pf, pf.start())
-        } else {
+        if active_segs.is_empty() {
             loop {
                 let notified = ctx.sched_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let outcome = ctx
-                    .scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .claim();
+                let can_steal = ctx.gate3_verified.load(Ordering::Acquire)
+                    && ctx.started_workers.load(Ordering::Relaxed) >= 2;
+                let outcome = {
+                    let mut sched = ctx
+                        .scheduler
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match sched.claim() {
+                        ClaimOutcome::Segment(s) => ClaimOutcome::Segment(s),
+                        ClaimOutcome::Done => ClaimOutcome::Done,
+                        ClaimOutcome::Wait => {
+                            if can_steal
+                                && let Some(stolen) =
+                                    sched.try_steal_upload_tail(PARALLEL_UPLOAD_PAGE_ALIGN)
+                            {
+                                ClaimOutcome::Segment(stolen)
+                            } else {
+                                ClaimOutcome::Wait
+                            }
+                        }
+                    }
+                };
                 match outcome {
-                    ClaimOutcome::Segment(s) => break (s, s.start()),
+                    ClaimOutcome::Segment(s) => {
+                        active_segs.push_back(ActiveUploadSeg::new(s, s.start()));
+                        break;
+                    }
                     ClaimOutcome::Done => break 'outer,
                     ClaimOutcome::Wait => {
                         let mut cancel_rx = cancel.subscribe();
@@ -4851,289 +5117,307 @@ async fn run_upload_worker(
                     }
                 }
             }
-        };
+            continue;
+        }
 
-        let seg_start = seg.start();
-        let seg_end = seg.end();
-        let mut next_offset = start_offset;
-        let mut unconfirmed: BTreeSet<u64> = BTreeSet::new();
-        let mut inflight: FuturesUnordered<BoxedWriteFut> = FuturesUnordered::new();
-        let mut read_buf = Bytes::new();
-        let mut read_buf_offset = start_offset;
-        let mut seg_err: Option<Error> = None;
-        let seg_started_at = Instant::now();
-        let mut seg_bytes: u64 = 0;
+        // 跨分片无缝流水线: 当前片全部派发后不等待排空至 0, 在 `pending > 2` 时立即预领下一片并继续填满同一在途窗口.
+        if active_segs.back().is_some_and(|s| s.dispatch_done) && active_segs.len() < 2 {
+            let next_pf = ctx
+                .scheduler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .try_claim_prefetch();
+            if let Some(pf) = next_pf {
+                active_segs.push_back(ActiveUploadSeg::new(pf, pf.start()));
+            }
+        }
 
-        let ack_timeout = tokio::time::sleep(TRANSFER_STALL_TIMEOUT);
-        tokio::pin!(ack_timeout);
+        let target = window.target_window(Instant::now(), false);
+        let disp_state = active_segs
+            .back()
+            .filter(|s| !s.dispatch_done)
+            .map(|s| (s.seg_start, s.next_offset, s.reserved_end));
 
-        while next_offset < seg_end || !inflight.is_empty() {
-            if cancel.is_cancelled() {
-                seg_err = Some(TransferFailure::cancelled().into());
+        if let Some((disp_seg_start, disp_next, mut disp_reserved)) = disp_state
+            && inflight.len() < target
+        {
+            // 在调度器锁内先预留待读/待派发区间, 保证 `read_buf` 与派发偏移严格不越界且与尾部窃取零重叠.
+            if disp_next >= disp_reserved {
+                let batch_want = LOCAL_READ_BATCH_BYTES.max(window.chunk_size() * 4) as u64;
+                let reserved = ctx
+                    .scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reserve_upload_span(disp_seg_start, disp_next, batch_want, reserve_align);
+                match reserved {
+                    Some((new_res, cur_end)) => {
+                        if let Some(seg) = active_segs.back_mut() {
+                            seg.reserved_end = new_res;
+                            seg.seg_end = cur_end;
+                        }
+                        disp_reserved = new_res;
+                    }
+                    None => {
+                        if let Some(seg) = active_segs.back_mut() {
+                            seg.dispatch_done = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if read_buf.is_empty()
+                || read_buf_seg_start != disp_seg_start
+                || read_buf_offset != disp_next
+            {
+                let want_batch = (disp_reserved - disp_next)
+                    .min(LOCAL_READ_BATCH_BYTES.max(window.chunk_size() * 4) as u64)
+                    as usize;
+                match ctx.local_client.read_chunk(disp_next, want_batch, &cancel).await {
+                    Ok(batch) => {
+                        read_buf = batch;
+                        read_buf_seg_start = disp_seg_start;
+                        read_buf_offset = disp_next;
+                    }
+                    Err(err) => {
+                        seg_err = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            // 若存在会话级在途信号量, 优先先收已到达确认再排队获取名额, 避免饥饿.
+            let permit = if let Some(sem) = &ctx.inflight_semaphore {
+                let acquire_fut = sem.clone().acquire_owned();
+                tokio::pin!(acquire_fut);
+                let mut cancel_rx = cancel.subscribe();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            seg_err = Some(TransferFailure::cancelled().into());
+                            break None;
+                        }
+                        Some(done_res) = inflight.next(), if !inflight.is_empty() => {
+                            if let Err(err) = process_upload_ack_batch(
+                                &ctx,
+                                &lease,
+                                &mut window,
+                                &mut active_segs,
+                                &mut inflight,
+                                done_res,
+                                &mut worker_started_at,
+                                &mut worker_bytes,
+                                &mut last_pool_report_at,
+                            )
+                            .await
+                            {
+                                seg_err = Some(err);
+                                break None;
+                            }
+                            ack_timeout
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
+                        }
+                        _ = &mut ack_timeout, if !inflight.is_empty() => {
+                            seg_err = Some(TransferFailure::retryable("上传 60 秒未收到写入确认").into());
+                            break None;
+                        }
+                        p = &mut acquire_fut => {
+                            match p {
+                                Ok(permit) => break Some(permit),
+                                Err(_) => {
+                                    seg_err = Some(TransferFailure::cancelled().into());
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            if seg_err.is_some() {
                 break;
             }
 
-            // 当前分片派发完毕且在途未空时, 尝试尾部防拖尾非阻塞预领下一片 (pending <= 2 返回 None).
-            if next_offset >= seg_end && prefetched.is_none() {
-                prefetched = ctx
-                    .scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .try_claim_prefetch();
+            let take_len = read_buf
+                .len()
+                .min(window.chunk_size())
+                .min((disp_reserved - disp_next) as usize);
+            let chunk = read_buf.split_to(take_len);
+            let chunk_offset = disp_next;
+            read_buf_offset += take_len as u64;
+
+            if let Some(seg) = active_segs.back_mut() {
+                seg.next_offset += take_len as u64;
+                seg.unconfirmed.insert(chunk_offset);
+                seg.dispatched_any = true;
+                if seg.next_offset >= seg.seg_end {
+                    seg.dispatch_done = true;
+                }
             }
 
-            let target = window.target_window(Instant::now(), false);
-            let can_queue = next_offset < seg_end && inflight.len() < target;
+            if inflight.is_empty() {
+                ack_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
+            }
+            ctx.session_queued
+                .fetch_add(take_len as u64, Ordering::Relaxed);
+            let (slot_guard, _) = InflightSlotGuard::acquire(&ctx.active_inflight);
+            if !ctx.first_queued_recorded.swap(true, Ordering::AcqRel) {
+                let elapsed = ctx.data_start.elapsed();
+                let mut g = ctx
+                    .report_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                g.report_mut().record_first_queued(elapsed);
+            }
 
-            if can_queue {
-                // 若本地读批已耗尽, 向 LocalFileWorker 预读一批 (至多 512 KiB) 并零拷贝切片发送.
-                if read_buf.is_empty() {
-                    let want_batch = (seg_end - next_offset)
-                        .min(LOCAL_READ_BATCH_BYTES.max(window.chunk_size() * 4) as u64)
-                        as usize;
-                    match ctx.local_client.read_chunk(next_offset, want_batch, &cancel).await {
-                        Ok(batch) => {
-                            read_buf = batch;
-                            read_buf_offset = next_offset;
-                        }
-                        Err(err) => {
-                            seg_err = Some(err);
-                            break;
-                        }
-                    }
-                }
+            let sftp = lease.sftp.clone();
+            let h = Arc::clone(&handle);
+            let chunk_len = take_len as u64;
+            let write_fut: BoxedWriteFut = Box::pin(async move {
+                let _permit = permit;
+                let _slot = slot_guard;
+                let res = sftp.write(h.as_ref(), chunk_offset, chunk).await;
+                res.map(|()| (disp_seg_start, chunk_offset, chunk_len))
+            });
+            // 直接推入 FuturesUnordered, 由真实任务 waker 驱动并发发送与确认, 避免 noop waker 泊锁.
+            inflight.push(write_fut);
+            window.record_inflight(inflight.len());
+            continue;
+        }
 
-                // 若存在会话级在途信号量, 优先先收已到达确认再排队获取名额, 避免饥饿.
-                let permit = if let Some(sem) = &ctx.inflight_semaphore {
-                    let acquire_fut = sem.clone().acquire_owned();
-                    tokio::pin!(acquire_fut);
-                    let mut cancel_rx = cancel.subscribe();
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = wait_cancelled(&mut cancel_rx) => {
-                                seg_err = Some(TransferFailure::cancelled().into());
-                                break None;
-                            }
-                            Some(done_res) = inflight.next(), if !inflight.is_empty() => {
-                                match handle_upload_acks(
-                                    &ctx,
-                                    &mut window,
-                                    &mut unconfirmed,
-                                    &mut inflight,
-                                    done_res,
-                                )
-                                .await
-                                {
-                                    Ok(acked) => {
-                                        if acked > 0 {
-                                            let now = Instant::now();
-                                            worker_started_at.get_or_insert(now);
-                                            worker_bytes = worker_bytes.saturating_add(acked);
-                                            seg_bytes = seg_bytes.saturating_add(acked);
-                                            if now.saturating_duration_since(last_pool_report_at)
-                                                >= THROUGHPUT_REPORT_INTERVAL
-                                                && let Some(rate) = sampled_pool_report_rate(
-                                                    &window,
-                                                    seg_bytes,
-                                                    seg_started_at.elapsed(),
-                                                )
-                                            {
-                                                lease.report_throughput(rate);
-                                                last_pool_report_at = now;
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        seg_err = Some(err);
-                                        break None;
-                                    }
-                                }
-                                ack_timeout.as_mut().reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
-                            }
-                            _ = &mut ack_timeout, if !inflight.is_empty() => {
-                                seg_err = Some(TransferFailure::retryable("上传 60 秒未收到写入确认").into());
-                                break None;
-                            }
-                            p = &mut acquire_fut => {
-                                match p {
-                                    Ok(permit) => break Some(permit),
-                                    Err(_) => {
-                                        seg_err = Some(TransferFailure::cancelled().into());
-                                        break None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
+        if inflight.is_empty() {
+            continue;
+        }
 
-                if seg_err.is_some() {
-                    break;
-                }
-
-                let take_len = read_buf.len().min(window.chunk_size());
-                let chunk = read_buf.split_to(take_len);
-                let chunk_offset = read_buf_offset;
-                read_buf_offset += take_len as u64;
-                next_offset += take_len as u64;
-
-                if inflight.is_empty() {
-                    ack_timeout
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
-                }
-                unconfirmed.insert(chunk_offset);
-                ctx.session_queued
-                    .fetch_add(take_len as u64, Ordering::Relaxed);
-                let (slot_guard, _) = InflightSlotGuard::acquire(&ctx.active_inflight);
+        // 窗口已满或当前片与预领片均已派发完毕: 等待写入确认, 超时或取消.
+        let mut cancel_rx = cancel.subscribe();
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                seg_err = Some(TransferFailure::cancelled().into());
+                break;
+            }
+            Some(done_res) = inflight.next(), if !inflight.is_empty() => {
+                if let Err(err) = process_upload_ack_batch(
+                    &ctx,
+                    &lease,
+                    &mut window,
+                    &mut active_segs,
+                    &mut inflight,
+                    done_res,
+                    &mut worker_started_at,
+                    &mut worker_bytes,
+                    &mut last_pool_report_at,
+                )
+                .await
                 {
-                    let elapsed = ctx.data_start.elapsed();
-                    let mut g = ctx
-                        .report_state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    g.report_mut().record_first_queued(elapsed);
-                }
-
-                let sftp = lease.sftp.clone();
-                let h = Arc::clone(&handle);
-                let chunk_len = take_len as u64;
-                let write_fut: BoxedWriteFut = Box::pin(async move {
-                    let _permit = permit;
-                    let _slot = slot_guard;
-                    let res = sftp.write(h.as_ref(), chunk_offset, chunk).await;
-                    res.map(|()| (chunk_offset, chunk_len))
-                });
-                // 直接推入 FuturesUnordered, 由真实任务 waker 驱动并发发送与确认, 避免 noop waker 泊锁.
-                inflight.push(write_fut);
-                window.record_inflight(inflight.len());
-                continue;
-            }
-
-            // 窗口已满或本片已全部派发: 等待写入确认, 超时或取消.
-            let mut cancel_rx = cancel.subscribe();
-            tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel_rx) => {
-                    seg_err = Some(TransferFailure::cancelled().into());
+                    seg_err = Some(err);
                     break;
                 }
-                Some(done_res) = inflight.next(), if !inflight.is_empty() => {
-                    match handle_upload_acks(
-                        &ctx,
-                        &mut window,
-                        &mut unconfirmed,
-                        &mut inflight,
-                        done_res,
-                    )
-                    .await
-                    {
-                        Ok(acked) => {
-                            if acked > 0 {
-                                let now = Instant::now();
-                                worker_started_at.get_or_insert(now);
-                                worker_bytes = worker_bytes.saturating_add(acked);
-                                seg_bytes = seg_bytes.saturating_add(acked);
-                                if now.saturating_duration_since(last_pool_report_at)
-                                    >= THROUGHPUT_REPORT_INTERVAL
-                                    && let Some(rate) = sampled_pool_report_rate(
-                                        &window,
-                                        seg_bytes,
-                                        seg_started_at.elapsed(),
-                                    )
-                                {
-                                    lease.report_throughput(rate);
-                                    last_pool_report_at = now;
+                ack_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
+            }
+            _ = &mut ack_timeout, if !inflight.is_empty() => {
+                seg_err = Some(TransferFailure::retryable("上传 60 秒未收到写入确认").into());
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = seg_err {
+        // 软重置期间 (非外部取消) 先在有界超时内排空本句柄在途 WRITE 确认, 避免 close_handle 前后
+        // 残留未确认写请求引起服务端乱序处理; 超时或收到外部取消时再直接清空.
+        if !inflight.is_empty()
+            && ctx.soft_reset.load(Ordering::Acquire)
+            && !ctx.outer_cancel.is_cancelled()
+        {
+            let mut outer_rx = ctx.outer_cancel.subscribe();
+            let drain_sleep = tokio::time::sleep(CLOSE_HANDLE_ERR_TIMEOUT);
+            tokio::pin!(drain_sleep);
+            while !inflight.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut outer_rx) => break,
+                    _ = &mut drain_sleep => break,
+                    done = inflight.next() => {
+                        match done {
+                            Some(Ok((seg_start, offset, _))) => {
+                                if let Some(seg) = active_segs.iter_mut().find(|s| s.seg_start == seg_start) {
+                                    seg.unconfirmed.remove(&offset);
                                 }
                             }
-                        }
-                        Err(err) => {
-                            seg_err = Some(err);
-                            break;
+                            Some(Err(_)) => {}
+                            None => break,
                         }
                     }
-                    ack_timeout.as_mut().reset(tokio::time::Instant::now() + TRANSFER_STALL_TIMEOUT);
-                }
-                _ = &mut ack_timeout, if !inflight.is_empty() => {
-                    seg_err = Some(TransferFailure::retryable("上传 60 秒未收到写入确认").into());
-                    break;
                 }
             }
         }
-
-        if let Some(err) = seg_err {
-            // 软重置期间 (非外部取消) 先在有界超时内排空本句柄在途 WRITE 确认, 避免 close_handle 前后
-            // 残留未确认写请求引起服务端乱序处理; 超时或收到外部取消时再直接清空.
-            if !inflight.is_empty()
-                && ctx.soft_reset.load(Ordering::Acquire)
-                && !ctx.outer_cancel.is_cancelled()
+        // 丢弃未完成在途写 (InflightSlotGuard RAII 自动精准归还 active_inflight).
+        inflight.clear();
+        if is_transfer_cancelled(&err) {
             {
-                let mut outer_rx = ctx.outer_cancel.subscribe();
-                let drain_sleep = tokio::time::sleep(CLOSE_HANDLE_ERR_TIMEOUT);
-                tokio::pin!(drain_sleep);
-                while !inflight.is_empty() {
-                    tokio::select! {
-                        biased;
-                        _ = wait_cancelled(&mut outer_rx) => break,
-                        _ = &mut drain_sleep => break,
-                        done = inflight.next() => {
-                            if done.is_none() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            // 丢弃未完成在途写 (InflightSlotGuard RAII 自动精准归还 active_inflight).
-            inflight.clear();
-            if let Some(pf) = prefetched.take() {
-                ctx.scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .return_unstarted(pf.start());
-            }
-            // 计算本分片已连续确认的最大偏移, 退回未确认尾部 [confirmed_end, seg_end).
-            let confirmed_end = unconfirmed.first().copied().unwrap_or(next_offset);
-            if is_transfer_cancelled(&err) {
-                ctx.scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .requeue(ByteRange::new(confirmed_end, seg_end));
-                worker_err = None;
-            } else if is_transfer_retryable(&err) {
-                lease.mark_link_suspect();
-                let ok = ctx
+                let mut sched = ctx
                     .scheduler
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .requeue_failed(seg_start, confirmed_end, &format!("{err:#}"));
-                ctx.sched_notify.notify_waiters();
-                worker_err = Some((err, !ok));
-            } else {
-                lease.mark_unhealthy();
-                ctx.scheduler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .abort(format!("{err:#}"));
-                ctx.sched_notify.notify_waiters();
-                worker_err = Some((err, true));
+                    .unwrap_or_else(PoisonError::into_inner);
+                for seg in active_segs.drain(..) {
+                    if !seg.dispatched_any {
+                        sched.return_unstarted(seg.seg_start);
+                    } else {
+                        sched.requeue_cancelled(seg.seg_start, seg.confirmed_end());
+                    }
+                }
             }
-            break;
-        }
-
-        ctx.scheduler
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .complete(seg_start);
-        ctx.sched_notify.notify_waiters();
-        let worker_elapsed = worker_started_at.map_or_else(|| seg_started_at.elapsed(), |t| t.elapsed());
-        let done_rate = estimate_worker_rate_bps(&window, worker_bytes, worker_elapsed);
-        if done_rate > 0 {
-            lease.report_throughput(done_rate);
-            last_pool_report_at = Instant::now();
+            ctx.sched_notify.notify_waiters();
+            worker_err = None;
+        } else if is_transfer_retryable(&err) {
+            lease.mark_link_suspect();
+            let reason = format!("{err:#}");
+            let mut ok = true;
+            {
+                let mut sched = ctx
+                    .scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (idx, seg) in active_segs.drain(..).enumerate() {
+                    if !seg.dispatched_any {
+                        sched.return_unstarted(seg.seg_start);
+                    } else if idx == 0 {
+                        ok &= sched.requeue_failed(seg.seg_start, seg.confirmed_end(), &reason);
+                    } else {
+                        // 预领次片随同连接故障无损退回, 保留已确认前缀且不重复累加原片无进展重试次数.
+                        sched.requeue_cancelled(seg.seg_start, seg.confirmed_end());
+                    }
+                }
+            }
+            ctx.sched_notify.notify_waiters();
+            worker_err = Some((err, !ok));
+        } else {
+            lease.mark_unhealthy();
+            {
+                let mut sched = ctx
+                    .scheduler
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for seg in active_segs.drain(..) {
+                    if !seg.dispatched_any {
+                        sched.return_unstarted(seg.seg_start);
+                    } else {
+                        sched.requeue_cancelled(seg.seg_start, seg.confirmed_end());
+                    }
+                }
+                sched.abort(format!("{err:#}"));
+            }
+            ctx.sched_notify.notify_waiters();
+            worker_err = Some((err, true));
         }
     }
 
@@ -5236,12 +5520,89 @@ async fn run_upload_worker(
     }
 }
 
+fn complete_finished_upload_segs(
+    ctx: &UploadWorkerCtx,
+    lease: &ChannelLease,
+    window: &WindowController,
+    active_segs: &mut VecDeque<ActiveUploadSeg>,
+    worker_bytes: u64,
+    worker_started_at: Option<Instant>,
+    last_pool_report_at: &mut Instant,
+) {
+    let mut completed_starts = Vec::new();
+    active_segs.retain(|seg| {
+        if seg.is_complete() {
+            completed_starts.push(seg.seg_start);
+            false
+        } else {
+            true
+        }
+    });
+    if completed_starts.is_empty() {
+        return;
+    }
+    {
+        let mut sched = ctx
+            .scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for seg_start in completed_starts {
+            sched.complete(seg_start);
+        }
+    }
+    ctx.sched_notify.notify_waiters();
+    if let Some(started) = worker_started_at {
+        let done_rate = estimate_worker_rate_bps(window, worker_bytes, started.elapsed());
+        if done_rate > 0 {
+            lease.report_throughput(done_rate);
+            *last_pool_report_at = Instant::now();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_upload_ack_batch(
+    ctx: &UploadWorkerCtx,
+    lease: &ChannelLease,
+    window: &mut WindowController,
+    active_segs: &mut VecDeque<ActiveUploadSeg>,
+    inflight: &mut FuturesUnordered<BoxedWriteFut>,
+    first: Result<(u64, u64, u64), SftpError>,
+    worker_started_at: &mut Option<Instant>,
+    worker_bytes: &mut u64,
+    last_pool_report_at: &mut Instant,
+) -> Result<()> {
+    let acked = handle_upload_acks(ctx, window, active_segs, inflight, first).await?;
+    if acked > 0 {
+        let now = Instant::now();
+        let started = *worker_started_at.get_or_insert(now);
+        *worker_bytes = worker_bytes.saturating_add(acked);
+        if now.saturating_duration_since(*last_pool_report_at) >= THROUGHPUT_REPORT_INTERVAL
+            && let Some(rate) =
+                sampled_pool_report_rate(window, *worker_bytes, now.saturating_duration_since(started))
+        {
+            lease.report_throughput(rate);
+            *last_pool_report_at = now;
+        }
+    }
+    complete_finished_upload_segs(
+        ctx,
+        lease,
+        window,
+        active_segs,
+        *worker_bytes,
+        *worker_started_at,
+        last_pool_report_at,
+    );
+    Ok(())
+}
+
 async fn handle_upload_acks(
     ctx: &UploadWorkerCtx,
     window: &mut WindowController,
-    unconfirmed: &mut BTreeSet<u64>,
+    active_segs: &mut VecDeque<ActiveUploadSeg>,
     inflight: &mut FuturesUnordered<BoxedWriteFut>,
-    first: Result<(u64, u64), SftpError>,
+    first: Result<(u64, u64, u64), SftpError>,
 ) -> Result<u64> {
     let mut batch_bytes = 0u64;
     let mut batch_blocks = 0usize;
@@ -5250,8 +5611,10 @@ async fn handle_upload_acks(
     let mut cur = Some(first);
     while let Some(res) = cur {
         match res {
-            Ok((offset, len)) => {
-                unconfirmed.remove(&offset);
+            Ok((seg_start, offset, len)) => {
+                if let Some(seg) = active_segs.iter_mut().find(|s| s.seg_start == seg_start) {
+                    seg.unconfirmed.remove(&offset);
+                }
                 batch_bytes = batch_bytes.saturating_add(len);
                 batch_blocks = batch_blocks.saturating_add(1);
             }
@@ -5275,7 +5638,14 @@ async fn handle_upload_acks(
         let total_session_queued = ctx.session_queued.load(Ordering::Acquire);
         let cur_inflight = ctx.active_inflight.load(Ordering::Relaxed).max(inflight.len());
         let elapsed = ctx.data_start.elapsed();
-        let write_delta = collect_write_metrics_delta(&ctx.write_stats_trackers);
+        // 仅在跨越 5% / 25% 里程碑节点时加锁采样全路 TCP 写统计 (收尾阶段仍会全量汇总峰值指标).
+        let need_tcp_metrics = ctx.session_target > 0
+            && ((!ctx.tcp_cp5_recorded.load(Ordering::Acquire)
+                && total_session_acked >= ctx.session_target.div_ceil(20))
+                || (!ctx.tcp_cp25_recorded.load(Ordering::Acquire)
+                    && total_session_acked >= ctx.session_target.div_ceil(4)));
+        let write_delta =
+            need_tcp_metrics.then(|| collect_write_metrics_delta(&ctx.write_stats_trackers));
 
         let mut g = ctx
             .report_state
@@ -5286,8 +5656,16 @@ async fn handle_upload_acks(
             total_session_queued,
             elapsed,
             cur_inflight.max(window.peak_window()),
-            Some(&write_delta),
+            write_delta.as_ref(),
         );
+        if write_delta.is_some() {
+            if g.report().milestones.pct_5.is_some() {
+                ctx.tcp_cp5_recorded.store(true, Ordering::Release);
+            }
+            if g.report().milestones.pct_25.is_some() {
+                ctx.tcp_cp25_recorded.store(true, Ordering::Release);
+            }
+        }
     }
 
     if let Some(err) = first_err {
@@ -5296,11 +5674,40 @@ async fn handle_upload_acks(
     Ok(batch_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn finalize_upload_failure(
+    pool: &TransferPool,
+    part_owner: &super::resume::PartOwner,
+    lease: Option<&ChannelLease>,
+    report_state: &Mutex<TransferReportGuard>,
+    err: &Error,
+    keep_part: bool,
+    mark_suspect: bool,
+) {
+    if keep_part {
+        if mark_suspect && let Some(l) = lease {
+            l.mark_link_suspect();
+        }
+        part_owner.keep_on_drop();
+    } else {
+        let _ = cleanup_remote_after_failure(pool, part_owner, lease).await;
+    }
+    let outcome = if is_transfer_cancelled(err) {
+        TransferOutcome::Cancelled
+    } else {
+        TransferOutcome::Interrupted
+    };
+    report_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .publish_with_outcome(outcome);
+}
+
 // ============================================================================
 // 7. 内部工具函数
 // ============================================================================
 
-async fn timed_cancel<T>(
+pub(crate) async fn timed_cancel<T>(
     timeout: Duration,
     cancel: &CancellationToken,
     fut: impl Future<Output = Result<T, SftpError>>,
@@ -7468,7 +7875,9 @@ mod tests {
                 fs_f.clone(),
                 MockSftpConfig {
                     limits: openssh_limits(),
-                    write_delay: Duration::from_millis(6),
+                    // 跨分片无排空流水线下 14 MiB (~113 块) 在 6ms 延迟下不足 60ms 即已单流传完;
+                    // 设 60ms 典型公网 RTT, 确保 200ms 下载释放时文件仍处于传输中段以真实检验后台动态扩容.
+                    write_delay: Duration::from_millis(60),
                     ..MockSftpConfig::default()
                 },
             ));
@@ -9211,6 +9620,557 @@ mod tests {
         assert!(
             fs2.lock().unwrap().read_file(&part2).is_none(),
             "Fatal 中止后应清理远端 .hipssh-part 临时文件"
+        );
+    }
+
+    #[test]
+    fn range_scheduler_upload_tail_steal_and_requeue_cancelled_zero_overlap() {
+        let total = 16 * 1024 * 1024u64;
+        let resume = TransferResume::new(total, Some(77));
+        let mut sched = RangeScheduler::from_resume(&resume);
+
+        let ClaimOutcome::Segment(first) = sched.claim() else {
+            panic!("应能领取首片");
+        };
+        assert_eq!(first.start(), 0);
+        assert!(first.end() >= 2 * 1024 * 1024);
+
+        // pending 非空时: reserve 按 batch_bytes (512 KiB) 步进, 且严禁窃取尾部.
+        let (reserved1, end1) = sched
+            .reserve_upload_span(first.start(), 0, 512 * 1024, PARALLEL_UPLOAD_PAGE_ALIGN)
+            .expect("应成功预留首个 512 KiB 批次");
+        assert_eq!(reserved1, 512 * 1024);
+        assert_eq!(end1, first.end());
+        assert!(
+            sched.try_steal_upload_tail(PARALLEL_UPLOAD_PAGE_ALIGN).is_none(),
+            "pending 非空时不得触发上传尾段窃取"
+        );
+
+        // 领空并完成其余全部分片, 仅留 first 在途进入尾段.
+        while let ClaimOutcome::Segment(seg) = sched.claim() {
+            sched.complete(seg.start());
+        }
+        assert_eq!(sched.pending_count(), 0);
+        assert_eq!(sched.inflight_count(), 1);
+
+        // pending 为空时: reserve 自动收紧为 1 页 (256 KiB) 步进, 释放未预留尾部给空闲快连窃取.
+        let (reserved2, end2) = sched
+            .reserve_upload_span(
+                first.start(),
+                reserved1,
+                512 * 1024,
+                PARALLEL_UPLOAD_PAGE_ALIGN,
+            )
+            .expect("尾段应按单页 256 KiB 预留");
+        assert_eq!(reserved2, reserved1 + PARALLEL_UPLOAD_PAGE_ALIGN);
+        assert_eq!(end2, first.end());
+
+        // 窃取尾段: 必须页对齐、不越过 reserved2 + 1 页下界、且同步收缩原片终点.
+        let stolen = sched
+            .try_steal_upload_tail(PARALLEL_UPLOAD_PAGE_ALIGN)
+            .expect("尾段有充足未预留空间时应成功切取后半段");
+        assert_eq!(stolen.start() % PARALLEL_UPLOAD_PAGE_ALIGN, 0);
+        assert_eq!(stolen.end(), first.end());
+        assert!(stolen.start() >= reserved2);
+        assert!(stolen.start() > first.start());
+
+        // 原片继续预留直到被收缩后的新终点 stolen.start(), 到达后返回 None, 数学保证零重叠写.
+        let mut cursor = reserved2;
+        while let Some((next_res, cur_end)) = sched.reserve_upload_span(
+            first.start(),
+            cursor,
+            512 * 1024,
+            PARALLEL_UPLOAD_PAGE_ALIGN,
+        ) {
+            assert_eq!(cur_end, stolen.start());
+            assert!(next_res <= stolen.start());
+            cursor = next_res;
+        }
+        assert_eq!(cursor, stolen.start());
+
+        // 原片若在 reserved2 处被取消/软重置: requeue_cancelled 必须以调度器收缩后权威终点 stolen.start() 为准,
+        // 绝不得把已被窃取的 [stolen.start(), first.end()) 重复退回 pending!
+        sched.requeue_cancelled(first.start(), reserved2);
+        let ClaimOutcome::Segment(requeued) = sched.claim() else {
+            panic!("原片未完成前缀应无损退回 pending 头部");
+        };
+        assert_eq!(requeued.start(), reserved2);
+        assert_eq!(requeued.end(), stolen.start());
+        assert_eq!(requeued.retries, 0);
+
+        sched.complete(requeued.start());
+        sched.complete(stolen.start());
+        assert!(sched.is_complete());
+
+        // 回归验证: 单流上传 (single_stream_from_resume, align = 1) 在 pending 为空时必须按 batch_bytes (512 KiB) 步进,
+        // 绝不得退化为每次 1 字节读盘和写包!
+        let single_total = 16 * 1024 * 1024 + 1234u64;
+        let single_resume = TransferResume::new(single_total, Some(78));
+        let mut single_sched = RangeScheduler::single_stream_from_resume(&single_resume);
+        let ClaimOutcome::Segment(single_seg) = single_sched.claim() else {
+            panic!("单流调度器应能领取首片");
+        };
+        while let ClaimOutcome::Segment(seg) = single_sched.claim() {
+            single_sched.complete(seg.start());
+        }
+        assert_eq!(single_sched.pending_count(), 0);
+        assert!(single_seg.end() >= 2 * 512 * 1024);
+        let (s_res1, s_end1) = single_sched
+            .reserve_upload_span(single_seg.start(), 0, 512 * 1024, 1)
+            .expect("单流首批应预留完整 512 KiB");
+        assert_eq!(s_res1, 512 * 1024);
+        assert_eq!(s_end1, single_seg.end());
+        let (s_res2, _) = single_sched
+            .reserve_upload_span(single_seg.start(), s_res1, 512 * 1024, 1)
+            .expect("单流第二批应预留至 1 MiB");
+        assert_eq!(s_res2, 1024 * 1024);
+    }
+
+    #[test]
+    fn download_tail_hedging_detects_stalled_previously_fast_worker_after_2s() {
+        let total = 14 * 1024 * 1024u64;
+        let resume = TransferResume::new(total, Some(88));
+        let mut sched = RangeScheduler::from_resume(&resume);
+
+        let ClaimOutcome::Segment(first) = sched.claim() else {
+            panic!("应能领取首片");
+        };
+        while let ClaimOutcome::Segment(seg) = sched.claim() {
+            sched.complete(seg.start());
+        }
+
+        // 模拟该连接起步继承高历史速率 (10 MB/s) 并以高速率推进到 256 KiB 后彻底卡死停滞.
+        let t0 = Instant::now();
+        sched.seed_inflight_rate(first.start(), 10 * 1024 * 1024);
+        sched.update_inflight_progress_at(first.start(), 256 * 1024, 10 * 1024 * 1024, t0);
+
+        // 停滞未满 2s 时不误判接管.
+        assert!(
+            sched
+                .try_claim_hedge(10 * 1024 * 1024, t0 + Duration::from_millis(1900))
+                .is_none(),
+            "高历史速率分片停滞未满 2s 不得误触发竞速接管"
+        );
+
+        // 停滞满 2s 后, 即使 rate_bps 仍冻结在 10 MB/s, 也必须立即判定失速接管.
+        let hedge = sched
+            .try_claim_hedge(10 * 1024 * 1024, t0 + HEDGE_MIN_ELAPSED)
+            .expect("连续 2s 无新进展的在途分片必须触发失速接管");
+        assert_eq!(hedge.seg_start, first.start());
+        assert_eq!(hedge.resume_from, 256 * 1024);
+        assert_eq!(hedge.seg_end, first.end());
+
+        // 仅 seed_inflight_rate (未产生真实进展) 不刷新 last_progress_at, 满 2s 同样应被接管.
+        let mut sched2 = RangeScheduler::from_resume(&resume);
+        let ClaimOutcome::Segment(s2) = sched2.claim() else {
+            panic!("应能领取首片");
+        };
+        while let ClaimOutcome::Segment(seg) = sched2.claim() {
+            sched2.complete(seg.start());
+        }
+        sched2.seed_inflight_rate(s2.start(), 10 * 1024 * 1024);
+        let hedge2 = sched2
+            .try_claim_hedge(10 * 1024 * 1024, Instant::now() + HEDGE_MIN_ELAPSED + Duration::from_millis(100))
+            .expect("仅有历史速率种子而 2s 零真实进展的在途分片必须触发失速接管");
+        assert_eq!(hedge2.seg_start, s2.start());
+        assert_eq!(hedge2.resume_from, s2.start());
+    }
+
+    #[tokio::test]
+    async fn upload_parallel_cross_segment_pipeline_and_tail_steal_completes_cleanly() {
+        struct UploadStealCheckSftp {
+            inner: Arc<MockSftp>,
+            link_id: u64,
+            slow_lock: Arc<tokio::sync::Mutex<()>>,
+            per_write_delay: Duration,
+            written_ranges: Arc<Mutex<Vec<(u64, u64)>>>,
+            link_bytes: Arc<Mutex<HashMap<u64, u64>>>,
+        }
+
+        impl SftpClient for UploadStealCheckSftp {
+            fn limits(&self) -> SftpLimits {
+                self.inner.limits()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn open<'a>(
+                &'a self,
+                path: &'a str,
+                flags: SftpOpenFlags,
+                attrs: SftpAttrs,
+            ) -> SftpFuture<'a, SftpHandle> {
+                self.inner.open(path, flags, attrs)
+            }
+            fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, ()> {
+                self.inner.close_handle(handle)
+            }
+            fn read<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> SftpFuture<'a, Bytes> {
+                self.inner.read(handle, offset, len)
+            }
+            fn write<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                data: Bytes,
+            ) -> SftpFuture<'a, ()> {
+                let inner = Arc::clone(&self.inner);
+                let lock = Arc::clone(&self.slow_lock);
+                let delay = self.per_write_delay;
+                let ranges = Arc::clone(&self.written_ranges);
+                let link_bytes = Arc::clone(&self.link_bytes);
+                let link_id = self.link_id;
+                let len = data.len() as u64;
+                let h = handle.clone();
+                Box::pin(async move {
+                    if !delay.is_zero() {
+                        let _guard = lock.lock().await;
+                        tokio::time::sleep(delay).await;
+                    }
+                    let res = inner.write(&h, offset, data).await;
+                    if res.is_ok() {
+                        ranges.lock().unwrap().push((offset, offset + len));
+                        *link_bytes.lock().unwrap().entry(link_id).or_default() += len;
+                    }
+                    res
+                })
+            }
+            fn stat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.stat(path)
+            }
+            fn lstat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.lstat(path)
+            }
+            fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.fstat(handle)
+            }
+            fn setstat<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.setstat(path, attrs)
+            }
+            fn fsetstat<'a>(&'a self, handle: &'a SftpHandle, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.fsetstat(handle, attrs)
+            }
+            fn opendir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpHandle> {
+                self.inner.opendir(path)
+            }
+            fn readdir<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, Vec<SftpDirEntry>> {
+                self.inner.readdir(handle)
+            }
+            fn mkdir<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.mkdir(path, attrs)
+            }
+            fn rmdir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rmdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rename(old_path, new_path)
+            }
+            fn posix_rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.posix_rename(old_path, new_path)
+            }
+            fn realpath<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.realpath(path)
+            }
+            fn readlink<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.readlink(path)
+            }
+            fn symlink<'a>(&'a self, link_path: &'a str, target_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.symlink(link_path, target_path)
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+            fn abort(&self) {
+                self.inner.abort()
+            }
+            fn close<'a>(&'a self) -> SftpFuture<'a, ()> {
+                self.inner.close()
+            }
+        }
+
+        let tmp = TempDirGuard(unique_temp_dir("upload-steal"));
+        let registry = PartOwnerRegistry::new();
+        let total = 14 * 1024 * 1024 + 12_345;
+        let payload = make_pattern_data(total, 0x5C);
+        let src = tmp.0.join("steal.bin");
+        std::fs::write(&src, &payload).unwrap();
+
+        let fs = MockFs::shared();
+        fs.lock().unwrap().mkdir_all("/steal");
+        let written_ranges = Arc::new(Mutex::new(Vec::new()));
+        let link_bytes = Arc::new(Mutex::new(HashMap::new()));
+
+        let fs_f = fs.clone();
+        let ranges_f = Arc::clone(&written_ranges);
+        let bytes_f = Arc::clone(&link_bytes);
+        let factory: DynSftpFactory = Arc::new(move |link_id, _seq| {
+            let inner = Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    ..MockSftpConfig::default()
+                },
+            ));
+            Arc::new(UploadStealCheckSftp {
+                inner,
+                link_id,
+                slow_lock: Arc::new(tokio::sync::Mutex::new(())),
+                // link 2 串行限速, 促使快连 link 1 跨分片无排空跑完并窃取 link 2 未预留尾段.
+                per_write_delay: if link_id == 2 {
+                    Duration::from_millis(6)
+                } else {
+                    Duration::ZERO
+                },
+                written_ranges: Arc::clone(&ranges_f),
+                link_bytes: Arc::clone(&bytes_f),
+            }) as Arc<dyn SftpClient>
+        });
+        let pool = TransferPool::with_config(
+            Arc::new(MockPoolDialer::with_dyn_factory("SSH-2.0-OpenSSH_9.6", factory)),
+            PoolConfig {
+                max_conns: 2,
+                single_dir_max_conns: 2,
+                expand_gap: Duration::ZERO,
+                ..PoolConfig::default()
+            },
+        );
+
+        let mut resume = TransferResume::default();
+        let out = run_upload(
+            &pool,
+            &registry,
+            &UploadRequest::new(&src, "/steal/out.bin", "steal-1", "s-steal", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("并行上传跨分片流水线与尾段窃取应无损完成");
+
+        assert_eq!(out.workers_used, 2);
+        assert_eq!(out.total_bytes, total as u64);
+        assert_eq!(fs.lock().unwrap().read_file("/steal/out.bin"), Some(payload));
+        assert_eq!(fs.lock().unwrap().open_handle_count(), 0);
+
+        // 核验全部写入区间严格零重叠且无遗漏覆盖 [0, total).
+        let mut ranges = written_ranges.lock().unwrap().clone();
+        ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut covered = 0u64;
+        for (s, e) in ranges {
+            assert_eq!(
+                s, covered,
+                "并行上传写区间必须严格连续零重叠: 期望起点 {covered}, 实际 [{s}, {e})"
+            );
+            covered = e;
+        }
+        assert_eq!(covered, total as u64);
+        assert!(
+            link_bytes.lock().unwrap().len() >= 2,
+            "两条连接均应参与上传数据写入"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_outraced_close_handle_bounded_to_500ms() {
+        struct SlowReadHangCloseSftp {
+            inner: Arc<MockSftp>,
+            throttle_lock: Arc<tokio::sync::Mutex<()>>,
+            per_read_delay: Duration,
+            max_chunk: usize,
+            close_delay: Duration,
+            close_calls: Arc<AtomicUsize>,
+        }
+
+        impl SftpClient for SlowReadHangCloseSftp {
+            fn limits(&self) -> SftpLimits {
+                self.inner.limits()
+            }
+            fn has_posix_rename(&self) -> bool {
+                self.inner.has_posix_rename()
+            }
+            fn open<'a>(
+                &'a self,
+                path: &'a str,
+                flags: SftpOpenFlags,
+                attrs: SftpAttrs,
+            ) -> SftpFuture<'a, SftpHandle> {
+                self.inner.open(path, flags, attrs)
+            }
+            fn close_handle<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, ()> {
+                let inner = Arc::clone(&self.inner);
+                let delay = self.close_delay;
+                let calls = Arc::clone(&self.close_calls);
+                let h = handle.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    tokio::time::sleep(delay).await;
+                    inner.close_handle(&h).await
+                })
+            }
+            fn read<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                len: u32,
+            ) -> SftpFuture<'a, Bytes> {
+                let inner = Arc::clone(&self.inner);
+                let lock = Arc::clone(&self.throttle_lock);
+                let delay = self.per_read_delay;
+                let cap = self.max_chunk as u32;
+                let h = handle.clone();
+                Box::pin(async move {
+                    let _guard = lock.lock().await;
+                    tokio::time::sleep(delay).await;
+                    inner.read(&h, offset, len.min(cap)).await
+                })
+            }
+            fn write<'a>(
+                &'a self,
+                handle: &'a SftpHandle,
+                offset: u64,
+                data: Bytes,
+            ) -> SftpFuture<'a, ()> {
+                self.inner.write(handle, offset, data)
+            }
+            fn stat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.stat(path)
+            }
+            fn lstat<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.lstat(path)
+            }
+            fn fstat<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, SftpAttrs> {
+                self.inner.fstat(handle)
+            }
+            fn setstat<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.setstat(path, attrs)
+            }
+            fn fsetstat<'a>(&'a self, handle: &'a SftpHandle, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.fsetstat(handle, attrs)
+            }
+            fn opendir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, SftpHandle> {
+                self.inner.opendir(path)
+            }
+            fn readdir<'a>(&'a self, handle: &'a SftpHandle) -> SftpFuture<'a, Vec<SftpDirEntry>> {
+                self.inner.readdir(handle)
+            }
+            fn mkdir<'a>(&'a self, path: &'a str, attrs: SftpAttrs) -> SftpFuture<'a, ()> {
+                self.inner.mkdir(path, attrs)
+            }
+            fn rmdir<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rmdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.rename(old_path, new_path)
+            }
+            fn posix_rename<'a>(&'a self, old_path: &'a str, new_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.posix_rename(old_path, new_path)
+            }
+            fn realpath<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.realpath(path)
+            }
+            fn readlink<'a>(&'a self, path: &'a str) -> SftpFuture<'a, String> {
+                self.inner.readlink(path)
+            }
+            fn symlink<'a>(&'a self, link_path: &'a str, target_path: &'a str) -> SftpFuture<'a, ()> {
+                self.inner.symlink(link_path, target_path)
+            }
+            fn is_closed(&self) -> bool {
+                self.inner.is_closed()
+            }
+            fn abort(&self) {
+                self.inner.abort()
+            }
+            fn close<'a>(&'a self) -> SftpFuture<'a, ()> {
+                self.inner.close()
+            }
+        }
+
+        let tmp = TempDirGuard(unique_temp_dir("outraced-close"));
+        let registry = PartOwnerRegistry::new();
+        let total = 12 * 1024 * 1024 + 65_536;
+        let payload = make_pattern_data(total, 0x3A);
+        let fs = MockFs::shared();
+        fs.lock().unwrap().put_file("/hangclose/data.bin", payload.clone());
+
+        let slow_close_calls = Arc::new(AtomicUsize::new(0));
+        let fs_f = fs.clone();
+        let calls_f = Arc::clone(&slow_close_calls);
+        let factory: DynSftpFactory = Arc::new(move |link_id, _seq| {
+            let inner = Arc::new(MockSftp::with_config(
+                fs_f.clone(),
+                MockSftpConfig {
+                    limits: openssh_limits(),
+                    read_delay: if link_id == 1 {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::ZERO
+                    },
+                    ..MockSftpConfig::default()
+                },
+            ));
+            if link_id == 2 {
+                Arc::new(SlowReadHangCloseSftp {
+                    inner,
+                    throttle_lock: Arc::new(tokio::sync::Mutex::new(())),
+                    per_read_delay: Duration::from_millis(550),
+                    max_chunk: 16_384,
+                    // 模拟拥塞慢连接上 close_handle 卡死 5s, 验证被反超后在 500ms 上限果断截断不拖尾.
+                    close_delay: Duration::from_secs(5),
+                    close_calls: Arc::clone(&calls_f),
+                }) as Arc<dyn SftpClient>
+            } else {
+                inner as Arc<dyn SftpClient>
+            }
+        });
+        let pool = TransferPool::with_config(
+            Arc::new(MockPoolDialer::with_dyn_factory("SSH-2.0-OpenSSH_9.6", factory)),
+            PoolConfig {
+                max_conns: 2,
+                single_dir_max_conns: 2,
+                expand_gap: Duration::ZERO,
+                ..PoolConfig::default()
+            },
+        );
+
+        let dst = tmp.0.join("data.bin");
+        let mut resume = TransferResume::default();
+        let started = Instant::now();
+        let out = run_download(
+            &pool,
+            &registry,
+            &DownloadRequest::new(&dst, "/hangclose/data.bin", "hc-1", true),
+            &mut resume,
+            CancellationToken::new(),
+            Arc::new(ProgressSink::noop(total as u64)),
+            None,
+        )
+        .await
+        .expect("慢通道被竞速反超且关句柄卡死时仍应在 500ms 窗口内快速完成提交");
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.workers_used, 2);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert!(
+            slow_close_calls.load(Ordering::Acquire) >= 1,
+            "落败慢通道应尝试过 close_handle 并在 500ms 超时处截断"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2600),
+            "被反超慢通道关句柄应受 CLOSE_HANDLE_OUTRACED_TIMEOUT ({:?}) 约束, 不得卡满 3s/5s, 实际 {:?}",
+            CLOSE_HANDLE_OUTRACED_TIMEOUT,
+            elapsed
         );
     }
 }

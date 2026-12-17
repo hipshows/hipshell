@@ -157,17 +157,26 @@ EOF
     ln -s /Applications "$task_dest"
 }
 
-# CI 托管机上 Spotlight / diskarbitrationd 偶发占用导致 hdiutil 报 Resource busy, 做有限次退避重试.
+# CI 托管机上 Spotlight / diskarbitrationd 偶发占用导致 hdiutil 报 Resource busy, 做退避重试并保留错误输出.
 retry_hdiutil() {
+    task_subcmd=${1:-}
+    task_max=5
     task_attempt=1
-    while [ "$task_attempt" -le 5 ]; do
+    while [ "$task_attempt" -le "$task_max" ]; do
         if hdiutil "$@"; then
             return 0
+        else
+            task_rc=$?
         fi
-        if [ "$task_attempt" -eq 5 ]; then
-            return 1
+        if [ "$task_attempt" -eq "$task_max" ]; then
+            printf '%s\n' "hdiutil $task_subcmd 连续 $task_max 次失败 (exit $task_rc)." >&2
+            return "$task_rc"
         fi
-        sleep "$task_attempt"
+        # 退避等待 3s/6s/9s/12s (共 30s), 给 macOS 托管机 Spotlight 与磁盘仲裁留出释放窗口.
+        task_wait=$((task_attempt * 3))
+        printf '%s\n' "hdiutil $task_subcmd 失败 (第 $task_attempt/$task_max 次, exit $task_rc), ${task_wait} 秒后重试..." >&2
+        sync
+        sleep "$task_wait"
         task_attempt=$((task_attempt + 1))
     done
 }
@@ -217,6 +226,8 @@ if [ "$task_mode" != install ]; then
     # 拖拽安装: 卷内放应用包和指向 /Applications 的"应用程序", 打开后把图标拖过去即可.
     mkdir "$task_stage/.background"
     cp packaging/macos/dmg-background.tiff "$task_stage/.background/background.tiff"
+    # 卷根目录标记禁止 Spotlight 索引 (不写入 .app 内部以免破坏签名), 降低 CI 上挂载/卸载阶段 Resource busy 概率.
+    : > "$task_stage/.metadata_never_index"
     # 先做可写镜像, 挂载后放入窗口布局 (背景、图标位置), 再压缩为只读 dmg.
     # 卷名固定为 HiPShell (不带版本): 布局里的背景图按卷名和路径引用, 换版本也能沿用同一份布局模板.
     task_volume="HiPShell"
@@ -233,9 +244,17 @@ if [ "$task_mode" != install ]; then
     trap cleanup_dmg 0
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    retry_hdiutil create -quiet -volname "$task_volume" -srcfolder "$task_stage" -ov -format UDRW "$task_rw"
+    # 同名卷已挂载时会干扰 create 或导致 attach 漂移到 "HiPShell 1", 建镜像前先彻底卸载.
+    if [ -d "$task_mount" ]; then
+        if ! detach_volume "$task_mount"; then
+            printf '%s\n' "无法卸载已有挂载卷: $task_mount" >&2
+            exit 1
+        fi
+    fi
+    sync
+    # 不传 -quiet: 避免失败时吞掉 hdiutil 真实报错; 显式使用 HFS+ 避开 macOS 15 CI 上的 APFS 容器锁竞争.
+    retry_hdiutil create -volname "$task_volume" -srcfolder "$task_stage" -fs HFS+ -ov -format UDRW "$task_rw"
     rm -rf "$task_stage"
-    # 同名卷已挂载时会挂到别的路径 (如 HiPShell 1), 挂载前先彻底卸载.
     if [ -d "$task_mount" ]; then
         if ! detach_volume "$task_mount"; then
             printf '%s\n' "无法卸载已有挂载卷: $task_mount" >&2
@@ -308,7 +327,7 @@ EOF
         exit 1
     fi
     task_mounted=0
-    retry_hdiutil convert -quiet "$task_rw" -format UDZO -imagekey zlib-level=9 -ov -o "dist/$task_name.dmg"
+    retry_hdiutil convert "$task_rw" -format UDZO -imagekey zlib-level=9 -ov -o "dist/$task_name.dmg"
     rm -f "$task_rw"
     trap - 0 INT TERM
     printf '%s\n' "已生成 dist/$task_name.dmg"

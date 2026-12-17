@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use slint::fontique_012::fontique;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
+
+// 记录进程内已注册到 fontique 的字体文件路径, 避免启动按需注册与打开设置懒加载重复读盘解析.
+static REGISTERED_FILES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 // 可一键下载的开源等宽字体 (均为 SIL OFL 或 MIT 许可): 名称、固定版本的发布包、包内常规与粗体文件名.
 pub(crate) const DOWNLOADS: [(&str, &str, [&str; 2]); 3] = [
@@ -34,7 +38,21 @@ pub(crate) fn directory(c_data_dir: &Path) -> PathBuf {
     c_data_dir.join("fonts")
 }
 
-// 启动时注册已下载的字体; 只在本程序内生效, 不写入系统字体目录.
+// 启动期按需注册当前选用的终端字体: 系统字体零读盘, 命中内置下载字体仅读对应两个 .ttf;
+// 其他自定义字体回退扫描 fonts 目录, 其余已下载字体留待打开设置页时懒加载.
+pub(crate) fn register_startup_font(c_dir: &Path, c_family: &str) {
+    let z_family = c_family.trim();
+    if z_family.is_empty() || SYSTEM.iter().any(|c| c.eq_ignore_ascii_case(z_family)) {
+        return;
+    }
+    if let Some((_, _, z_files)) = DOWNLOADS.iter().find(|c| c.0.eq_ignore_ascii_case(z_family)) {
+        register_files(z_files.iter().map(|c| c_dir.join(c)).filter(|c| c.is_file()));
+        return;
+    }
+    register_downloaded(c_dir);
+}
+
+// 注册目录中尚未加载的已下载字体; 只在本程序内生效, 不写入系统字体目录.
 pub(crate) fn register_downloaded(c_dir: &Path) {
     let Ok(z_entries) = std::fs::read_dir(c_dir) else {
         return;
@@ -91,9 +109,30 @@ pub(crate) fn download(c_name: &str, c_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn register_files(c_files: impl IntoIterator<Item = impl AsRef<Path>>) {
+    let z_pending: Vec<PathBuf> = {
+        let l_reg = REGISTERED_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        c_files
+            .into_iter()
+            .map(|c| c.as_ref().to_path_buf())
+            .filter(|c| !l_reg.contains(c))
+            .collect()
+    };
+    if z_pending.is_empty() {
+        return;
+    }
+    let mut z_loaded = Vec::with_capacity(z_pending.len());
+    for z_path in z_pending {
+        if let Ok(z_bytes) = std::fs::read(&z_path) {
+            z_loaded.push((z_path, z_bytes));
+        }
+    }
+    if z_loaded.is_empty() {
+        return;
+    }
     let mut z_collection = slint::fontique_012::shared_collection();
-    for z_path in c_files {
-        if let Ok(z_bytes) = std::fs::read(z_path) {
+    let mut z_reg = REGISTERED_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    for (z_path, z_bytes) in z_loaded {
+        if z_reg.insert(z_path) {
             z_collection.register_fonts(fontique::Blob::new(Arc::new(z_bytes)), None);
         }
     }

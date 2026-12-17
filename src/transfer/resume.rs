@@ -489,6 +489,28 @@ impl RangeSet {
         if start >= end {
             return;
         }
+        // O(1) 尾部顺序追加/合并快路径, 避免顺序下载/上传每次插入触发全表排序.
+        match self.ranges.last_mut() {
+            None => {
+                self.ranges.push(ByteRange::new(start, end));
+                return;
+            }
+            Some(last) if start == last.end => {
+                last.end = end;
+                return;
+            }
+            Some(last) if start > last.end => {
+                self.ranges.push(ByteRange::new(start, end));
+                return;
+            }
+            Some(last) if start >= last.start && start <= last.end => {
+                if end > last.end {
+                    last.end = end;
+                }
+                return;
+            }
+            Some(_) => {}
+        }
         self.ranges.push(ByteRange::new(start, end));
         self.normalize();
     }
@@ -1017,6 +1039,47 @@ pub async fn read_remote_exact(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn verify_resume_tail_match(
+    local_file: &mut tokio::fs::File,
+    sftp: &dyn SftpClient,
+    remote_handle: &SftpHandle,
+    resume: &TransferResume,
+    slice: ByteRange,
+    chunk_size: usize,
+    seek_ctx: &'static str,
+    read_ctx: &'static str,
+) -> Result<bool> {
+    let want = usize::try_from(slice.len()).context("尾块长度超出内存范围")?;
+    let mut local_tail = vec![0u8; want];
+    local_file
+        .seek(SeekFrom::Start(slice.start))
+        .await
+        .context(seek_ctx)?;
+    local_file
+        .read_exact(&mut local_tail)
+        .await
+        .context(read_ctx)?;
+
+    let remote_tail = read_remote_exact(
+        sftp,
+        remote_handle,
+        slice.start,
+        want,
+        chunk_size,
+        COMMIT_OP_TIMEOUT,
+    )
+    .await?;
+
+    let md5_ok = match &resume.tail_checksum_md5 {
+        Some(expected) if resume.tail_offset == slice.start => {
+            md5_hex(&local_tail).eq_ignore_ascii_case(expected)
+        }
+        _ => true,
+    };
+    Ok(md5_ok && verify_tail_bytes(&local_tail, &remote_tail))
+}
+
 /// 上传续传前 32 KiB 尾块一致性校验:
 /// 比对本地源文件与远端 `.hipssh-part` 已有前缀末尾至多 32 KiB 字节;
 /// 若远端长度不足/异常或尾块字节不匹配, 自动清空 `resume` 并将远端临时文件截断为 0, 返回 `Ok(false)`.
@@ -1036,34 +1099,17 @@ pub async fn verify_upload_resume_tail(
         sz >= max_end && (resume.total_size == 0 || sz <= resume.total_size)
     });
     let matched = if size_ok {
-        let want = usize::try_from(slice.len()).context("尾块长度超出内存范围")?;
-        let mut local_tail = vec![0u8; want];
-        local_file
-            .seek(SeekFrom::Start(slice.start))
-            .await
-            .context("定位本地文件续传位置失败")?;
-        local_file
-            .read_exact(&mut local_tail)
-            .await
-            .context("读取本地文件失败")?;
-
-        let remote_tail = read_remote_exact(
+        verify_resume_tail_match(
+            local_file,
             sftp,
             remote_handle,
-            slice.start,
-            want,
+            resume,
+            slice,
             chunk_size,
-            COMMIT_OP_TIMEOUT,
+            "定位本地文件续传位置失败",
+            "读取本地文件失败",
         )
-        .await?;
-
-        let md5_ok = match &resume.tail_checksum_md5 {
-            Some(expected) if resume.tail_offset == slice.start => {
-                md5_hex(&local_tail).eq_ignore_ascii_case(expected)
-            }
-            _ => true,
-        };
-        md5_ok && verify_tail_bytes(&local_tail, &remote_tail)
+        .await?
     } else {
         false
     };
@@ -1107,34 +1153,17 @@ pub async fn verify_download_resume_tail(
     };
 
     let matched = if size_ok {
-        let want = usize::try_from(slice.len()).context("尾块长度超出内存范围")?;
-        let mut local_tail = vec![0u8; want];
-        local_part
-            .seek(SeekFrom::Start(slice.start))
-            .await
-            .context("定位本地临时文件失败")?;
-        local_part
-            .read_exact(&mut local_tail)
-            .await
-            .context("读取本地临时文件失败")?;
-
-        let remote_tail = read_remote_exact(
+        verify_resume_tail_match(
+            local_part,
             sftp,
             remote_handle,
-            slice.start,
-            want,
+            resume,
+            slice,
             chunk_size,
-            COMMIT_OP_TIMEOUT,
+            "定位本地临时文件失败",
+            "读取本地临时文件失败",
         )
-        .await?;
-
-        let md5_ok = match &resume.tail_checksum_md5 {
-            Some(expected) if resume.tail_offset == slice.start => {
-                md5_hex(&local_tail).eq_ignore_ascii_case(expected)
-            }
-            _ => true,
-        };
-        md5_ok && verify_tail_bytes(&local_tail, &remote_tail)
+        .await?
     } else {
         false
     };
@@ -2230,6 +2259,36 @@ mod tests {
         verified.reset();
         assert!(!verified.parallel_upload_verified);
         assert_eq!(verified.completed_bytes(), 0);
+    }
+
+    #[test]
+    fn range_set_insert_tail_fast_path_matches_general_merge() {
+        let mut rs = RangeSet::new();
+        // 连续尾部追加 (O(1) 快路径)
+        rs.insert(0, 64);
+        rs.insert(64, 128);
+        rs.insert(100, 192); // 与尾段部分重叠延伸
+        assert_eq!(rs.ranges(), &[ByteRange::new(0, 192)]);
+
+        // 尾部无重叠新段 (O(1) 追加)
+        rs.insert(256, 320);
+        rs.insert(320, 384);
+        assert_eq!(
+            rs.ranges(),
+            &[ByteRange::new(0, 192), ByteRange::new(256, 384)]
+        );
+
+        // 完全被尾段包含的幂等插入
+        rs.insert(260, 300);
+        assert_eq!(
+            rs.ranges(),
+            &[ByteRange::new(0, 192), ByteRange::new(256, 384)]
+        );
+
+        // 跨越缺口的乱序插入走通用合并路径
+        rs.insert(192, 256);
+        assert_eq!(rs.ranges(), &[ByteRange::new(0, 384)]);
+        assert_eq!(rs.completed_bytes(), 384);
     }
 
     #[cfg(target_os = "macos")]

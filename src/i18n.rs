@@ -71,7 +71,14 @@ pub fn display_client(c_name: &str) -> &str {
 // 只用于界面展示, 不影响后台状态前缀匹配和 MCP 协议返回.
 pub fn localize_error(c_error: &str) -> String {
     if !is_en() {
+        if c_error.is_empty() {
+            return String::new();
+        }
         return replace_table(c_error, EN_TO_ZH);
+    }
+    // 英文模式下全部动态模板与 ZH_TO_EN 键均含中文非 ASCII 字符, 纯 ASCII/空串直接 O(1) 原样返回.
+    if c_error.is_ascii() {
+        return c_error.to_owned();
     }
     let mut z_text = c_error.to_owned();
     // 先处理带数字或路径参数的动态模板, 再做静态短语替换 (长短语在前避免中英混杂).
@@ -562,7 +569,13 @@ fn replace_table(c_error: &str, c_table: &[(&str, &str)]) -> String {
     let mut z_text = c_error.to_owned();
     for &(l_from, l_to) in c_table {
         if z_text.contains(l_from) {
-            z_text = z_text.replace(l_from, l_to).replace(&format!("{l_to}: {l_to}"), l_to);
+            z_text = z_text.replace(l_from, l_to);
+            if z_text.contains(": ") {
+                let l_dup = format!("{l_to}: {l_to}");
+                if z_text.contains(&l_dup) {
+                    z_text = z_text.replace(&l_dup, l_to);
+                }
+            }
         }
     }
     z_text

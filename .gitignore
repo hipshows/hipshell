@@ -8,6 +8,9 @@ dist/
 hipshell.exe
 hipssh.exe
 *.dmg
+*.zip
+*.app/
+SHA256SUMS.txt
 
 # 本机运行数据及导出文件, 可能包含凭据、授权信息或个人运维脚本.
 config/
@@ -58,11 +61,13 @@ id_ed25519.*
 *.mdmp
 *.stackdump
 
-# 个人 AI 协作规则与本机工具配置, 不随源码发布.
+# 个人 AI 协作规则、本地设计配色参考与本机工具配置, 不随源码发布.
 /AGENTS.md
 /CLAUDE.md
+/DESIGN.md
 AGENTS.local.md
 CLAUDE.local.md
+DESIGN.local.md
 /编译程序.md
 /.claude/
 /.codex/

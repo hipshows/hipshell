@@ -37,17 +37,16 @@ global Theme {
     out property <color> pill-bg: light ? #DDF1E4 : #122F2C;
     out property <color> pill-border: light ? #87D3C3 : #24837B;
     out property <color> pill-text: light ? #1C6C66 : #5ABDAC;
-    // 语义色 (暖冷平衡, 严格取自 DESIGN.md Flexoki Red 色阶)
-    // 小面积图标/红点保留实心 Red 600; 危险按钮改用低饱和柔和衬底 + 细边框 + 印墨红文字, 避免大块刺眼亮红.
-    out property <color> danger: #AF3029;
-    out property <color> danger-bg: light ? #FFE1D5 : #3E1715;
-    out property <color> danger-hover: light ? #FFCABB : #6C201C;
-    out property <color> danger-pressed: light ? #F89A8A : #942822;
-    out property <color> danger-border: light ? #F89A8A : #6C201C;
-    out property <color> danger-border-hover: light ? #E8705F : #942822;
-    out property <color> danger-text: light ? #AF3029 : #E8705F;
-    out property <color> danger-text-hover: light ? #942822 : #FFE1D5;
-    out property <color> danger-text-pressed: light ? #6C201C : #FFE1D5;
+    // 语义色 (暖冷平衡, 严格取自 DESIGN.md Flexoki Orange 色阶)
+    // 警告弹窗圆标、警告条、错误条与危险确认按钮统一采用暖铜橙 (04 Orange): 保留明确警告语义, 避免深/浅主题下大面积刺眼血红.
+    out property <color> danger: #BC5215;
+    out property <color> danger-bg: light ? #FFE7CE : #40200D;
+    out property <color> danger-hover: light ? #FED3AF : #71320D;
+    out property <color> danger-pressed: light ? #F9AE77 : #9D4310;
+    out property <color> danger-border: light ? #F9AE77 : #71320D;
+    out property <color> danger-text: light ? #BC5215 : #DA702C;
+    out property <color> danger-text-hover: light ? #9D4310 : #FED3AF;
+    out property <color> danger-text-pressed: light ? #71320D : #FFE7CE;
     // 错误文字与红点: 深色用较亮的 Red 400 保证可读性.
     out property <color> warning: light ? #AF3029 : #D14D41;
     // 状态栏警告与连接中 (琥珀色), 与错误红色区分.
@@ -131,7 +130,6 @@ component Icon inherits Image {
         : root.index == 13 ? @image-url("icons/settings.svg")
         : root.index == 14 ? @image-url("icons/eye.svg")
         : root.index == 15 ? @image-url("icons/eye-off.svg")
-        : root.index == 16 ? @image-url("icons/loader.svg")
         : root.index == 17 ? @image-url("icons/plus.svg") : @image-url("icons/file.svg");
     width: 16px; height: 16px;
     colorize: Theme.secondary;
@@ -412,10 +410,8 @@ component AppButton inherits Rectangle {
             + (root.chevron < 0 ? 0px : root.text == "" ? 14px : 16px);
     height: 30px;
     border-radius: 6px;
-    border-width: root.primary ? 0px : 1px;
-    border-color: root.danger && root.enabled
-        ? (touch.pressed || touch.has-hover ? Theme.danger-border-hover : Theme.danger-border)
-        : Theme.border;
+    border-width: root.primary || root.danger ? 0px : 1px;
+    border-color: Theme.border;
     opacity: root.enabled ? 1.0 : 0.45;
     background: !root.enabled ? Theme.button
         : root.primary ? (touch.pressed ? Theme.accent-pressed : touch.has-hover ? Theme.accent-hover : Theme.accent-solid)
@@ -424,7 +420,7 @@ component AppButton inherits Rectangle {
         : touch.pressed ? Theme.button-pressed
         : touch.has-hover ? Theme.button-hover
         : Theme.button;
-    animate background, border-color { duration: 110ms; }
+    animate background { duration: 110ms; }
     inner := HorizontalLayout {
         width: 100%; height: 100%;
         padding-left: root.align-left ? 10px : root.horizontal-padding;
@@ -1133,7 +1129,7 @@ component Dialog inherits Rectangle {
     }
 }
 
-// 对话框内的错误条: 浅红底、红色圆标与文字, 所有对话框统一使用.
+// 对话框内的错误条: 柔和暖铜橙底、圆标与文字, 所有对话框统一使用.
 // 高度按是否需要换行取一行或两行的固定值, 对话框可据此预留高度; 超过两行省略.
 component ErrorBanner inherits Rectangle {
     in property <string> text;
@@ -1429,6 +1425,7 @@ component FileTable inherits Rectangle {
     in property <int> selected-count;
     in-out property <length> scroll-y <=> table.content-y;
     in-out property <length> view-height;
+    private property <FileRow> context-file;
     // 行数减少 (删除、刷新) 后原滚动位置可能超出内容, 首行会被表头遮住:
     // changed row-count 触发早于 ListView 重算 content-height, 直接按固定行高 26px 立即回夹, 并在 content-height/visible-height 变更时兜底.
     function clamp-scroll() {
@@ -1539,39 +1536,6 @@ component FileTable inherits Rectangle {
             Text { x: root.perm-x; width: root.perm-w - 10px; height: 100%; text: file.permissions; color: Theme.secondary; font-size: 11px; overflow: elide; vertical-alignment: center; }
             Text { x: root.owner-x; width: root.owner-w - 10px; height: 100%; text: file.owner; color: Theme.secondary; font-size: 11px; overflow: elide; vertical-alignment: center; }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.separator; }
-            // 右键菜单设为零尺寸同级元素, 避免外层 ContextMenuArea 先拦截右键导致 row-touch 无法更新选区.
-            row-menu := ContextMenuArea {
-                x: 0px; y: 0px; width: 0px; height: 0px;
-                enabled: root.ready;
-                Menu {
-                    if file.directory: MenuItem { title: I18n.t("打开目录", "Open"); activated => { root.activate(file); } }
-                    MenuItem { title: I18n.t("返回上级目录", "Parent Directory"); enabled: root.has-parent; activated => { root.file-action("parent", file); } }
-                    MenuItem { title: I18n.t("刷新", "Refresh"); activated => { root.file-action("refresh", file); } }
-                    MenuSeparator {}
-                    // "下载" 存入下载目录 (传输面板中可更改), "下载到…" 另选位置.
-                    MenuItem { title: root.selected-count > 1 ? I18n.t("下载所选", "Download Selected") : I18n.t("下载", "Download"); activated => { root.file-action("download", file); } }
-                    MenuItem { title: root.selected-count > 1 ? I18n.t("下载所选到…", "Download Selected to…") : I18n.t("下载到…", "Download to…"); activated => { root.file-action("download_to", file); } }
-                    // 系统选择框不能同时选文件和文件夹 (Windows), 所以分两项, 收进同一个子菜单.
-                    Menu {
-                        title: file.directory ? I18n.t("上传到此目录", "Upload Here") : I18n.t("上传到当前目录", "Upload Here");
-                        MenuItem { title: I18n.t("文件…", "Files…"); activated => { root.file-action("upload", file); } }
-                        MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.file-action("upload_folder", file); } }
-                    }
-                    Menu {
-                        title: I18n.t("新建", "New");
-                        MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.file-action("create_directory", file); } }
-                        MenuItem { title: I18n.t("文件…", "File…"); activated => { root.file-action("create_file", file); } }
-                    }
-                    MenuSeparator {}
-                    MenuItem { title: I18n.t("重命名…", "Rename…"); enabled: root.selected-count == 1; activated => { root.file-action("rename", file); } }
-                    MenuItem { title: I18n.t("创建副本", "Duplicate"); enabled: root.selected-count == 1; activated => { root.file-action("duplicate", file); } }
-                    MenuItem { title: I18n.t("修改权限…", "Permissions…"); enabled: root.selected-count == 1 && file.icon != 8; activated => { root.file-action("permissions", file); } }
-                    MenuItem { title: I18n.t("复制路径", "Copy Path"); activated => { root.file-action("copy_path", file); } }
-                    MenuSeparator {}
-                    MenuItem { title: root.selected-count > 1 ? I18n.t("删除所选…", "Delete Selected…") : I18n.t("删除…", "Delete…"); activated => { root.file-action("delete", file); } }
-                    MenuItem { title: root.selected-count > 1 ? I18n.t("快速删除所选 (rm -rf)…", "Fast Delete Selected (rm -rf)…") : I18n.t("快速删除 (rm -rf)…", "Fast Delete (rm -rf)…"); activated => { root.file-action("fast_delete", file); } }
-                }
-            }
             row-touch := TouchArea {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                 accessible-role: button; accessible-label: file.label;
@@ -1585,11 +1549,48 @@ component FileTable inherits Rectangle {
                             root.select(file, root.is-macos ? (event.modifiers.control || event.modifiers.meta) : event.modifiers.control, event.modifiers.shift, false);
                         } else if event.button == PointerEventButton.right && root.ready {
                             root.select(file, false, false, true);
-                            row-menu.show({x: self.mouse-x, y: self.mouse-y});
+                            root.context-file = file;
+                            row-menu.show({
+                                x: self.absolute-position.x - row-menu.absolute-position.x + self.mouse-x,
+                                y: self.absolute-position.y - row-menu.absolute-position.y + self.mouse-y,
+                            });
                         }
                     }
                 }
             }
+        }
+    }
+    // 列表共享单一零尺寸右键菜单, 避免每行实例化一套 ContextMenuArea 与子菜单.
+    row-menu := ContextMenuArea {
+        x: 0px; y: 0px; width: 0px; height: 0px;
+        enabled: root.ready;
+        Menu {
+            if root.context-file.directory: MenuItem { title: I18n.t("打开目录", "Open"); activated => { root.activate(root.context-file); } }
+            MenuItem { title: I18n.t("返回上级目录", "Parent Directory"); enabled: root.has-parent; activated => { root.file-action("parent", root.context-file); } }
+            MenuItem { title: I18n.t("刷新", "Refresh"); activated => { root.file-action("refresh", root.context-file); } }
+            MenuSeparator {}
+            // "下载" 存入下载目录 (传输面板中可更改), "下载到…" 另选位置.
+            MenuItem { title: root.selected-count > 1 ? I18n.t("下载所选", "Download Selected") : I18n.t("下载", "Download"); activated => { root.file-action("download", root.context-file); } }
+            MenuItem { title: root.selected-count > 1 ? I18n.t("下载所选到…", "Download Selected to…") : I18n.t("下载到…", "Download to…"); activated => { root.file-action("download_to", root.context-file); } }
+            // 系统选择框不能同时选文件和文件夹 (Windows), 所以分两项, 收进同一个子菜单.
+            Menu {
+                title: root.context-file.directory ? I18n.t("上传到此目录", "Upload Here") : I18n.t("上传到当前目录", "Upload Here");
+                MenuItem { title: I18n.t("文件…", "Files…"); activated => { root.file-action("upload", root.context-file); } }
+                MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.file-action("upload_folder", root.context-file); } }
+            }
+            Menu {
+                title: I18n.t("新建", "New");
+                MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.file-action("create_directory", root.context-file); } }
+                MenuItem { title: I18n.t("文件…", "File…"); activated => { root.file-action("create_file", root.context-file); } }
+            }
+            MenuSeparator {}
+            MenuItem { title: I18n.t("重命名…", "Rename…"); enabled: root.selected-count == 1; activated => { root.file-action("rename", root.context-file); } }
+            MenuItem { title: I18n.t("创建副本", "Duplicate"); enabled: root.selected-count == 1; activated => { root.file-action("duplicate", root.context-file); } }
+            MenuItem { title: I18n.t("修改权限…", "Permissions…"); enabled: root.selected-count == 1 && root.context-file.icon != 8; activated => { root.file-action("permissions", root.context-file); } }
+            MenuItem { title: I18n.t("复制路径", "Copy Path"); activated => { root.file-action("copy_path", root.context-file); } }
+            MenuSeparator {}
+            MenuItem { title: root.selected-count > 1 ? I18n.t("删除所选…", "Delete Selected…") : I18n.t("删除…", "Delete…"); activated => { root.file-action("delete", root.context-file); } }
+            MenuItem { title: root.selected-count > 1 ? I18n.t("快速删除所选 (rm -rf)…", "Fast Delete Selected (rm -rf)…") : I18n.t("快速删除 (rm -rf)…", "Fast Delete (rm -rf)…"); activated => { root.file-action("fast_delete", root.context-file); } }
         }
     }
     SlimScrollBar {
@@ -1914,8 +1915,6 @@ export component AppWindow inherits Window {
     in-out property <string> terminal-font: "Menlo";
     in property <int> terminal-display-cols;
     in property <int> terminal-display-rows;
-    // 自动折行的行号, 选择复制时这些行与下一行之间不插入换行.
-    in property <[int]> terminal-wrapped-rows;
     in property <int> terminal-history-lines;
     in property <int> terminal-evicted-rows;
     in property <int> terminal-view-offset;
@@ -1983,7 +1982,6 @@ export component AppWindow inherits Window {
     private property <string> proxy-selected;
     in-out property <length> term-font-size: 13px;
     private property <bool> terminal-font-mono: abs(font-probe-wide.preferred-width - font-probe-narrow.preferred-width) < 2px;
-    private property <bool> draft-font-mono: abs(draft-probe-wide.preferred-width - draft-probe-narrow.preferred-width) < 2px;
     out property <string> effective-terminal-font: root.terminal-font-mono ? root.terminal-font : root.default-terminal-font;
     // 设置中的字体草稿, 仅预览; 点击应用后才影响终端行列.
     private property <string> default-terminal-font: root.is-macos ? "Menlo" : "Consolas";
@@ -2052,6 +2050,8 @@ export component AppWindow inherits Window {
     // 设置中的历史行数草稿, 点击应用后保存.
     callback terminal-history-changed(int);
     callback font-download(string);
+    // 首次打开设置页时懒加载系统等宽字体枚举与已下载字体目录.
+    callback prepare-fonts();
     pure callback font-index(string) -> int;
     callback terminal-refresh();
     callback reveal-session-tab(int);
@@ -2500,8 +2500,6 @@ export component AppWindow inherits Window {
                     // 否则文字按比例宽度排布而光标按格子定位, 两者会错开.
                     font-probe-wide := Text { text: "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"; font-family: root.terminal-font; font-size: root.term-font-size; wrap: no-wrap; visible: false; }
                     font-probe-narrow := Text { text: "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"; font-family: root.terminal-font; font-size: root.term-font-size; wrap: no-wrap; visible: false; }
-                    draft-probe-wide := Text { text: "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"; font-family: root.font-draft == "" ? root.default-terminal-font : root.font-draft; font-size: 13px; wrap: no-wrap; visible: false; }
-                    draft-probe-narrow := Text { text: "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"; font-family: root.font-draft == "" ? root.default-terminal-font : root.font-draft; font-size: 13px; wrap: no-wrap; visible: false; }
                     cell-probe := Text { text: "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"; font-family: root.effective-terminal-font; font-size: root.term-font-size; wrap: no-wrap; visible: false; }
                     terminal-scroll := ScrollView {
                         private property <length> last-visible-h: 0px;
@@ -2872,11 +2870,38 @@ export component AppWindow inherits Window {
                                         AppButton { height: 28px; font-size: 12px; text: I18n.t("清空记录", "Clear"); enabled: root.recent-connections.length > 0; clicked => { root.action("clear_recent_connections", ""); } }
                                         AppButton { height: 28px; font-size: 12px; text: I18n.t("连接管理", "Hosts"); primary: true; clicked => { root.managing = true; } }
                                     }
-                                    Rectangle {
+                                    quick-box := Rectangle {
                                         vertical-stretch: 1;
+                                        private property <ConnectionRow> context-conn;
                                         if root.recent-connections.length == 0: Text {
                                             text: I18n.t("在连接管理中新建或导入服务器", "Add or import hosts in Hosts"); color: Theme.muted; font-size: 12px;
                                             horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        quick-menu := ContextMenuArea {
+                                            x: 0px; y: 0px; width: 0px; height: 0px;
+                                            Menu {
+                                                MenuItem { title: I18n.t("连接", "Connect"); activated => { root.action("connect", quick-box.context-conn.id); } }
+                                                MenuItem { title: I18n.t("连接 (仅文件)", "Connect (Files Only)"); activated => { root.action("connect_files", quick-box.context-conn.id); } }
+                                                MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.selected-connection = quick-box.context-conn.id; root.edit-connection(quick-box.context-conn.id); } }
+                                                MenuItem { title: I18n.t("复制主机地址", "Copy Host"); activated => { root.copy-text(quick-box.context-conn.host); } }
+                                                MenuItem { title: I18n.t("从快速连接移除", "Remove from Recent"); activated => { root.action("remove_recent_connection", quick-box.context-conn.id); } }
+                                                Menu {
+                                                    title: I18n.t("代理", "Proxy");
+                                                    MenuItem { title: I18n.t("直连", "Direct"); icon: quick-box.context-conn.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", quick-box.context-conn.id + "\n"); } }
+                                                    for proxy in root.proxies: MenuItem { title: proxy.name; icon: quick-box.context-conn.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", quick-box.context-conn.id + "\n" + proxy.id); } }
+                                                    MenuSeparator {}
+                                                    MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
+                                                }
+                                            }
+                                        }
+                                        proxy-pick := ContextMenuArea {
+                                            x: 0px; y: 0px; width: 0px; height: 0px;
+                                            Menu {
+                                                MenuItem { title: I18n.t("直连", "Direct"); icon: quick-box.context-conn.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", quick-box.context-conn.id + "\n"); } }
+                                                for proxy in root.proxies: MenuItem { title: proxy.name; icon: quick-box.context-conn.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", quick-box.context-conn.id + "\n" + proxy.id); } }
+                                                MenuSeparator {}
+                                                MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-managing = true; } }
+                                            }
                                         }
                                         quick-list := ListView {
                                             vertical-scrollbar-policy: always-off;
@@ -2898,29 +2923,16 @@ export component AppWindow inherits Window {
                                                     Text { x: 54px; y: 8px; width: max(0px, parent.width - 200px); height: 18px; text: connection.label; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; vertical-alignment: center; }
                                                     Text { x: 54px; y: 27px; width: max(0px, parent.width - 200px); height: 16px; text: connection.username + "@" + connection.host + ":" + connection.port; color: Theme.secondary; font-size: 11px; overflow: elide; vertical-alignment: center; }
                                                     Chevron { x: parent.width - 26px; y: (parent.height - 12px) / 2; width: 12px; height: 12px; direction: 1; color: quick-touch.has-hover ? Theme.accent : Theme.muted; }
-                                                    quick-menu := ContextMenuArea {
-                                                        x: 0px; y: 0px; width: 0px; height: 0px;
-                                                        Menu {
-                                                            MenuItem { title: I18n.t("连接", "Connect"); activated => { root.action("connect", connection.id); } }
-                                                            MenuItem { title: I18n.t("连接 (仅文件)", "Connect (Files Only)"); activated => { root.action("connect_files", connection.id); } }
-                                                            MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.selected-connection = connection.id; root.edit-connection(connection.id); } }
-                                                            MenuItem { title: I18n.t("复制主机地址", "Copy Host"); activated => { root.copy-text(connection.host); } }
-                                                            MenuItem { title: I18n.t("从快速连接移除", "Remove from Recent"); activated => { root.action("remove_recent_connection", connection.id); } }
-                                                            Menu {
-                                                                title: I18n.t("代理", "Proxy");
-                                                                MenuItem { title: I18n.t("直连", "Direct"); icon: connection.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n"); } }
-                                                                for proxy in root.proxies: MenuItem { title: proxy.name; icon: connection.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n" + proxy.id); } }
-                                                                MenuSeparator {}
-                                                                MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
-                                                            }
-                                                        }
-                                                    }
                                                     quick-touch := TouchArea {
                                                         x: 0px; y: 0px; width: parent.width; height: parent.height;
                                                         pointer-event(event) => {
                                                             if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                                                                 root.quick-selected = connection.id;
-                                                                quick-menu.show({x: self.mouse-x, y: self.mouse-y});
+                                                                quick-box.context-conn = connection;
+                                                                quick-menu.show({
+                                                                    x: self.absolute-position.x - quick-menu.absolute-position.x + self.mouse-x,
+                                                                    y: self.absolute-position.y - quick-menu.absolute-position.y + self.mouse-y,
+                                                                });
                                                             }
                                                         }
                                                         mouse-cursor: pointer;
@@ -2944,17 +2956,15 @@ export component AppWindow inherits Window {
                                                             VerticalLayout { alignment: center; Chevron { width: 8px; height: 8px; direction: 3; color: proxy-text.color; } }
                                                         }
                                                         proxy-badge := TouchArea {
-                                                            mouse-cursor: pointer; clicked => { proxy-pick.show({x: 0px, y: 26px}); }
-                                                            accessible-role: button; accessible-label: I18n.t("代理 ", "Proxy ") + connection.proxy;
-                                                        }
-                                                        proxy-pick := ContextMenuArea {
-                                                            width: 0px; height: 0px;
-                                                            Menu {
-                                                                MenuItem { title: I18n.t("直连", "Direct"); icon: connection.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n"); } }
-                                                                for proxy in root.proxies: MenuItem { title: proxy.name; icon: connection.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n" + proxy.id); } }
-                                                                MenuSeparator {}
-                                                                MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-managing = true; } }
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                quick-box.context-conn = connection;
+                                                                proxy-pick.show({
+                                                                    x: self.absolute-position.x - proxy-pick.absolute-position.x,
+                                                                    y: self.absolute-position.y - proxy-pick.absolute-position.y + 26px,
+                                                                });
                                                             }
+                                                            accessible-role: button; accessible-label: I18n.t("代理 ", "Proxy ") + connection.proxy;
                                                         }
                                                     }
                                                 }
@@ -3044,8 +3054,9 @@ export component AppWindow inherits Window {
                                         dropped(event) => { root.drop-files(event.data); return DragAction.copy; }
                                         HorizontalBox {
                                             padding: 0px; spacing: 6px;
-                                            Rectangle {
+                                            tree-box := Rectangle {
                                                 width: min(240px, max(140px, root.bottom-inner-width * 0.34)); background: Theme.surface; border-radius: 5px; border-width: 1px; border-color: Theme.border; clip: true;
+                                                private property <DirectoryRow> context-dir;
                                                 if !root.remote-ready && root.file-hint != "": Text { x: 0px; y: 0px; width: 100%; height: 100%; text: root.file-hint; color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
                                                 ContextMenuArea {
                                                     Menu {
@@ -3071,43 +3082,36 @@ export component AppWindow inherits Window {
                                                         FileIcon { x: 20px + directory.depth * 12px; y: 5px; index: directory.expanded ? 1 : 0; }
                                                         if root.file-loading-path == directory.path || root.tree-loading == directory.path: LoadSpinner { x: parent.width - 30px; y: 6px; width: 13px; height: 13px; active: !root.modal-open && !root.window-minimized; }
                                                         Text { x: 40px + directory.depth * 12px; width: max(0px, parent.width - self.x - 34px); height: 100%; text: directory.name; color: Theme.text; font-size: 11px; vertical-alignment: center; overflow: elide; }
-                                                        tree-menu := ContextMenuArea {
-                                                            Menu {
-                                                                MenuItem { title: root.browse-path == directory.path ? I18n.t("刷新", "Refresh") : I18n.t("打开目录", "Open"); enabled: root.active-connected; activated => { root.action("list_files", directory.path); } }
-                                                                MenuItem { title: directory.expanded ? I18n.t("收起", "Collapse") : I18n.t("展开", "Expand"); enabled: root.active-connected; activated => { root.action("tree_toggle", directory.path); } }
-                                                                Menu {
-                                                                    title: I18n.t("上传到此目录", "Upload Here"); enabled: root.remote-ready;
-                                                                    MenuItem { title: I18n.t("文件…", "Files…"); activated => { root.choose-upload(directory.path, "upload"); } }
-                                                                    MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.choose-upload(directory.path, "upload_folder"); } }
+                                                        tree-touch := TouchArea {
+                                                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                            // 子触控区会先收到右键并吞掉, 需手动弹出共享行菜单.
+                                                            pointer-event(event) => {
+                                                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                                                    tree-box.context-dir = directory;
+                                                                    tree-menu.show({
+                                                                        x: self.absolute-position.x - tree-menu.absolute-position.x + self.mouse-x,
+                                                                        y: self.absolute-position.y - tree-menu.absolute-position.y + self.mouse-y,
+                                                                    });
                                                                 }
-                                                                MenuSeparator {}
-                                                                MenuItem { title: I18n.t("复制路径", "Copy Path"); activated => { root.copy-text(directory.path); } }
-                                                                MenuSeparator {}
-                                                                // 目录只能整体删除, 统一走 rm -rf 并先弹确认框; 根目录不提供.
-                                                                MenuItem { title: I18n.t("删除文件夹 (rm -rf)…", "Delete Folder (rm -rf)…"); enabled: root.remote-ready && directory.path != "/"; activated => { root.action("prepare_delete_dir", directory.path); } }
                                                             }
-                                                            tree-touch := TouchArea {
-                                                                // 子触控区会先收到右键并吞掉, 需手动弹出外层菜单.
-                                                                pointer-event(event) => { if event.kind == PointerEventKind.down && event.button == PointerEventButton.right { tree-menu.show({x: self.mouse-x, y: self.mouse-y}); } }
-                                                                // 单击打开目录并展开; 已是当前目录时不做任何操作, 展开/收起只由左侧箭头或右键菜单完成.
-                                                                clicked => {
-                                                                    // 打开目录只读一次: 列表返回后会同时补上目录树的子目录并展开.
-                                                                    if root.browse-path != directory.path {
-                                                                        root.action("list_files", directory.path);
-                                                                    }
+                                                            // 单击打开目录并展开; 已是当前目录时不做任何操作, 展开/收起只由左侧箭头或右键菜单完成.
+                                                            clicked => {
+                                                                // 打开目录只读一次: 列表返回后会同时补上目录树的子目录并展开.
+                                                                if root.browse-path != directory.path {
+                                                                    root.action("list_files", directory.path);
                                                                 }
-                                                                accessible-role: button; accessible-label: directory.path;
+                                                            }
+                                                            accessible-role: button; accessible-label: directory.path;
+                                                            accessible-action-default => { self.clicked(); }
+                                                        }
+                                                        Rectangle {
+                                                            x: directory.depth * 12px; width: 20px; height: 100%;
+                                                            Chevron { x: 5px; y: (parent.height - 10px) / 2; direction: directory.expanded ? 3 : 1; color: Theme.muted; }
+                                                            TouchArea {
+                                                                enabled: root.active-connected;
+                                                                clicked => { root.action("tree_toggle", directory.path); }
+                                                                accessible-role: button; accessible-label: (directory.expanded ? I18n.t("收起 ", "Collapse ") : I18n.t("展开 ", "Expand ")) + directory.path;
                                                                 accessible-action-default => { self.clicked(); }
-                                                            }
-                                                            Rectangle {
-                                                                x: directory.depth * 12px; width: 20px; height: 100%;
-                                                                Chevron { x: 5px; y: (parent.height - 10px) / 2; direction: directory.expanded ? 3 : 1; color: Theme.muted; }
-                                                                TouchArea {
-                                                                    enabled: root.active-connected;
-                                                                    clicked => { root.action("tree_toggle", directory.path); }
-                                                                    accessible-role: button; accessible-label: (directory.expanded ? I18n.t("收起 ", "Collapse ") : I18n.t("展开 ", "Expand ")) + directory.path;
-                                                                    accessible-action-default => { self.clicked(); }
-                                                                }
                                                             }
                                                         }
                                                     }
@@ -3116,6 +3120,23 @@ export component AppWindow inherits Window {
                                                     x: tree-list.x + tree-list.width - self.width; y: tree-list.y; height: tree-list.height;
                                                     viewport-y <=> tree-list.content-y; viewport-height: tree-list.content-height; visible-height: tree-list.visible-height;
                                                 }
+                                                }
+                                                tree-menu := ContextMenuArea {
+                                                    x: 0px; y: 0px; width: 0px; height: 0px;
+                                                    Menu {
+                                                        MenuItem { title: root.browse-path == tree-box.context-dir.path ? I18n.t("刷新", "Refresh") : I18n.t("打开目录", "Open"); enabled: root.active-connected; activated => { root.action("list_files", tree-box.context-dir.path); } }
+                                                        MenuItem { title: tree-box.context-dir.expanded ? I18n.t("收起", "Collapse") : I18n.t("展开", "Expand"); enabled: root.active-connected; activated => { root.action("tree_toggle", tree-box.context-dir.path); } }
+                                                        Menu {
+                                                            title: I18n.t("上传到此目录", "Upload Here"); enabled: root.remote-ready;
+                                                            MenuItem { title: I18n.t("文件…", "Files…"); activated => { root.choose-upload(tree-box.context-dir.path, "upload"); } }
+                                                            MenuItem { title: I18n.t("文件夹…", "Folder…"); activated => { root.choose-upload(tree-box.context-dir.path, "upload_folder"); } }
+                                                        }
+                                                        MenuSeparator {}
+                                                        MenuItem { title: I18n.t("复制路径", "Copy Path"); activated => { root.copy-text(tree-box.context-dir.path); } }
+                                                        MenuSeparator {}
+                                                        // 目录只能整体删除, 统一走 rm -rf 并先弹确认框; 根目录不提供.
+                                                        MenuItem { title: I18n.t("删除文件夹 (rm -rf)…", "Delete Folder (rm -rf)…"); enabled: root.remote-ready && tree-box.context-dir.path != "/"; activated => { root.action("prepare_delete_dir", tree-box.context-dir.path); } }
+                                                    }
                                                 }
                                                 // 第一次读取时目录树还没有节点; 之后由读取中的行显示圆圈.
                                                 if root.file-loading-path != "" && root.directory-tree.length == 0: LoadingMask { text: I18n.t("正在读取", "Loading"); active: !root.modal-open && !root.window-minimized; }
@@ -3202,8 +3223,9 @@ export component AppWindow inherits Window {
                                     VerticalBox {
                                         width: min(180px, max(110px, root.bottom-inner-width * 0.24)); spacing: 6px; padding: 0px;
                                         Text { text: I18n.t("分组", "Groups"); color: Theme.secondary; font-size: 11px; }
-                                        Rectangle {
+                                        cmd-group-box := Rectangle {
                                             vertical-stretch: 1; background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
+                                            private property <string> context-group;
                                             // 空白处右键菜单放于列表下层同级, 避免拦截行内右键选中.
                                             ContextMenuArea {
                                                 x: 0px; y: 0px; width: 100%; height: 100%;
@@ -3213,6 +3235,20 @@ export component AppWindow inherits Window {
                                                     MenuSeparator {}
                                                     MenuItem { title: I18n.t("导入命令…", "Import…"); activated => { root.choose-path("import_commands"); } }
                                                     MenuItem { title: I18n.t("导出全部命令…", "Export All…"); activated => { root.choose-path("export_commands"); } }
+                                                }
+                                            }
+                                            folder-menu := ContextMenuArea {
+                                                x: 0px; y: 0px; width: 0px; height: 0px;
+                                                Menu {
+                                                    MenuItem { title: I18n.t("新增命令…", "New Command…"); activated => { root.action("select_command_group", cmd-group-box.context-group); root.edit-command(""); } }
+                                                    MenuItem { title: I18n.t("新增分组…", "New Group…"); activated => { root.action("edit_command_group", ""); } }
+                                                    if cmd-group-box.context-group != "默认": MenuSeparator {}
+                                                    if cmd-group-box.context-group != "默认": MenuItem { title: I18n.t("编辑分组…", "Edit Group…"); activated => { root.action("edit_command_group", cmd-group-box.context-group); } }
+                                                    MenuSeparator {}
+                                                    MenuItem { title: I18n.t("导入命令…", "Import…"); activated => { root.choose-path("import_commands"); } }
+                                                    MenuItem { title: I18n.t("导出全部命令…", "Export All…"); activated => { root.choose-path("export_commands"); } }
+                                                    if cmd-group-box.context-group != "默认": MenuSeparator {}
+                                                    if cmd-group-box.context-group != "默认": MenuItem { title: I18n.t("删除分组", "Delete Group"); enabled: root.command-groups.length > 1; activated => { root.action("delete_command_group", cmd-group-box.context-group); } }
                                                 }
                                             }
                                             command-folders := ListView {
@@ -3229,24 +3265,17 @@ export component AppWindow inherits Window {
                                                     background: root.selected-command-group == group ? Theme.selected : folder-touch.has-hover ? Theme.hover : transparent;
                                                     FileIcon { x: 8px; y: 7px; index: root.selected-command-group == group ? 1 : 0; }
                                                     Text { x: 30px; width: parent.width - 48px; height: 100%; text: I18n.group(group); color: Theme.text; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                                    folder-menu := ContextMenuArea {
-                                                        x: 0px; y: 0px; width: 0px; height: 0px;
-                                                        Menu {
-                                                            MenuItem { title: I18n.t("新增命令…", "New Command…"); activated => { root.action("select_command_group", group); root.edit-command(""); } }
-                                                            MenuItem { title: I18n.t("新增分组…", "New Group…"); activated => { root.action("edit_command_group", ""); } }
-                                                            if group != "默认": MenuSeparator {}
-                                                            if group != "默认": MenuItem { title: I18n.t("编辑分组…", "Edit Group…"); activated => { root.action("edit_command_group", group); } }
-                                                            MenuSeparator {}
-                                                            MenuItem { title: I18n.t("导入命令…", "Import…"); activated => { root.choose-path("import_commands"); } }
-                                                            MenuItem { title: I18n.t("导出全部命令…", "Export All…"); activated => { root.choose-path("export_commands"); } }
-                                                            if group != "默认": MenuSeparator {}
-                                                            if group != "默认": MenuItem { title: I18n.t("删除分组", "Delete Group"); enabled: root.command-groups.length > 1; activated => { root.action("delete_command_group", group); } }
-                                                        }
-                                                    }
                                                     folder-touch := TouchArea {
                                                         x: 0px; y: 0px; width: parent.width; height: parent.height;
                                                         pointer-event(event) => {
-                                                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right { root.action("select_command_group", group); folder-menu.show({x: self.mouse-x, y: self.mouse-y}); }
+                                                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                                                root.action("select_command_group", group);
+                                                                cmd-group-box.context-group = group;
+                                                                folder-menu.show({
+                                                                    x: self.absolute-position.x - folder-menu.absolute-position.x + self.mouse-x,
+                                                                    y: self.absolute-position.y - folder-menu.absolute-position.y + self.mouse-y,
+                                                                });
+                                                            }
                                                             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.drag-press("cmdgroup", i); }
                                                             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.drag-release("cmdgroup"); }
                                                         }
@@ -3266,8 +3295,9 @@ export component AppWindow inherits Window {
                                     VerticalBox {
                                         width: min(260px, max(140px, root.bottom-inner-width * 0.34)); spacing: 6px; padding: 0px;
                                         Text { text: I18n.t("常用命令", "Commands"); color: Theme.secondary; font-size: 11px; }
-                                        Rectangle {
+                                        cmd-list-box := Rectangle {
                                             vertical-stretch: 1; min-height: 54px; background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
+                                            private property <QuickCommandRow> context-command;
                                             // 空白处右键菜单放于列表下层同级, 避免拦截行内右键选中.
                                             ContextMenuArea {
                                                 x: 0px; y: 0px; width: 100%; height: 100%;
@@ -3277,6 +3307,19 @@ export component AppWindow inherits Window {
                                                     MenuSeparator {}
                                                     MenuItem { title: I18n.t("导入命令…", "Import…"); activated => { root.choose-path("import_commands"); } }
                                                     MenuItem { title: I18n.t("导出全部命令…", "Export All…"); activated => { root.choose-path("export_commands"); } }
+                                                }
+                                            }
+                                            command-menu := ContextMenuArea {
+                                                x: 0px; y: 0px; width: 0px; height: 0px;
+                                                Menu {
+                                                    MenuItem { title: I18n.t("在当前终端执行", "Run in Terminal"); enabled: root.active-terminal-ready; activated => { root.action("send_saved_command", cmd-list-box.context-command.id); } }
+                                                    MenuItem { title: I18n.t("独立执行", "Run Detached"); enabled: root.active-connected; activated => { root.action("run_command", cmd-list-box.context-command.command); } }
+                                                    MenuSeparator {}
+                                                    MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-command(cmd-list-box.context-command.id); } }
+                                                    MenuItem { title: I18n.t("新增命令…", "New Command…"); activated => { root.edit-command(""); } }
+                                                    MenuItem { title: I18n.t("复制命令", "Copy Command"); activated => { root.copy-text(cmd-list-box.context-command.command); } }
+                                                    MenuSeparator {}
+                                                    MenuItem { title: I18n.t("删除命令", "Delete Command"); activated => { root.action("delete_saved_command", cmd-list-box.context-command.id); } }
                                                 }
                                             }
                                             if root.visible-commands.length == 0: Text { x: 0px; y: 0px; width: 100%; height: 100%; text: I18n.t("暂无命令, 右键可新增", "No commands. Right-click to add."); color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
@@ -3293,23 +3336,18 @@ export component AppWindow inherits Window {
                                                     background: root.saved-command-id == command.id ? Theme.selected : command-touch.has-hover ? Theme.hover : transparent;
                                                     FileIcon { x: 10px; y: 7px; index: 12; }
                                                     Text { x: 34px; width: max(0px, parent.width - 52px); height: 100%; text: command.label; color: Theme.text; font-size: 12px; vertical-alignment: center; overflow: elide; }
-                                                    command-menu := ContextMenuArea {
-                                                        x: 0px; y: 0px; width: 0px; height: 0px;
-                                                        Menu {
-                                                            MenuItem { title: I18n.t("在当前终端执行", "Run in Terminal"); enabled: root.active-terminal-ready; activated => { root.action("send_saved_command", command.id); } }
-                                                            MenuItem { title: I18n.t("独立执行", "Run Detached"); enabled: root.active-connected; activated => { root.action("run_command", command.command); } }
-                                                            MenuSeparator {}
-                                                            MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-command(command.id); } }
-                                                            MenuItem { title: I18n.t("新增命令…", "New Command…"); activated => { root.edit-command(""); } }
-                                                            MenuItem { title: I18n.t("复制命令", "Copy Command"); activated => { root.copy-text(command.command); } }
-                                                            MenuSeparator {}
-                                                            MenuItem { title: I18n.t("删除命令", "Delete Command"); activated => { root.action("delete_saved_command", command.id); } }
-                                                        }
-                                                    }
                                                     command-touch := TouchArea {
                                                         x: 0px; y: 0px; width: parent.width; height: parent.height;
                                                         pointer-event(event) => {
-                                                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right { root.saved-command-id = command.id; root.command-text = command.command; command-menu.show({x: self.mouse-x, y: self.mouse-y}); }
+                                                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                                                root.saved-command-id = command.id;
+                                                                root.command-text = command.command;
+                                                                cmd-list-box.context-command = command;
+                                                                command-menu.show({
+                                                                    x: self.absolute-position.x - command-menu.absolute-position.x + self.mouse-x,
+                                                                    y: self.absolute-position.y - command-menu.absolute-position.y + self.mouse-y,
+                                                                });
+                                                            }
                                                             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.drag-press("cmd", i); }
                                                             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.drag-release("cmd"); }
                                                         }
@@ -3347,9 +3385,19 @@ export component AppWindow inherits Window {
                                             Text { text: I18n.t("任务", "Tasks"); color: Theme.secondary; font-size: 11px; vertical-alignment: center; }
                                             Text { text: root.tasks.length > 0 ? "· " + root.tasks.length : ""; color: Theme.muted; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; }
                                         }
-                                        Rectangle {
+                                        task-box := Rectangle {
                                             vertical-stretch: 1; background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
+                                            private property <TaskRow> context-task;
                                             if root.tasks.length == 0: Text { x: 0px; y: 0px; width: 100%; height: 100%; text: I18n.t("暂无任务", "No tasks"); color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                            task-menu := ContextMenuArea {
+                                                x: 0px; y: 0px; width: 0px; height: 0px;
+                                                Menu {
+                                                    MenuItem { title: I18n.t("查看结果", "View Output"); activated => { root.action("get_task", task-box.context-task.id); } }
+                                                    MenuItem { title: I18n.t("复制任务名称", "Copy Title"); activated => { root.copy-text(task-box.context-task.title); } }
+                                                    MenuSeparator {}
+                                                    MenuItem { title: I18n.t("取消任务", "Cancel Task"); enabled: task-box.context-task.cancellable; activated => { root.action("cancel_task", task-box.context-task.id); } }
+                                                }
+                                            }
                                             task-list := ListView {
                                                 vertical-scrollbar-policy: always-off;
                                                 horizontal-scrollbar-policy: always-off;
@@ -3390,20 +3438,20 @@ export component AppWindow inherits Window {
                                                             x: 50px; y: parent.height - 6px; width: task-row.text-width; height: 3px; border-radius: 1.5px; background: Theme.track;
                                                             Rectangle { x: 0px; width: parent.width * task.ratio; height: 100%; border-radius: 1.5px; background: task-row.kind-color; }
                                                         }
-                                                        task-menu := ContextMenuArea {
-                                                            Menu {
-                                                                MenuItem { title: I18n.t("查看结果", "View Output"); activated => { root.action("get_task", task.id); } }
-                                                                MenuItem { title: I18n.t("复制任务名称", "Copy Title"); activated => { root.copy-text(task.title); } }
-                                                                MenuSeparator {}
-                                                                MenuItem { title: I18n.t("取消任务", "Cancel Task"); enabled: task.cancellable; activated => { root.action("cancel_task", task.id); } }
+                                                        task-touch := TouchArea {
+                                                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                            pointer-event(event) => {
+                                                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                                                    task-box.context-task = task;
+                                                                    task-menu.show({
+                                                                        x: self.absolute-position.x - task-menu.absolute-position.x + self.mouse-x,
+                                                                        y: self.absolute-position.y - task-menu.absolute-position.y + self.mouse-y,
+                                                                    });
+                                                                }
                                                             }
-                                                            task-touch := TouchArea {
-                                                                // 子触控区会先收到右键并吞掉, 需手动弹出外层菜单.
-                                                                pointer-event(event) => { if event.kind == PointerEventKind.down && event.button == PointerEventButton.right { task-menu.show({x: self.mouse-x, y: self.mouse-y}); } }
-                                                                accessible-role: button; accessible-label: task.title;
-                                                                accessible-action-default => { self.clicked(); }
-                                                                clicked => { root.action("get_task", task.id); }
-                                                            }
+                                                            accessible-role: button; accessible-label: task.title;
+                                                            accessible-action-default => { self.clicked(); }
+                                                            clicked => { root.action("get_task", task.id); }
                                                         }
                                                         if task.cancellable: AppButton {
                                                             x: parent.width - 40px; y: (parent.height - 26px) / 2; width: 26px; height: 26px;
@@ -3468,10 +3516,10 @@ export component AppWindow inherits Window {
                             VerticalLayout { alignment: center; PanelToggle { direction: 1; label: I18n.t("收起监控", "Collapse monitor"); clicked => { root.monitor-expanded = false; } } }
                         }
                         SideCard {
-                            UsageBar { label: "CPU"; ratio: root.cpu-ratio; usage: root.cpu-usage; fill: Theme.cpu; }
-                            UsageBar { label: I18n.t("内存", "RAM"); ratio: root.memory-ratio; usage: root.memory-usage; fill: Theme.memory; }
-                            UsageBar { label: I18n.t("缓存", "Cache"); ratio: root.cache-ratio; usage: root.cache-usage; fill: Theme.cache; }
-                            UsageBar { label: "Swap"; ratio: root.swap-ratio; usage: root.swap-usage; fill: Theme.swap; }
+                            if root.monitor-expanded: UsageBar { label: "CPU"; ratio: root.cpu-ratio; usage: root.cpu-usage; fill: Theme.cpu; }
+                            if root.monitor-expanded: UsageBar { label: I18n.t("内存", "RAM"); ratio: root.memory-ratio; usage: root.memory-usage; fill: Theme.memory; }
+                            if root.monitor-expanded: UsageBar { label: I18n.t("缓存", "Cache"); ratio: root.cache-ratio; usage: root.cache-usage; fill: Theme.cache; }
+                            if root.monitor-expanded: UsageBar { label: "Swap"; ratio: root.swap-ratio; usage: root.swap-usage; fill: Theme.swap; }
                             if root.monitor-text != "": Text { text: root.monitor-text; color: Theme.secondary; wrap: word-wrap; font-size: 11px; }
                         }
                         SideCard {
@@ -4042,7 +4090,6 @@ export component AppWindow inherits Window {
                 Rectangle {
                     width: 40px; height: 40px; y: 2px; border-radius: 20px;
                     background: root.delete-fast ? Theme.danger-bg : Theme.cache.with-alpha(0.16);
-                    border-width: root.delete-fast ? 1px : 0px; border-color: Theme.danger-border;
                     Text { width: 100%; height: 100%; text: "!"; color: root.delete-fast ? Theme.danger-text : Theme.cache; font-size: 22px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 VerticalLayout {
@@ -4161,8 +4208,51 @@ export component AppWindow inherits Window {
                     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.separator; }
                 }
                 // 空白处不弹菜单: 全局操作在顶部按钮, 分组与服务器的操作在各自右键菜单.
-                Rectangle {
+                conn-box := Rectangle {
                     y: 30px; height: parent.height - 30px;
+                    private property <ConnectionTreeRow> context-conn;
+                    connection-menu := ContextMenuArea {
+                        x: 0px; y: 0px; width: 0px; height: 0px;
+                        // 连接: 连接 → 编辑 → 导出 → 删除; 分组: 新建 → 导入导出 → 重命名删除.
+                        Menu {
+                            // 服务器: 连接 → 设置 (编辑、代理) → 复制与导出 → 删除.
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("连接", "Connect"); activated => { root.managing = false; root.action("connect", conn-box.context-conn.id); } }
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("连接 (仅文件)", "Connect (Files Only)"); activated => { root.managing = false; root.action("connect_files", conn-box.context-conn.id); } }
+                            if !conn-box.context-conn.folder: MenuSeparator {}
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-connection(conn-box.context-conn.id); } }
+                            if !conn-box.context-conn.folder: Menu {
+                                title: I18n.t("代理", "Proxy");
+                                MenuItem { title: I18n.t("直连", "Direct"); icon: conn-box.context-conn.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", conn-box.context-conn.id + "\n"); } }
+                                for proxy in root.proxies: MenuItem { title: proxy.name; icon: conn-box.context-conn.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", conn-box.context-conn.id + "\n" + proxy.id); } }
+                                MenuSeparator {}
+                                MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
+                            }
+                            if !conn-box.context-conn.folder: MenuSeparator {}
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("复制主机地址", "Copy Host"); activated => { root.copy-text(conn-box.context-conn.host); } }
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("导出此连接…", "Export Host…"); activated => { root.choose-path("export"); } }
+                            if !conn-box.context-conn.folder: MenuSeparator {}
+                            if !conn-box.context-conn.folder: MenuItem { title: I18n.t("删除连接", "Delete Host"); activated => { root.action("remove_connection", conn-box.context-conn.id); } }
+                            // 分组: 组内新建 → 导入导出与代理 → 重命名删除 (默认分组没有这两项).
+                            if conn-box.context-conn.folder: MenuItem { title: I18n.t("在此分组新建连接…", "New Host in Group…"); activated => { root.edit-connection(""); } }
+                            if conn-box.context-conn.folder: MenuSeparator {}
+                            if conn-box.context-conn.folder: Menu {
+                                title: I18n.t("导入到此分组", "Import to Group");
+                                MenuItem { title: I18n.t("连接文件…", "Host File…"); activated => { root.choose-path("import"); } }
+                                MenuItem { title: I18n.t("整个文件夹…", "Folder…"); activated => { root.choose-path("import_folder"); } }
+                            }
+                            if conn-box.context-conn.folder: MenuItem { title: I18n.t("导出此分组…", "Export Group…"); enabled: conn-box.context-conn.count > 0; activated => { root.choose-path("export_group"); } }
+                            if conn-box.context-conn.folder: Menu {
+                                title: I18n.t("整组使用代理", "Set Group Proxy");
+                                MenuItem { title: I18n.t("直连", "Direct"); enabled: conn-box.context-conn.count > 0; activated => { root.action("proxy_group", conn-box.context-conn.group + "\n"); } }
+                                for proxy in root.proxies: MenuItem { title: proxy.name; enabled: conn-box.context-conn.count > 0; activated => { root.action("proxy_group", conn-box.context-conn.group + "\n" + proxy.id); } }
+                                MenuSeparator {}
+                                MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
+                            }
+                            if conn-box.context-conn.folder && conn-box.context-conn.group != "默认": MenuSeparator {}
+                            if conn-box.context-conn.folder && conn-box.context-conn.group != "默认": MenuItem { title: I18n.t("重命名分组…", "Rename Group…"); activated => { root.action("edit_connection_group", conn-box.context-conn.group); } }
+                            if conn-box.context-conn.folder && conn-box.context-conn.group != "默认": MenuItem { title: I18n.t("删除分组 (连接移到默认)", "Delete Group (Move to Default)"); activated => { root.action("delete_connection_group", conn-box.context-conn.group); } }
+                        }
+                    }
                 connection-list := ListView {
                     vertical-scrollbar-policy: always-off;
                     for connection[i] in root.connection-tree: Rectangle {
@@ -4192,49 +4282,6 @@ export component AppWindow inherits Window {
                             Text { text: connection.auth; color: Theme.secondary; font-size: 12px; width: root.conn-col-auth * 1px; overflow: elide; vertical-alignment: center; }
                             Text { text: connection.proxy; color: connection.proxy-id == "" ? Theme.muted : Theme.accent; font-size: 12px; width: root.conn-col-proxy * 1px; overflow: elide; vertical-alignment: center; }
                         }
-                        // 右键菜单放为零尺寸同级元素, 让 connection-touch 先更新选中项再弹出菜单.
-                        connection-menu := ContextMenuArea {
-                            x: 0px; y: 0px; width: 0px; height: 0px;
-                            // 连接: 连接 → 编辑 → 导出 → 删除; 分组: 新建 → 导入导出 → 重命名删除.
-                            Menu {
-                                // 服务器: 连接 → 设置 (编辑、代理) → 复制与导出 → 删除.
-                                if !connection.folder: MenuItem { title: I18n.t("连接", "Connect"); activated => { root.managing = false; root.action("connect", connection.id); } }
-                                if !connection.folder: MenuItem { title: I18n.t("连接 (仅文件)", "Connect (Files Only)"); activated => { root.managing = false; root.action("connect_files", connection.id); } }
-                                if !connection.folder: MenuSeparator {}
-                                if !connection.folder: MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-connection(connection.id); } }
-                                if !connection.folder: Menu {
-                                    title: I18n.t("代理", "Proxy");
-                                    MenuItem { title: I18n.t("直连", "Direct"); icon: connection.proxy-id == "" ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n"); } }
-                                    for proxy in root.proxies: MenuItem { title: proxy.name; icon: connection.proxy-id == proxy.id ? @image-url("check.svg") : @image-url(""); activated => { root.action("proxy_connection", connection.id + "\n" + proxy.id); } }
-                                    MenuSeparator {}
-                                    MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
-                                }
-                                if !connection.folder: MenuSeparator {}
-                                if !connection.folder: MenuItem { title: I18n.t("复制主机地址", "Copy Host"); activated => { root.copy-text(connection.host); } }
-                                if !connection.folder: MenuItem { title: I18n.t("导出此连接…", "Export Host…"); activated => { root.choose-path("export"); } }
-                                if !connection.folder: MenuSeparator {}
-                                if !connection.folder: MenuItem { title: I18n.t("删除连接", "Delete Host"); activated => { root.action("remove_connection", connection.id); } }
-                                // 分组: 组内新建 → 导入导出与代理 → 重命名删除 (默认分组没有这两项).
-                                if connection.folder: MenuItem { title: I18n.t("在此分组新建连接…", "New Host in Group…"); activated => { root.edit-connection(""); } }
-                                if connection.folder: MenuSeparator {}
-                                if connection.folder: Menu {
-                                    title: I18n.t("导入到此分组", "Import to Group");
-                                    MenuItem { title: I18n.t("连接文件…", "Host File…"); activated => { root.choose-path("import"); } }
-                                    MenuItem { title: I18n.t("整个文件夹…", "Folder…"); activated => { root.choose-path("import_folder"); } }
-                                }
-                                if connection.folder: MenuItem { title: I18n.t("导出此分组…", "Export Group…"); enabled: connection.count > 0; activated => { root.choose-path("export_group"); } }
-                                if connection.folder: Menu {
-                                    title: I18n.t("整组使用代理", "Set Group Proxy");
-                                    MenuItem { title: I18n.t("直连", "Direct"); enabled: connection.count > 0; activated => { root.action("proxy_group", connection.group + "\n"); } }
-                                    for proxy in root.proxies: MenuItem { title: proxy.name; enabled: connection.count > 0; activated => { root.action("proxy_group", connection.group + "\n" + proxy.id); } }
-                                    MenuSeparator {}
-                                    MenuItem { title: I18n.t("代理管理…", "Manage Proxies…"); activated => { root.proxy-manage-error = ""; root.proxy-managing = true; } }
-                                }
-                                if connection.folder && connection.group != "默认": MenuSeparator {}
-                                if connection.folder && connection.group != "默认": MenuItem { title: I18n.t("重命名分组…", "Rename Group…"); activated => { root.action("edit_connection_group", connection.group); } }
-                                if connection.folder && connection.group != "默认": MenuItem { title: I18n.t("删除分组 (连接移到默认)", "Delete Group (Move to Default)"); activated => { root.action("delete_connection_group", connection.group); } }
-                            }
-                        }
                         connection-touch := TouchArea {
                             x: 0px; y: 0px; width: parent.width; height: parent.height;
                             mouse-cursor: pointer;
@@ -4243,7 +4290,11 @@ export component AppWindow inherits Window {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                                     root.selected-connection-group = connection.group;
                                     root.selected-connection = connection.id;
-                                    connection-menu.show({x: self.mouse-x, y: self.mouse-y});
+                                    conn-box.context-conn = connection;
+                                    connection-menu.show({
+                                        x: self.absolute-position.x - connection-menu.absolute-position.x + self.mouse-x,
+                                        y: self.absolute-position.y - connection-menu.absolute-position.y + self.mouse-y,
+                                    });
                                 }
                                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.drag-press("conn", i); }
                                 if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.drag-release("conn"); }
@@ -4487,9 +4538,17 @@ export component AppWindow inherits Window {
                 AppButton { y: 2px; text: I18n.t("新建代理", "New Proxy"); primary: true; clicked => { root.proxy-manage-error = ""; root.edit-proxy({}); } }
                 AppButton { y: 2px; text: I18n.t("关闭", "Close"); icon: 11; width: 30px; horizontal-padding: 0px; clicked => { root.proxy-manage-error = ""; root.proxy-managing = false; } }
             }
-            Rectangle {
+            proxy-box := Rectangle {
                 vertical-stretch: 1; background: Theme.surface; border-radius: 8px; border-width: 1px; border-color: Theme.border; clip: true;
+                private property <ProxyRow> context-proxy;
                 if root.proxies.length == 0: Text { text: I18n.t("暂无代理", "No proxies"); color: Theme.muted; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                proxy-menu := ContextMenuArea {
+                    x: 0px; y: 0px; width: 0px; height: 0px;
+                    Menu {
+                        MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-proxy(proxy-box.context-proxy); } }
+                        MenuItem { title: I18n.t("删除", "Delete"); activated => { root.action("delete_proxy", proxy-box.context-proxy.id); } }
+                    }
+                }
                 // 每行: 类型标签 | 名称与地址 | 使用数 | 编辑 删除 (文字按钮, 删除悬停才变红). 双击或右键同样可编辑.
                 proxy-list := ListView {
                     vertical-scrollbar-policy: always-off;
@@ -4499,19 +4558,16 @@ export component AppWindow inherits Window {
                             x: 6px; y: 3px; width: parent.width - 12px; height: parent.height - 6px; border-radius: 6px;
                             background: root.proxy-selected == proxy.id ? Theme.selected : proxy-touch.has-hover ? Theme.hover : transparent;
                         }
-                        proxy-menu := ContextMenuArea {
-                            x: 0px; y: 0px; width: 0px; height: 0px;
-                            Menu {
-                                MenuItem { title: I18n.t("编辑…", "Edit…"); activated => { root.edit-proxy(proxy); } }
-                                MenuItem { title: I18n.t("删除", "Delete"); activated => { root.action("delete_proxy", proxy.id); } }
-                            }
-                        }
                         proxy-touch := TouchArea {
                             x: 0px; y: 0px; width: parent.width; height: parent.height;
                             pointer-event(event) => {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                                     root.proxy-selected = proxy.id;
-                                    proxy-menu.show({x: self.mouse-x, y: self.mouse-y});
+                                    proxy-box.context-proxy = proxy;
+                                    proxy-menu.show({
+                                        x: self.absolute-position.x - proxy-menu.absolute-position.x + self.mouse-x,
+                                        y: self.absolute-position.y - proxy-menu.absolute-position.y + self.mouse-y,
+                                    });
                                 }
                             }
                             clicked => { root.proxy-selected = proxy.id; }
@@ -4615,6 +4671,7 @@ export component AppWindow inherits Window {
         FocusScope {
             init => {
                 TipState.text = "";
+                root.prepare-fonts();
                 root.font-draft = root.terminal-font;
                 root.font-draft-index = root.font-index(root.terminal-font);
                 root.font-size-draft = round(root.term-font-size / 1px);
@@ -4753,10 +4810,13 @@ export component AppWindow inherits Window {
                                 padding-bottom: 12px; spacing: 10px;
                                 Rectangle {
                                     height: 84px; background: Theme.terminal; border-radius: 6px; border-width: 1px; border-color: Theme.border; clip: true;
+                                    property <bool> draft-font-mono: abs(draft-probe-wide.preferred-width - draft-probe-narrow.preferred-width) < 2px;
+                                    draft-probe-wide := Text { text: "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"; font-family: root.font-draft == "" ? root.default-terminal-font : root.font-draft; font-size: 13px; wrap: no-wrap; visible: false; }
+                                    draft-probe-narrow := Text { text: "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"; font-family: root.font-draft == "" ? root.default-terminal-font : root.font-draft; font-size: 13px; wrap: no-wrap; visible: false; }
                                     Text {
                                         x: 12px; y: 10px; width: parent.width - 24px; height: parent.height - 20px;
                                         text: "user@server:~$ ls -la /etc\ndrwxr-xr-x  2 root root  4096 nginx\n中文显示 English 0O 1lI {}[]() => != <=";
-                                        font-family: root.font-draft != "" && root.draft-font-mono ? root.font-draft : root.default-terminal-font;
+                                        font-family: root.font-draft != "" && parent.draft-font-mono ? root.font-draft : root.default-terminal-font;
                                         font-size: root.font-size-draft * 1px;
                                         color: Theme.terminal-text; wrap: no-wrap; overflow: clip;
                                     }
@@ -4913,7 +4973,7 @@ export component AppWindow inherits Window {
                         padding: 0px; spacing: 16px; alignment: start;
                         HorizontalLayout {
                             spacing: 14px; height: 56px;
-                            Image { width: 56px; height: 56px; source: @image-url("../assets/hipshell-icon.png"); }
+                            Image { width: 56px; height: 56px; source: @image-url("../assets/hipshell-window-icon.png"); }
                             VerticalLayout {
                                 alignment: center; spacing: 4px;
                                 HorizontalLayout {
@@ -4966,7 +5026,7 @@ export component AppWindow inherits Window {
                 spacing: 12px; height: 42px;
                 Rectangle {
                     width: 38px; height: 38px; y: 2px; border-radius: 19px;
-                    background: Theme.danger-bg; border-width: 1px; border-color: Theme.danger-border;
+                    background: Theme.danger-bg;
                     Text { width: 100%; height: 100%; text: "!"; color: Theme.danger-text; font-size: 20px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 VerticalLayout {
@@ -4998,7 +5058,7 @@ export component AppWindow inherits Window {
         cancel => { root.action("trust_reject", root.trust-session); }
         VerticalBox {
             padding: 18px; spacing: 10px;
-            Text { text: root.trust-changed ? I18n.t("警告: 主机指纹已变化", "Warning: Host Fingerprint Changed") : I18n.t("确认首次连接的主机指纹", "Verify Host Fingerprint"); color: root.trust-changed ? Theme.warning : Theme.text; font-size: 16px; font-weight: 600; }
+            Text { text: root.trust-changed ? I18n.t("警告: 主机指纹已变化", "Warning: Host Fingerprint Changed") : I18n.t("确认首次连接的主机指纹", "Verify Host Fingerprint"); color: root.trust-changed ? Theme.danger-text : Theme.text; font-size: 16px; font-weight: 600; }
             Text { text: I18n.t("请核对服务器指纹后决定是否连接.", "Verify the server fingerprint before connecting."); color: Theme.secondary; }
             TextEdit { text: root.trust-fingerprint; read-only: true; vertical-stretch: 1; }
             HorizontalBox {

@@ -102,7 +102,7 @@ fn mono_ms() -> u64 {
 }
 
 // 过滤控制字符并截断长度, 防止对端 Banner 或代理状态行带入不可见控制序列.
-fn sanitize_single_line(text: &str) -> String {
+pub(crate) fn sanitize_single_line(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(512).collect()
 }
 

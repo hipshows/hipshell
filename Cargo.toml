@@ -1,6 +1,6 @@
 [package]
 name = "hipssh"
-version = "1.9.4"
+version = "1.9.5"
 authors = ["HiPsHoW"]
 edition = "2024"
 rust-version = "1.95"
@@ -27,7 +27,7 @@ russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "signal"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4"] }
 vt100 = "0.18"
 unicode-width = "0.2"
 zeroize = "1"
@@ -46,7 +46,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 
 # 只在 Windows 上编译时使用: 把图标和版本信息嵌入 exe.
 [target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+winresource = { version = "0.1", default-features = false }
 
 [profile.dev]
 debug = 0
@@ -58,4 +58,4 @@ opt-level = 1
 [profile.release]
 strip = true
 lto = "thin"
-codegen-units = 4
+codegen-units = 1

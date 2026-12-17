@@ -31,7 +31,11 @@ pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'st
     #[cfg(target_os = "macos")]
     disable_app_nap();
     #[cfg(windows)]
-    c_ui.set_wheel_notch(windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX);
+    let z_wheel_lines = std::cell::Cell::new(windows_wheel_scroll_lines());
+    #[cfg(windows)]
+    let z_wheel_chars = std::cell::Cell::new(windows_wheel_scroll_chars());
+    #[cfg(windows)]
+    c_ui.set_wheel_notch(z_wheel_lines.get() as f32 * WINDOWS_WHEEL_LINE_PX);
     // 小屏或高缩放时默认窗口可能比屏幕还大 (标题栏或底部落在屏幕外): 窗口创建后发现放不下就最大化, 正好占满工作区.
     // 高度给任务栏、菜单栏约留出屏幕的 1/12.
     let z_weak = c_ui.as_weak();
@@ -40,7 +44,8 @@ pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'st
         // 窗口首次创建完成即同步系统原生标题栏与边框配色, 避免浅色主题保留系统深色标题栏.
         apply_window_theme(z_ui.window(), z_ui.get_theme_index() == 1);
         z_ui.invoke_apply_theme();
-        z_ui.window().with_winit_window(|c_window| {
+        let z_geometry_changed = z_ui.window().with_winit_window(|c_window| {
+            let mut l_changed = false;
             // 恢复的位置不在任何显示器上 (显示器已拔掉或分辨率变了) 时, 移到主显示器左上角附近, 标题栏保持可见.
             if let Ok(l_position) = c_window.outer_position() {
                 let l_visible = c_window.available_monitors().any(|c| {
@@ -51,15 +56,21 @@ pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'st
                 if !l_visible {
                     let l_origin = c_window.primary_monitor().or_else(|| c_window.current_monitor()).map(|c| c.position()).unwrap_or_default();
                     c_window.set_outer_position(winit::dpi::PhysicalPosition::new(l_origin.x + 60, l_origin.y + 60));
+                    l_changed = true;
                 }
             }
-            let Some(l_screen) = c_window.current_monitor().map(|c| c.size()) else { return; };
-            let l_window = c_window.outer_size();
-            if l_window.width > l_screen.width || l_window.height + l_screen.height / 12 > l_screen.height {
-                c_window.set_maximized(true);
+            if let Some(l_screen) = c_window.current_monitor().map(|c| c.size()) {
+                let l_window = c_window.outer_size();
+                if l_window.width > l_screen.width || l_window.height + l_screen.height / 12 > l_screen.height {
+                    c_window.set_maximized(true);
+                    l_changed = true;
+                }
             }
-        });
-        apply_window_theme(z_ui.window(), z_ui.get_theme_index() == 1);
+            l_changed
+        }).unwrap_or(false);
+        if z_geometry_changed {
+            apply_window_theme(z_ui.window(), z_ui.get_theme_index() == 1);
+        }
     });
     let z_weak = c_ui.as_weak();
     let z_pending = Rc::new(RefCell::new(None::<DropBatch>));
@@ -107,6 +118,19 @@ pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'st
             }
             c_on_active_changed(!l_min);
         }
+        // Windows: 仅在窗口重新获焦时刷新系统滚轮行数/列数缓存, 避免每次滚轮事件重复发起 SystemParametersInfoW 调用.
+        #[cfg(windows)]
+        if matches!(c_event, winit::event::WindowEvent::Focused(true)) {
+            let l_lines = windows_wheel_scroll_lines();
+            z_wheel_lines.set(l_lines);
+            z_wheel_chars.set(windows_wheel_scroll_chars());
+            let l_notch = l_lines as f32 * WINDOWS_WHEEL_LINE_PX;
+            if let Some(l_ui) = z_weak.upgrade()
+                && (l_ui.get_wheel_notch() - l_notch).abs() > 0.5
+            {
+                l_ui.set_wheel_notch(l_notch);
+            }
+        }
         // 跟踪指针逻辑坐标, 供传输面板外部点击判断使用.
         match c_event {
             winit::event::WindowEvent::CursorMoved { position: l_pos, .. } => {
@@ -136,17 +160,18 @@ pub(crate) fn install(c_ui: &AppWindow, c_on_active_changed: impl Fn(bool) + 'st
                 else {
                     return EventResult::Propagate;
                 };
-                let l_notch_y_px = windows_wheel_scroll_lines() as f32 * WINDOWS_WHEEL_LINE_PX;
-                if let Some(l_ui) = z_weak.upgrade()
-                    && (l_ui.get_wheel_notch() - l_notch_y_px).abs() > 0.5
-                {
-                    l_ui.set_wheel_notch(l_notch_y_px);
-                }
-                let l_notch_x_px = match *l_delta {
-                    winit::event::MouseScrollDelta::LineDelta(lx, _) if lx != 0.0 => {
-                        windows_wheel_scroll_chars() as f32 * WINDOWS_WHEEL_LINE_PX
+                let (l_notch_x_px, l_notch_y_px) = match *l_delta {
+                    winit::event::MouseScrollDelta::LineDelta(lx, _) => {
+                        let l_y_px = z_wheel_lines.get() as f32 * WINDOWS_WHEEL_LINE_PX;
+                        let l_x_px = if lx != 0.0 {
+                            z_wheel_chars.get() as f32 * WINDOWS_WHEEL_LINE_PX
+                        } else {
+                            l_y_px
+                        };
+                        (l_x_px, l_y_px)
                     }
-                    _ => l_notch_y_px,
+                    // PixelDelta 不依赖系统滚轮行数/列数, 跳过换算.
+                    winit::event::MouseScrollDelta::PixelDelta(_) => (0.0, 0.0),
                 };
                 let (l_dx, l_dy) = windows_wheel_delta(
                     *l_delta,

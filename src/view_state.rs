@@ -79,6 +79,7 @@ impl SessionViews {
         } else if let Some(z_view) = self.views.get_mut(c_id) {
             if c_discard {
                 z_view.files = ModelRc::default();
+                z_view.files_lang = None;
                 z_view.directory_tree = ModelRc::default();
                 z_view.terminal_scroll_offset = 0;
                 z_view.terminal_history_base = None;
@@ -99,7 +100,6 @@ struct SessionView {
     terminal_runs: ModelRc<TerminalRun>,
     terminal_display_cols: i32,
     terminal_display_rows: i32,
-    terminal_wrapped_rows: ModelRc<i32>,
     terminal_history_lines: i32,
     terminal_evicted_rows: i32,
     terminal_history_base: Option<u64>,
@@ -116,6 +116,8 @@ struct SessionView {
     mouse_mode: i32,
     mouse_tracking: i32,
     files: ModelRc<FileRow>,
+    // 记录保存文件列表模型时的界面语言, 切回标签且语言未变时 O(1) 复用原模型, 避免大目录重克隆.
+    files_lang: Option<crate::i18n::Lang>,
     directory_tree: ModelRc<DirectoryRow>,
     browse_path: SharedString,
     remote_listed_session: SharedString,
@@ -140,7 +142,6 @@ impl SessionView {
             terminal_runs: c_ui.get_terminal_runs(),
             terminal_display_cols: c_ui.get_terminal_display_cols(),
             terminal_display_rows: c_ui.get_terminal_display_rows(),
-            terminal_wrapped_rows: c_ui.get_terminal_wrapped_rows(),
             terminal_history_lines: c_ui.get_terminal_history_lines(),
             terminal_evicted_rows: c_ui.get_terminal_evicted_rows(),
             terminal_history_base: crate::ui::rendered_history_base(),
@@ -157,6 +158,7 @@ impl SessionView {
             mouse_mode: c_ui.get_mouse_mode(),
             mouse_tracking: c_ui.get_mouse_tracking(),
             files: c_ui.get_files(),
+            files_lang: Some(crate::i18n::current()),
             directory_tree: c_ui.get_directory_tree(),
             browse_path: c_ui.get_browse_path(),
             // 切换会丢弃旧目录请求, 未完成的列表在恢复后需要重新读取.
@@ -184,7 +186,6 @@ impl SessionView {
         c_ui.set_has_terminal_content(self.has_terminal_content);
         c_ui.set_terminal_display_cols(self.terminal_display_cols);
         c_ui.set_terminal_display_rows(self.terminal_display_rows);
-        c_ui.set_terminal_wrapped_rows(self.terminal_wrapped_rows.clone());
         c_ui.set_terminal_history_lines(self.terminal_history_lines);
         c_ui.set_terminal_evicted_rows(self.terminal_evicted_rows);
         crate::ui::set_rendered_history_base(self.terminal_history_base);
@@ -202,7 +203,11 @@ impl SessionView {
         c_ui.set_mouse_tracking(self.mouse_tracking);
         c_ui.set_terminal_runs(self.terminal_runs.clone());
         if self.files.row_count() > 0 {
-            crate::ui::set_file_rows(c_ui, crate::ui::localize_file_rows(self.files.iter()));
+            if self.files_lang == Some(crate::i18n::current()) {
+                crate::ui::restore_file_rows(c_ui, self.files.clone());
+            } else {
+                crate::ui::set_file_rows(c_ui, crate::ui::localize_file_rows(self.files.iter()));
+            }
         } else {
             crate::ui::clear_file_rows(c_ui);
         }
