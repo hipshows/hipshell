@@ -22,9 +22,6 @@
 
 大多数 AI + SSH 工具会让模型在后台另开一条不可见的连接。**HiPShell** 让 AI（Claude Code、Codex、Antigravity 等支持 MCP 的客户端）直接在你正在查看的终端标签里操作：它执行的每条命令实时可见，你之前敲过的内容和环境状态（当前目录、`sudo -i`、虚拟环境、tmux）它都能沿用，你也可以随时接手。
 
-> [!NOTE]
-> 本项目大部分代码由 LLM 编写，使用前请按需自行审查，风险自负。
-
 ## 界面预览
 
 <picture>
@@ -199,11 +196,14 @@ Windows 桌面版使用 Slint `renderer-skia`（改善小字号清晰度，无�
 - **macOS**：`~/Library/Application Support/HiPShell`
 - **Windows**：`hipshell.exe` 同级的 `config\` 目录
 
-保存的密码采用与 FinalShell 兼容的可逆加密格式，请妥善保管上述数据目录，避免上传至公开仓库或网盘。
+保存的密码采用与 FinalShell 兼容的可逆加密格式，请妥善保管上述数据目录，避免上传至公开仓库或网盘。安全漏洞上报与安全边界说明见 [SECURITY.md](SECURITY.md)。
+
+> [!NOTE]
+> 本项目大部分代码由 LLM 编写，使用前请按需自行审查，风险自负。
 
 ## 开源许可与致谢
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源，欢迎通过 Issue 或 PR 参与贡献（参见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
 
 - 桌面界面基于 [Slint](https://slint.dev) 构建（Made with Slint，遵循 Slint Royalty-Free 2.0 归属要求，或可选 GPL-3.0-only）。
 - 图标来自 [Lucide](https://lucide.dev)（ISC）。

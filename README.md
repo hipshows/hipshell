@@ -22,9 +22,6 @@
 
 Most AI + SSH tools open a separate background session that you cannot see. **HiPShell** lets your AI agent (Claude Code, Codex, Antigravity, or any MCP client) work directly inside the terminal tab you already have open: every command is visible in real time, existing shell state (working directory, `sudo -i`, virtualenvs, tmux) is shared, and you can step in at any moment.
 
-> [!NOTE]
-> Most of the code in this repository was written with LLMs. Review it before relying on it and use it at your own risk.
-
 ## Screenshots
 
 <picture>
@@ -199,11 +196,14 @@ The repository includes [.github/workflows/release.yml](.github/workflows/releas
 - **macOS**: `~/Library/Application Support/HiPShell`
 - **Windows**: `config\` next to `hipshell.exe`
 
-Saved passwords use FinalShell-compatible reversible encryption. Keep this directory private and never commit it to public repositories.
+Saved passwords use FinalShell-compatible reversible encryption. Keep this directory private and never commit it to public repositories. For vulnerability reporting and security scope details, see [SECURITY.md](SECURITY.md).
+
+> [!NOTE]
+> Most of the code in this repository was written with LLMs. Review it before relying on it and use it at your own risk.
 
 ## License & Credits
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - Desktop UI is **Made with [Slint](https://slint.dev)** (following Slint Royalty-Free 2.0 attribution terms, or alternatively GPL-3.0-only).
 - Icons by [Lucide](https://lucide.dev) (ISC).
