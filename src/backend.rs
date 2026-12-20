@@ -261,6 +261,8 @@ pub struct Backend {
     state_rev: Arc<AtomicU64>,
     // 细粒度分区修订号: 驱动 state_snapshot() 仅重建发生变化的分区.
     sessions_rev: Arc<AtomicU64>,
+    // 活跃标签监控独立修订号: 仅当前前台标签监控采样/报错/清空或切换活跃标签时递增, 后台标签采样不唤醒界面状态重建.
+    active_monitor_rev: Arc<AtomicU64>,
     tasks_rev: Arc<AtomicU64>,
     mcp_status_rev: AtomicU64,
     // 已记录任务的 stdout/stderr/transfer_diagnostics 近似总字节数, 低于预算时零锁跳过 trim_task_outputs.
@@ -384,6 +386,15 @@ struct ConnectionTab {
     connection_id: Option<String>,
 }
 
+#[derive(Default)]
+struct MonitorControl {
+    generation: u64,
+    // 停止信号与前后台模式通道同生共灭, 统一在 monitor_ctrl 锁内更新, 杜绝并发 sync_monitors 导致的模式倒置.
+    running: Option<(oneshot::Sender<()>, tokio::sync::watch::Sender<bool>)>,
+    // 当前会话是否为前台活跃标签: 控制采样更新时是否推进全局 active_monitor_rev.
+    active: bool,
+}
+
 struct LiveSession {
     id: String,
     // 会话代次 (建立时的毫秒时间戳): 同一标签重连沿用 ID, 界面据此识别旧文件列表需要作废.
@@ -431,13 +442,16 @@ struct LiveSession {
     // 终端 PTY 与 Shell 已由服务端确认就绪: 仅在确认后才允许启动监控脚本, 避免登录握手或仅 SFTP 账号抢开监控通道.
     shell_ready: AtomicBool,
     shell_stop: Mutex<Option<oneshot::Sender<()>>>,
-    // 监控任务控制: (代次, 停止信号). 代次递增保证快速收起再展开时旧任务收尾不会清除新任务句柄.
-    monitor_ctrl: Mutex<(u64, Option<oneshot::Sender<()>>)>,
-    // 远端已明确不支持监控 (无 /proc、拒绝 exec 或非 POSIX/Windows 宿主), 再次展开侧栏时不重复拉起脚本.
+    // 监控任务控制: 代次、停止信号、前后台模式通知与活跃标记统一受单锁保护, 防止启停和切标签竞态.
+    monitor_ctrl: Mutex<MonitorControl>,
+    // 远端已明确不支持监控 (无 /proc、拒绝 exec 或非 POSIX/Windows 宿主), 避免重复拉起脚本.
     monitor_unsupported: AtomicBool,
-    // 因窗口最小化暂停监控时保留旧快照与网卡历史, 恢复后无需清空界面与网卡选择.
+    // 窗口最小化暂停监控时保留已有快照与网卡历史, 恢复后无缝续采.
     monitor_preserve: AtomicBool,
-    // 共享全局与会话分区修订号, 会话字段或监控更新时无锁推进.
+    // 本会话监控快照单调修订号 (与 monitor 锁内同步递增), 供桌面端 O(1) 判定监控数据是否变化.
+    monitor_rev: AtomicU64,
+    active_monitor_rev: Arc<AtomicU64>,
+    // 共享全局与会话分区修订号, 会话字段更新时无锁推进.
     state_rev: Arc<AtomicU64>,
     sessions_rev: Arc<AtomicU64>,
     trust: Mutex<Option<TrustPrompt>>,
@@ -465,7 +479,8 @@ struct LiveSession {
     input_line: Mutex<(usize, bool, String)>,
     // MCP 上次代填管理员密码的时间, 用于拒绝短时间内重复代填.
     admin_input: Mutex<Option<Instant>>,
-    monitor: Mutex<Option<CachedMonitor>>,
+    // 桌面端强类型监控快照 (写时复制 Arc, 零 JSON 序列化直读).
+    monitor: Mutex<Option<Arc<MonitorData>>>,
     identity_cache: Mutex<HashMap<(char, u32), (Option<String>, Instant)>>,
     file_time_cache: tokio::sync::Mutex<Option<ServerFileTimes>>,
 }
@@ -490,6 +505,7 @@ struct LiveSessionInit {
     terminal: Terminal,
     state_rev: Arc<AtomicU64>,
     sessions_rev: Arc<AtomicU64>,
+    active_monitor_rev: Arc<AtomicU64>,
     connect_cancel: Option<oneshot::Sender<()>>,
     had_shell: bool,
     auto_reconnect_streak: u32,
@@ -536,9 +552,11 @@ impl LiveSession {
             shell: AtomicBool::new(false),
             shell_ready: AtomicBool::new(false),
             shell_stop: Mutex::new(None),
-            monitor_ctrl: Mutex::new((0, None)),
+            monitor_ctrl: Mutex::new(MonitorControl::default()),
             monitor_unsupported: AtomicBool::new(false),
             monitor_preserve: AtomicBool::new(false),
+            monitor_rev: AtomicU64::new(0),
+            active_monitor_rev: c_init.active_monitor_rev,
             state_rev: c_init.state_rev,
             sessions_rev: c_init.sessions_rev,
             connect_cancel: Mutex::new(c_init.connect_cancel),
@@ -912,22 +930,42 @@ struct Lease {
     id: String,
     until: Instant,
 }
-#[derive(Clone, Serialize)]
-struct Monitor {
-    cpu_percent: f64,
-    memory_used_bytes: u64,
-    memory_total_bytes: u64,
-    swap_used_bytes: u64,
-    swap_total_bytes: u64,
-    memory_cache_bytes: u64,
-    rx_bytes_per_sec: u64,
-    tx_bytes_per_sec: u64,
-    processes: Vec<ProcessMetric>,
-    processes_truncated: bool,
-    interfaces: Vec<InterfaceMetric>,
-    interfaces_truncated: bool,
-    error: Option<String>,
-    history: MonitorHistory,
+// 会话监控实时阶段: 与强类型监控快照同步直读, 避免界面 250ms 刷新混用滞后 500ms 的旧会话状态 JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorPhase {
+    Empty,
+    Connecting,
+    ConnectedFilesOnly,
+    ConnectedShell,
+    Disconnected,
+}
+
+#[derive(Clone)]
+pub struct MonitorSnapshot {
+    pub link: u64,
+    pub rev: u64,
+    pub phase: MonitorPhase,
+    pub data: Option<Arc<MonitorData>>,
+}
+
+// 强类型监控快照: 供同进程桌面界面零 JSON 直读, MCP 则提取轻量标量摘要.
+#[derive(Clone)]
+pub struct MonitorData {
+    pub cpu_percent: f64,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub memory_cache_bytes: u64,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub processes: Arc<Vec<ProcessMetric>>,
+    pub processes_rev: u64,
+    pub processes_truncated: bool,
+    pub interfaces: Vec<InterfaceMetric>,
+    pub interfaces_truncated: bool,
+    pub error: Option<String>,
+    pub history: RateHistory,
 }
 #[derive(Clone)]
 struct ProcSample {
@@ -963,17 +1001,12 @@ struct InterfaceSample {
     rx_bytes: u64,
     tx_bytes: u64,
 }
-#[derive(Clone, Serialize)]
-struct ProcessMetric {
-    pid: u32,
-    name: String,
-    cpu_percent: f64,
-    memory_bytes: u64,
-}
-struct CachedMonitor {
-    data: Monitor,
-    // 桌面端完整监控快照 JSON 缓存: 仅在采样/报错更新时失效, 避免 500ms 传输刷帧重复序列化 128 进程与 32x240 历史点.
-    json: Option<Arc<Value>>,
+#[derive(Clone)]
+pub struct ProcessMetric {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
 }
 
 struct ProcProcessSample {
@@ -982,19 +1015,19 @@ struct ProcProcessSample {
     sampled_at: Instant,
 }
 
-#[derive(Clone, Serialize)]
-struct InterfaceMetric {
-    name: String,
-    rx_bytes: u64,
-    tx_bytes: u64,
-    rx_bytes_per_sec: u64,
-    tx_bytes_per_sec: u64,
-    history: RateHistory,
+#[derive(Clone)]
+pub struct InterfaceMetric {
+    pub name: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub history: RateHistory,
 }
-#[derive(Clone, Default, Serialize)]
-struct RateHistory {
-    rx_bytes_per_sec: VecDeque<u64>,
-    tx_bytes_per_sec: VecDeque<u64>,
+#[derive(Clone, Default)]
+pub struct RateHistory {
+    pub rx_bytes_per_sec: VecDeque<u64>,
+    pub tx_bytes_per_sec: VecDeque<u64>,
 }
 type MonitorHistory = RateHistory;
 
@@ -1708,6 +1741,7 @@ impl Backend {
             terminal_changed: tokio::sync::Notify::new(),
             state_rev: Arc::new(AtomicU64::new(1)),
             sessions_rev: Arc::new(AtomicU64::new(1)),
+            active_monitor_rev: Arc::new(AtomicU64::new(1)),
             tasks_rev: Arc::new(AtomicU64::new(1)),
             mcp_status_rev: AtomicU64::new(1),
             running_transfers: Arc::new(AtomicUsize::new(0)),
@@ -1782,6 +1816,65 @@ impl Backend {
         self.state_rev.load(Ordering::Acquire)
     }
 
+    // 当前活跃标签监控独立修订号: 供桌面端 250ms 轮询无锁判断是否需刷右侧监控, 后台标签采样不触发递增.
+    pub fn active_monitor_revision(&self) -> u64 {
+        self.active_monitor_rev.load(Ordering::Acquire)
+    }
+
+    // O(1) 强类型直读指定会话实时阶段与监控快照 (零 JSON 序列化、无嵌套锁), 供桌面端切标签或 250ms 轮询瞬间回填.
+    pub fn monitor_snapshot(&self, c_session_id: &str) -> MonitorSnapshot {
+        let (z_session, z_has_tab_conn) = {
+            let l_state = lock_unpoison(&self.state);
+            let l_session = l_state.sessions.get(c_session_id).cloned();
+            let l_has_conn = l_session.is_none()
+                && l_state
+                    .tabs
+                    .iter()
+                    .find(|c| c.id == c_session_id)
+                    .and_then(|c| c.connection_id.as_ref())
+                    .is_some();
+            (l_session, l_has_conn)
+        };
+        let Some(z_session) = z_session else {
+            return MonitorSnapshot {
+                link: 0,
+                rev: 0,
+                phase: if z_has_tab_conn {
+                    MonitorPhase::Disconnected
+                } else {
+                    MonitorPhase::Empty
+                },
+                data: None,
+            };
+        };
+        let z_status = lock_unpoison(&z_session.status).clone();
+        let z_shell = z_session.shell.load(Ordering::Acquire);
+        let z_phase = if z_status == "connected" {
+            if z_shell {
+                MonitorPhase::ConnectedShell
+            } else {
+                MonitorPhase::ConnectedFilesOnly
+            }
+        } else if matches!(
+            z_status.as_str(),
+            "connecting" | "reconnecting" | "host_key_confirmation" | "auth_required" | "authenticating"
+        ) {
+            MonitorPhase::Connecting
+        } else {
+            MonitorPhase::Disconnected
+        };
+        let (z_rev, z_data) = {
+            let l_mon = lock_unpoison(&z_session.monitor);
+            (z_session.monitor_rev.load(Ordering::Acquire), l_mon.clone())
+        };
+        MonitorSnapshot {
+            link: z_session.link,
+            rev: z_rev,
+            phase: z_phase,
+            data: z_data,
+        }
+    }
+
     // 界面最小化/恢复通知: 最小化时暂停远端 1s 监控流并保留已有监控快照与网卡历史, 恢复后无缝续采.
     pub fn set_ui_active(&self, c_active: bool) {
         let z_changed = {
@@ -1828,7 +1921,7 @@ impl Backend {
         }
     }
 
-    // 桌面界面启用/关闭监控采集: 启用且窗口活跃时对当前活跃且带终端的会话启动监控脚本 (无论监控侧栏是否展开).
+    // 桌面界面启用/关闭监控采集: 启用且窗口活跃时对所有已连接且终端就绪的会话保活监控, 按是否活跃动态分级 (前台采进程, 后台仅基础与网络).
     pub fn set_monitor_enabled(&self, c_enabled: bool) {
         {
             let mut l_state = lock_unpoison(&self.state);
@@ -1837,11 +1930,12 @@ impl Backend {
         self.sync_monitors();
     }
 
-    // 按监控开关、窗口活跃态与当前活跃标签启停各会话的远端监控通道:
-    // 在持 state 锁内统一决定并更新各会话的 monitor_ctrl 代次与停止句柄, 锁外发送停止信号和派生任务, 避免 TOCTOU 竞态泄漏.
+    // 按监控开关、窗口活跃态与当前活跃标签统一调度各会话远端监控通道:
+    // 在持 state -> monitor_ctrl 锁序内原子同步 active 与前后台模式通知 (避免并发切换导致模式倒置), 锁外发送停止信号和派生任务.
     fn sync_monitors(&self) {
-        let mut z_to_start: Vec<(Arc<LiveSession>, u64, oneshot::Receiver<()>)> = Vec::new();
+        let mut z_to_start: Vec<(Arc<LiveSession>, u64, oneshot::Receiver<()>, tokio::sync::watch::Receiver<bool>)> = Vec::new();
         let mut z_to_stop: Vec<(Arc<LiveSession>, Option<oneshot::Sender<()>>, bool)> = Vec::new();
+        let mut z_active_changed = false;
         {
             let l_state = lock_unpoison(&self.state);
             let l_enabled = l_state.monitor_enabled;
@@ -1849,20 +1943,29 @@ impl Backend {
             let l_active = l_state.active_session_id.as_deref();
             for l_session in l_state.sessions.values() {
                 let l_eligible = l_enabled
-                    && l_active == Some(l_session.id.as_str())
                     && l_session.shell_ready.load(Ordering::Acquire)
                     && l_session.status.lock().is_ok_and(|c| c.as_str() == "connected");
+                let l_is_active = l_active == Some(l_session.id.as_str());
                 let l_want = l_eligible && !l_paused;
                 if l_want {
                     l_session.monitor_preserve.store(false, Ordering::Release);
-                    if let Some((l_gen, l_rx)) = reserve_monitor(l_session) {
-                        z_to_start.push((l_session.clone(), l_gen, l_rx));
+                    match ensure_monitor(l_session, l_is_active) {
+                        MonitorSyncAction::Start { generation, stop_rx, fg_rx } => {
+                            if l_is_active {
+                                z_active_changed = true;
+                            }
+                            z_to_start.push((l_session.clone(), generation, stop_rx, fg_rx));
+                        }
+                        MonitorSyncAction::Running { active_changed } => {
+                            z_active_changed |= active_changed;
+                        }
                     }
                 } else {
-                    // 仅因窗口最小化暂停时保留已有监控快照与历史曲线; 切标签/断连/停用监控则照常清空.
+                    // 仅因窗口最小化暂停时保留全部在线会话的已有监控快照与历史曲线; 断连/关终端/停用监控则清空.
                     let l_preserve = l_paused && l_eligible;
                     l_session.monitor_preserve.store(l_preserve, Ordering::Release);
-                    let l_tx = disarm_monitor(l_session);
+                    let (l_tx, l_act_changed) = disarm_monitor(l_session, Some(l_is_active));
+                    z_active_changed |= l_act_changed;
                     if l_tx.is_some() || (!l_preserve && !l_session.monitor_unsupported.load(Ordering::Acquire)) {
                         z_to_stop.push((l_session.clone(), l_tx, l_preserve));
                     }
@@ -1877,8 +1980,11 @@ impl Backend {
                 clear_monitor_if_idle(&l_session);
             }
         }
-        for (l_session, l_gen, l_rx) in z_to_start {
-            spawn_monitor(l_session, l_gen, l_rx);
+        for (l_session, l_gen, l_rx, l_fg_rx) in z_to_start {
+            spawn_monitor(l_session, l_gen, l_rx, l_fg_rx);
+        }
+        if z_active_changed {
+            self.active_monitor_rev.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -2539,6 +2645,7 @@ impl Backend {
             terminal: z_terminal,
             state_rev: self.state_rev.clone(),
             sessions_rev: self.sessions_rev.clone(),
+            active_monitor_rev: self.active_monitor_rev.clone(),
             connect_cancel: Some(z_cancel_tx),
             had_shell: !z_files_only,
             auto_reconnect_streak: 0,
@@ -3431,6 +3538,7 @@ impl Backend {
                         terminal: l_term,
                         state_rev: self.state_rev.clone(),
                         sessions_rev: self.sessions_rev.clone(),
+                        active_monitor_rev: self.active_monitor_rev.clone(),
                         connect_cancel: None,
                         had_shell: c_want_shell,
                         auto_reconnect_streak: l_attempt,
@@ -6585,19 +6693,14 @@ fn build_sessions_json(
             .ok()
             .and_then(|c| c.as_ref().map(|c| (Some(c.0.clone()), c.1.clone())))
             .unwrap_or_default();
-        let monitor = session.monitor.lock().ok().and_then(|mut m| {
-            let l_cached = m.as_mut()?;
-            // MCP 仅返回轻量标量监控摘要, 剔除 32x240 历史数组与 128 条进程详情, 避免每次 state 撑爆上下文.
-            if c_actor == Actor::Mcp {
-                Some(mcp_monitor_summary(&l_cached.data))
-            } else if let Some(l_json) = &l_cached.json {
-                Some((**l_json).clone())
-            } else {
-                let l_val = Arc::new(serde_json::to_value(&l_cached.data).ok()?);
-                l_cached.json = Some(l_val.clone());
-                Some((*l_val).clone())
-            }
-        });
+        // MCP 返回轻量标量监控摘要; 桌面端改由 Backend::monitor_snapshot 强类型零 JSON 直读, 避免多标签并发采样反复拷贝监控大对象.
+        let monitor = (c_actor == Actor::Mcp).then(|| {
+            session
+                .monitor
+                .lock()
+                .ok()
+                .and_then(|m| m.as_ref().map(|l_data| mcp_monitor_summary(l_data)))
+        }).flatten();
         let z_owner = session
             .lease
             .lock()
@@ -6976,7 +7079,7 @@ fn authorize(c_connection: &Connection, c_actor: Actor) -> Result<()> {
     Ok(())
 }
 // MCP state 仅返回轻量标量监控摘要, 不携带大体积网卡历史数组与进程列表.
-fn mcp_monitor_summary(c_monitor: &Monitor) -> Value {
+fn mcp_monitor_summary(c_monitor: &MonitorData) -> Value {
     json!({
         "cpu_percent": c_monitor.cpu_percent,
         "memory_used_bytes": c_monitor.memory_used_bytes,
@@ -7212,47 +7315,99 @@ fn shell_closed(c_session: &LiveSession, c_notice: &str) {
     c_session.bump_state();
 }
 
-fn reserve_monitor(c_session: &LiveSession) -> Option<(u64, oneshot::Receiver<()>)> {
-    if c_session.monitor_unsupported.load(Ordering::Acquire) {
-        return None;
-    }
-    let mut l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
-    if l_ctrl.1.is_some() {
-        return None;
-    }
-    l_ctrl.0 = l_ctrl.0.wrapping_add(1);
-    let (l_tx, l_rx) = oneshot::channel();
-    l_ctrl.1 = Some(l_tx);
-    Some((l_ctrl.0, l_rx))
+enum MonitorSyncAction {
+    Start {
+        generation: u64,
+        stop_rx: oneshot::Receiver<()>,
+        fg_rx: tokio::sync::watch::Receiver<bool>,
+    },
+    Running {
+        active_changed: bool,
+    },
 }
 
-fn spawn_monitor(c_session: Arc<LiveSession>, c_gen: u64, c_stop_rx: oneshot::Receiver<()>) {
+fn ensure_monitor(c_session: &LiveSession, c_active: bool) -> MonitorSyncAction {
+    let mut l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
+    let l_active_changed = l_ctrl.active != c_active;
+    l_ctrl.active = c_active;
+    if c_session.monitor_unsupported.load(Ordering::Acquire) {
+        return MonitorSyncAction::Running {
+            active_changed: l_active_changed,
+        };
+    }
+    if let Some((_, l_fg_tx)) = &l_ctrl.running {
+        // 持 monitor_ctrl 锁内直接写入非阻塞 watch 通道, 保证 active 与远端采集模式严格原子一致.
+        let _ = l_fg_tx.send_if_modified(|c| {
+            if *c == c_active {
+                false
+            } else {
+                *c = c_active;
+                true
+            }
+        });
+        return MonitorSyncAction::Running {
+            active_changed: l_active_changed,
+        };
+    }
+    l_ctrl.generation = l_ctrl.generation.wrapping_add(1);
+    let (l_stop_tx, l_stop_rx) = oneshot::channel();
+    let (l_fg_tx, l_fg_rx) = tokio::sync::watch::channel(c_active);
+    l_ctrl.running = Some((l_stop_tx, l_fg_tx));
+    MonitorSyncAction::Start {
+        generation: l_ctrl.generation,
+        stop_rx: l_stop_rx,
+        fg_rx: l_fg_rx,
+    }
+}
+
+fn spawn_monitor(
+    c_session: Arc<LiveSession>,
+    c_gen: u64,
+    c_stop_rx: oneshot::Receiver<()>,
+    c_fg_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let z_session = Arc::downgrade(&c_session);
     tokio::spawn(async move {
-        monitor_loop(z_session.clone(), c_gen, c_stop_rx).await;
+        monitor_loop(z_session.clone(), c_gen, c_stop_rx, c_fg_rx).await;
         if let Some(l_session) = z_session.upgrade() {
             let mut l_ctrl = lock_unpoison(&l_session.monitor_ctrl);
-            if l_ctrl.0 == c_gen {
-                l_ctrl.1 = None;
+            if l_ctrl.generation == c_gen {
+                l_ctrl.running = None;
             }
             // 停流收尾时若已无新监控接替、非最小化保鲜且非不支持状态, 清空旧采样, 防止在途包残留过期数据.
-            if l_ctrl.1.is_none()
+            if l_ctrl.running.is_none()
                 && !l_session.monitor_preserve.load(Ordering::Acquire)
                 && !l_session.monitor_unsupported.load(Ordering::Acquire)
             {
-                let l_had = lock_unpoison(&l_session.monitor).take().is_some();
-                if l_had {
-                    l_session.bump_state();
+                let l_had = {
+                    let mut l_mon = lock_unpoison(&l_session.monitor);
+                    let l_had = l_mon.take().is_some();
+                    if l_had {
+                        l_session.monitor_rev.fetch_add(1, Ordering::Release);
+                    }
+                    l_had
+                };
+                if l_had && l_ctrl.active {
+                    l_session.active_monitor_rev.fetch_add(1, Ordering::Release);
                 }
             }
         }
     });
 }
 
-fn disarm_monitor(c_session: &LiveSession) -> Option<oneshot::Sender<()>> {
+fn disarm_monitor(c_session: &LiveSession, c_active: Option<bool>) -> (Option<oneshot::Sender<()>>, bool) {
     let mut l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
-    l_ctrl.0 = l_ctrl.0.wrapping_add(1);
-    l_ctrl.1.take()
+    let l_active_changed = match c_active {
+        Some(l_next) => {
+            let l_changed = l_ctrl.active != l_next;
+            l_ctrl.active = l_next;
+            l_changed
+        }
+        None => false,
+    };
+    l_ctrl.generation = l_ctrl.generation.wrapping_add(1);
+    let l_stop_tx = l_ctrl.running.take().map(|(l_tx, _)| l_tx);
+    (l_stop_tx, l_active_changed)
 }
 
 fn clear_monitor_if_idle(c_session: &LiveSession) {
@@ -7262,17 +7417,24 @@ fn clear_monitor_if_idle(c_session: &LiveSession) {
         return;
     }
     let l_ctrl = lock_unpoison(&c_session.monitor_ctrl);
-    if l_ctrl.1.is_none() {
-        let l_had = lock_unpoison(&c_session.monitor).take().is_some();
-        if l_had {
-            c_session.bump_state();
+    if l_ctrl.running.is_none() {
+        let l_had = {
+            let mut l_mon = lock_unpoison(&c_session.monitor);
+            let l_had = l_mon.take().is_some();
+            if l_had {
+                c_session.monitor_rev.fetch_add(1, Ordering::Release);
+            }
+            l_had
+        };
+        if l_had && l_ctrl.active {
+            c_session.active_monitor_rev.fetch_add(1, Ordering::Release);
         }
     }
 }
 
 fn stop_monitor(c_session: &LiveSession) {
     c_session.monitor_preserve.store(false, Ordering::Release);
-    if let Some(l_tx) = disarm_monitor(c_session) {
+    if let (Some(l_tx), _) = disarm_monitor(c_session, None) {
         let _ = l_tx.send(());
     }
     clear_monitor_if_idle(c_session);
@@ -9640,13 +9802,19 @@ fn is_permanent_monitor_exit(c_sampled: bool, c_exit_code: Option<u32>) -> bool 
     c_exit_code == Some(42) || (!c_sampled && matches!(c_exit_code, Some(126 | 127 | 9009)))
 }
 
-// 监控使用一条常驻通道: 经 sh -s 执行 POSIX 采样脚本 (兼容 fish/csh/tcsh), 每秒输出 CPU/内存/网络, 每 3 次附带进程列表.
+// 监控使用一条常驻通道: 通过零反斜杠/零换行的 POSIX 启动命令读入脚本文本 (兼容 bash/dash/ash/zsh/fish/csh/tcsh),
+// 由本机按前后台动态下发指令: 前台每秒采样且每 3 秒附带进程列表 ("F"), 后台每秒仅采基础与网络 ("L", 跳过进程遍历).
 // 速率按服务器 /proc/uptime 计算, 不受网络延迟抖动影响. 通道中断后 3 秒重连, 连续失败时逐次放慢; 明确不支持或拒绝 exec 时立即停试.
-async fn monitor_loop(c_session: Weak<LiveSession>, c_gen: u64, mut c_stop: oneshot::Receiver<()>) {
+async fn monitor_loop(
+    c_session: Weak<LiveSession>,
+    c_gen: u64,
+    mut c_stop: oneshot::Receiver<()>,
+    mut c_foreground: tokio::sync::watch::Receiver<bool>,
+) {
     let mut z_failed_since: Option<Instant> = None;
     // 连续快速结束的次数 (运行超过 15 秒才结束的不算).
     let mut z_streak = 0u32;
-    // 从未产出样本且 3 秒内带非零退出码速退的连续次数 (如 Windows PowerShell 不支持 sh -s 返回退出码 1).
+    // 从未产出样本且 3 秒内带非零退出码速退的连续次数 (如 Windows PowerShell 不支持 sh 返回退出码 1).
     let mut z_fast_unsampled_exits = 0u32;
     let z_online = |c: &LiveSession| {
         c.status.lock().is_ok_and(|s| s.as_str() == "connected")
@@ -9663,7 +9831,7 @@ async fn monitor_loop(c_session: Weak<LiveSession>, c_gen: u64, mut c_stop: ones
         }
         let z_started = Instant::now();
         let mut z_sampled = false;
-        let z_result = monitor_stream(&l_session, c_gen, &mut z_sampled, &mut c_stop).await;
+        let z_result = monitor_stream(&l_session, c_gen, &mut z_sampled, &mut c_stop, &mut c_foreground).await;
         if !z_online(&l_session) {
             return;
         }
@@ -9722,52 +9890,70 @@ async fn monitor_loop(c_session: Weak<LiveSession>, c_gen: u64, mut c_stop: ones
 // 远端进程原始行采集上限: 有 awk 时按 rss>0 用户进程优先输出最多 2048 项 (约 78 KiB), 无 awk 时退回纯 shell 512 项.
 const MAX_RAW_PROCESSES: usize = 2048;
 
-// 经 sh -s 标准输入执行的 POSIX 监控脚本 (兼容 fish/csh/tcsh):
+// 监控启动命令: 不含反斜杠、换行、感叹号与嵌套单引号, 经任意登录 shell (含 fish/csh/tcsh) 均原样送入 sh -c.
+// 脚本源从 -c 参数执行而非 stdin, 因此后续 stdin 全由 read -r 按行独占消费, 绝不与 shell 词法缓冲冲突.
+const MONITOR_BOOTSTRAP_CMD: &str = "sh -c 's=;ok=0;while IFS= read -r l;do [ \"$l\" = HIPSSH_SCRIPT_END ]&&{ ok=1;break;};s=\"$s $l\";done;[ \"$ok\" -eq 1 ]&&eval \"$s\"'";
+
+// 经 MONITOR_BOOTSTRAP_CMD 拼接执行的 POSIX 监控脚本 (每行末尾均含显式分号或块关键字, 不使用 # 注释):
 // 1. 启动先检查 /proc 可读性 (不支持返回 42), 外提 getconf PAGESIZE/CLK_TCK 与 awk 探测至循环前仅执行一次 (R4).
-// 2. 缺少 PAGESIZE 或 CLK_TCK 时直接跳过进程遍历, 避免 Alpine/BusyBox 每 3 秒白扫 /proc; 有 awk 时优先输出 rss>0 用户进程 (上限 2048 紧凑行), 避免 512 字典序截断丢高占用业务进程 (M14).
+// 2. 输出 HIPSSH_READY 后进入内建 read 阻塞等待 (零远端 sleep fork 开销): 收到 F 采全量含进程, 收到 L 仅采基础与网络, 收到 Q/EOF 立即退出.
 const MONITOR_SCRIPT: &str = concat!(
-    "exec 2>/dev/null\n",
-    "[ -r /proc/stat ] && [ -r /proc/meminfo ] || exit 42\n",
-    "PS=$(getconf PAGESIZE 2>/dev/null)\n",
-    "CT=$(getconf CLK_TCK 2>/dev/null)\n",
-    "HAS_AWK=0; command -v awk >/dev/null 2>&1 && HAS_AWK=1\n",
-    "i=0\n",
-    "while :; do\n",
-    "  if [ $((i % 3)) -eq 0 ] && [ -n \"$PS\" ] && [ -n \"$CT\" ]; then\n",
-    "    printf 'HIPSSH_PROC_BEGIN\\n'\n",
+    "exec 2>/dev/null;\n",
+    "[ -r /proc/stat ] && [ -r /proc/meminfo ] || exit 42;\n",
+    "PS=$(getconf PAGESIZE 2>/dev/null);\n",
+    "CT=$(getconf CLK_TCK 2>/dev/null);\n",
+    "HAS_AWK=0; command -v awk >/dev/null 2>&1 && HAS_AWK=1;\n",
+    "printf 'HIPSSH_READY\\n' || exit 0;\n",
+    "while IFS= read -r m; do\n",
+    "  [ \"$m\" = Q ] && exit 0;\n",
+    "  if [ \"$m\" = F ] && [ -n \"$PS\" ] && [ -n \"$CT\" ]; then\n",
+    "    printf 'HIPSSH_PROC_BEGIN\\n';\n",
     "    if [ \"$HAS_AWK\" -eq 1 ]; then\n",
-    "      printf '%s\\n' /proc/[0-9]*/stat | awk 'BEGIN{cap=2048;u=0;kn=0;tr=0}{f=$0;s=\"\";while((getline l < f)>0){s=s l}close(f);if(s==\"\")next;p1=index(s,\" (\");if(p1<2)next;pid=substr(s,1,p1-1);rest=substr(s,p1+2);p2=0;off=0;tmp=rest;while((k=index(tmp,\") \"))>0){p2=off+k;off+=k+1;tmp=substr(tmp,k+2)}if(p2<1)next;comm=substr(rest,1,p2-1);gsub(/\\t/,\" \",comm);n=split(substr(rest,p2+2),a,\" \");if(n<22)next;row=\"C\\t\" pid \"\\t\" a[12] \"\\t\" a[13] \"\\t\" a[20] \"\\t\" a[22] \"\\t\" comm;if(a[22]+0>0){if(u<cap){print row;u++}else{tr=1}}else{if(kn<cap){ka[++kn]=row}else{tr=1}}}END{rem=cap-u;if(kn>rem){tr=1;kn=rem}for(j=1;j<=kn;j++){print ka[j]}printf \"HIPSSH_PROC_END\\t%d\\n\",tr}'\n",
+    "      printf '%s\\n' /proc/[0-9]*/stat | awk 'BEGIN{cap=2048;u=0;kn=0;tr=0}{f=$0;s=\"\";while((getline l < f)>0){s=s l}close(f);if(s==\"\")next;p1=index(s,\" (\");if(p1<2)next;pid=substr(s,1,p1-1);rest=substr(s,p1+2);p2=0;off=0;tmp=rest;while((k=index(tmp,\") \"))>0){p2=off+k;off+=k+1;tmp=substr(tmp,k+2)}if(p2<1)next;comm=substr(rest,1,p2-1);gsub(/\\t/,\" \",comm);n=split(substr(rest,p2+2),a,\" \");if(n<22)next;row=\"C\\t\" pid \"\\t\" a[12] \"\\t\" a[13] \"\\t\" a[20] \"\\t\" a[22] \"\\t\" comm;if(a[22]+0>0){if(u<cap){print row;u++}else{tr=1}}else{if(kn<cap){ka[++kn]=row}else{tr=1}}}END{rem=cap-u;if(kn>rem){tr=1;kn=rem}for(j=1;j<=kn;j++){print ka[j]}printf \"HIPSSH_PROC_END\\t%d\\n\",tr}';\n",
     "    else\n",
-    "      count=0; truncated=0\n",
+    "      count=0; truncated=0;\n",
     "      for f in /proc/[0-9]*/stat; do\n",
-    "        [ -r \"$f\" ] || continue\n",
-    "        if [ \"$count\" -ge 512 ]; then truncated=1; break; fi\n",
-    "        line=; while IFS= read -r part || [ -n \"$part\" ]; do line=\"$line$part\"; done < \"$f\"\n",
-    "        printf 'P\\t%s\\n' \"$line\"\n",
-    "        count=$((count+1))\n",
-    "      done\n",
-    "      printf 'HIPSSH_PROC_END\\t%s\\n' \"$truncated\"\n",
-    "    fi\n",
-    "    printf 'HIPSSH_PAGE_SIZE\\t%s\\n' \"$PS\"\n",
-    "    printf 'HIPSSH_CLK_TCK\\t%s\\n' \"$CT\"\n",
-    "  fi\n",
-    "  IFS=' ' read up rest < /proc/uptime\n",
-    "  printf 'HIPSSH_UPTIME\\t%s\\n' \"$up\"\n",
-    "  cat /proc/stat /proc/meminfo\n",
-    "  printf 'HIPSSH_NET_BEGIN\\n'\n",
-    "  cat /proc/net/dev\n",
-    "  printf 'HIPSSH_NET_END\\nHIPSSH_SAMPLE_END\\n' || exit 0\n",
-    "  i=$((i+1))\n",
-    "  sleep 1\n",
+    "        [ -r \"$f\" ] || continue;\n",
+    "        if [ \"$count\" -ge 512 ]; then truncated=1; break; fi;\n",
+    "        line=; while IFS= read -r part || [ -n \"$part\" ]; do line=\"$line$part\"; done < \"$f\";\n",
+    "        printf 'P\\t%s\\n' \"$line\";\n",
+    "        count=$((count+1));\n",
+    "      done;\n",
+    "      printf 'HIPSSH_PROC_END\\t%s\\n' \"$truncated\";\n",
+    "    fi;\n",
+    "    printf 'HIPSSH_PAGE_SIZE\\t%s\\n' \"$PS\";\n",
+    "    printf 'HIPSSH_CLK_TCK\\t%s\\n' \"$CT\";\n",
+    "  fi;\n",
+    "  IFS=' ' read -r up rest < /proc/uptime;\n",
+    "  printf 'HIPSSH_UPTIME\\t%s\\n' \"$up\";\n",
+    "  cat /proc/stat /proc/meminfo;\n",
+    "  printf 'HIPSSH_NET_BEGIN\\n';\n",
+    "  cat /proc/net/dev;\n",
+    "  printf 'HIPSSH_NET_END\\nHIPSSH_SAMPLE_END\\n' || exit 0;\n",
     "done\n",
+    "HIPSSH_SCRIPT_END\n",
 );
+
+async fn shutdown_monitor_channel<W: tokio::io::AsyncWrite + Unpin>(
+    c_channel: &mut ClosingChannel,
+    c_stdin: &mut W,
+) {
+    let _ = tokio::time::timeout(Duration::from_millis(120), async {
+        let _ = c_stdin.write_all(b"Q\n").await;
+        let _ = c_stdin.shutdown().await;
+    })
+    .await;
+    c_channel.shutdown().await;
+}
 
 async fn monitor_stream(
     c_session: &Arc<LiveSession>,
     c_gen: u64,
     c_sampled: &mut bool,
     c_stop: &mut oneshot::Receiver<()>,
+    c_foreground: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<MonitorStreamOutcome> {
+    const READY_MARK: &[u8] = b"HIPSSH_READY\n";
     const SAMPLE_END: &[u8] = b"HIPSSH_SAMPLE_END\n";
     let z_handle = c_session.ssh_handle()?;
     // 守卫保证通道在出错、卡住、停止或会话结束时关闭, 不占用服务器会话名额.
@@ -9783,44 +9969,106 @@ async fn monitor_stream(
             channel.shutdown().await;
             return Ok(MonitorStreamOutcome::Stopped);
         }
-        l_res = tokio::time::timeout(Duration::from_secs(10), channel.exec(true, "sh -s")) => {
+        l_res = tokio::time::timeout(Duration::from_secs(10), channel.exec(true, MONITOR_BOOTSTRAP_CMD)) => {
             l_res.context("启动远端监控命令超时")??;
         }
     }
-    // 边写脚本文本并关闭 stdin, 边监听通道消息, 避免对端立即拒绝 exec 或关闭通道时写端报错遮蔽 Failure/ExitStatus.
     let mut z_stdin = channel.make_writer();
-    let z_send = async move {
-        let _ = z_stdin.write_all(MONITOR_SCRIPT.as_bytes()).await;
-        let _ = z_stdin.shutdown().await;
-    };
-    tokio::pin!(z_send);
-    let mut z_sent = false;
+    let mut z_buffer = Vec::with_capacity(64 * 1024);
+    let mut z_exit_code = None;
+    // 阶段 1: 写入脚本文本并等待远端回传 HIPSSH_READY, 边写边收避免对端拒绝 exec 或退出 42 时写端遮蔽真实原因.
+    {
+        let mut z_script_sent = false;
+        let z_started = Instant::now();
+        let mut z_write_fut = Box::pin(z_stdin.write_all(MONITOR_SCRIPT.as_bytes()));
+        loop {
+            if z_started.elapsed() >= Duration::from_secs(25) {
+                channel.shutdown().await;
+                bail!("远端监控无响应");
+            }
+            let z_message = tokio::select! {
+                biased;
+                _ = &mut *c_stop => {
+                    channel.shutdown().await;
+                    return Ok(MonitorStreamOutcome::Stopped);
+                }
+                _ = &mut z_write_fut, if !z_script_sent => {
+                    z_script_sent = true;
+                    continue;
+                }
+                l_res = tokio::time::timeout(Duration::from_secs(25).saturating_sub(z_started.elapsed()), channel.wait()) => {
+                    match l_res {
+                        Ok(l_msg) => l_msg,
+                        Err(_) => {
+                            channel.shutdown().await;
+                            bail!("远端监控无响应");
+                        }
+                    }
+                }
+            };
+            match z_message {
+                Some(ChannelMsg::Data { data }) => {
+                    let l_prev_len = z_buffer.len();
+                    z_buffer.extend_from_slice(&data);
+                    ensure!(z_buffer.len() <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
+                    let l_scan_from = l_prev_len.saturating_sub(READY_MARK.len().saturating_sub(1));
+                    if let Some(l_rel) = z_buffer[l_scan_from..]
+                        .windows(READY_MARK.len())
+                        .position(|c| c == READY_MARK)
+                    {
+                        let l_after = l_scan_from + l_rel + READY_MARK.len();
+                        z_buffer.drain(..l_after);
+                        break;
+                    }
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
+                Some(ChannelMsg::Failure) => {
+                    channel.shutdown().await;
+                    return Ok(MonitorStreamOutcome::Unsupported("服务器拒绝执行监控命令".into()));
+                }
+                Some(ChannelMsg::Eof) => {}
+                Some(ChannelMsg::Close) | None => {
+                    if is_permanent_monitor_exit(*c_sampled, z_exit_code) {
+                        return Ok(MonitorStreamOutcome::Unsupported("服务器不支持 /proc 系统监控".into()));
+                    }
+                    return Ok(MonitorStreamOutcome::Transient {
+                        err: anyhow::anyhow!("远端监控已结束"),
+                        exit_code: z_exit_code,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    // 阶段 2: 请求-应答前后台分级循环. 前台每秒采基础并每 3 秒采进程 ("F"), 后台每秒仅采基础与网络 ("L").
     let mut z_previous: Option<ProcSample> = None;
     let mut z_previous_proc: Option<ProcProcessSample> = None;
-    let mut z_buffer = Vec::with_capacity(64 * 1024);
-    let mut z_last_sample = Instant::now();
-    let mut z_exit_code = None;
+    let mut z_last_proc_at: Option<Instant> = None;
+    let mut z_fg_closed = false;
     loop {
-        // 正常每秒都有完整采样; 按上一次完整采样计时, 持续有输出却凑不成采样时同样判定卡住, 关闭后重连.
-        // 每轮先检查绝对期限: 剩余时间为 0 时 timeout 仍会先轮询一次读取, 消息不断时会一直越过期限.
-        // 跨国代理抖动或远端遍历进程耗时较长时留足 25 秒, 避免短暂抖动反复重启监控通道.
-        if z_last_sample.elapsed() >= Duration::from_secs(25) {
-            channel.shutdown().await;
-            bail!("远端监控无响应");
+        if !matches!(c_stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            shutdown_monitor_channel(&mut channel, &mut z_stdin).await;
+            return Ok(MonitorStreamOutcome::Stopped);
         }
-        let z_message = tokio::select! {
+        let z_is_fg = *c_foreground.borrow_and_update();
+        let z_want_proc = z_is_fg
+            && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800));
+        let z_cmd: &[u8] = if z_want_proc { b"F\n" } else { b"L\n" };
+        // 半双工锁步: 发起新一轮请求前清空缓冲, 防止意外噪声污染新帧.
+        z_buffer.clear();
+        let z_req_at = Instant::now();
+        let z_write_err = tokio::select! {
             biased;
             _ = &mut *c_stop => {
+                // 取消进行中的 ChannelTx::write_all 后不再复用 z_stdin 写 Q, 直接关闭通道释放远端.
                 channel.shutdown().await;
                 return Ok(MonitorStreamOutcome::Stopped);
             }
-            _ = &mut z_send, if !z_sent => {
-                z_sent = true;
-                continue;
-            }
-            l_res = tokio::time::timeout(Duration::from_secs(25).saturating_sub(z_last_sample.elapsed()), channel.wait()) => {
+            l_res = tokio::time::timeout(Duration::from_secs(10), z_stdin.write_all(z_cmd)) => {
                 match l_res {
-                    Ok(l_msg) => l_msg,
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(anyhow::anyhow!("发送监控采样指令失败: {err}")),
                     Err(_) => {
                         channel.shutdown().await;
                         bail!("远端监控无响应");
@@ -9828,50 +10076,183 @@ async fn monitor_stream(
                 }
             }
         };
-        match z_message {
-            Some(ChannelMsg::Data { data }) => {
-                let l_prev_len = z_buffer.len();
-                z_buffer.extend_from_slice(&data);
-                let mut l_scan_from = l_prev_len.saturating_sub(SAMPLE_END.len().saturating_sub(1));
-                let mut l_offset = 0usize;
-                while let Some(l_rel) = z_buffer[l_scan_from..]
-                    .windows(SAMPLE_END.len())
-                    .position(|c| c == SAMPLE_END)
-                {
-                    let l_end = l_scan_from + l_rel;
-                    let l_frame_len = l_end - l_offset;
-                    // 单帧上限在解析前检查, 一帧跨过上限且恰好带结束标记时也不会被解析.
-                    ensure!(l_frame_len <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
-                    let l_sample = parse_proc_sample(&String::from_utf8_lossy(&z_buffer[l_offset..l_end]))?;
-                    apply_monitor_sample(c_session, c_gen, &mut z_previous, &mut z_previous_proc, l_sample);
-                    *c_sampled = true;
-                    z_last_sample = Instant::now();
-                    l_offset = l_end + SAMPLE_END.len();
-                    l_scan_from = l_offset;
+        // 写端已报错时进入独立 2 秒收尾循环, 仅回收远端 ExitStatus/Failure/Close, 绝不吞错或按写前时间提前超时.
+        let z_wait_started = Instant::now();
+        if let Some(l_err) = z_write_err {
+            loop {
+                let l_left = Duration::from_secs(2).saturating_sub(z_wait_started.elapsed());
+                if l_left.is_zero() {
+                    channel.shutdown().await;
+                    return Ok(MonitorStreamOutcome::Transient {
+                        err: l_err,
+                        exit_code: z_exit_code,
+                    });
                 }
-                if l_offset > 0 {
-                    z_buffer.drain(..l_offset);
+                let l_msg = tokio::select! {
+                    biased;
+                    _ = &mut *c_stop => {
+                        channel.shutdown().await;
+                        return Ok(MonitorStreamOutcome::Stopped);
+                    }
+                    l_res = tokio::time::timeout(l_left, channel.wait()) => match l_res {
+                        Ok(l_m) => l_m,
+                        Err(_) => {
+                            channel.shutdown().await;
+                            return Ok(MonitorStreamOutcome::Transient {
+                                err: l_err,
+                                exit_code: z_exit_code,
+                            });
+                        }
+                    },
+                };
+                match l_msg {
+                    Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
+                    Some(ChannelMsg::Failure) => {
+                        channel.shutdown().await;
+                        return Ok(MonitorStreamOutcome::Unsupported("服务器拒绝执行监控命令".into()));
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        if is_permanent_monitor_exit(*c_sampled, z_exit_code) {
+                            return Ok(MonitorStreamOutcome::Unsupported("服务器不支持 /proc 系统监控".into()));
+                        }
+                        return Ok(MonitorStreamOutcome::Transient {
+                            err: l_err,
+                            exit_code: z_exit_code,
+                        });
+                    }
+                    Some(_) => {}
                 }
-                // 取出完整采样后再检查: 只限制单帧未完成部分的长度, 一次到达多帧时不误报.
-                ensure!(z_buffer.len() <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
             }
-            Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
-            Some(ChannelMsg::Failure) => {
+        }
+        // 等待本轮单帧响应 (跨国代理抖动或远端遍历进程耗时较长时留足 25 秒).
+        let mut z_frame_done = false;
+        while !z_frame_done {
+            if z_wait_started.elapsed() >= Duration::from_secs(25) {
                 channel.shutdown().await;
-                return Ok(MonitorStreamOutcome::Unsupported("服务器拒绝执行监控命令".into()));
+                bail!("远端监控无响应");
             }
-            // EOF 只代表没有更多输出, 退出码 (如 42 表示无 /proc) 可能紧随其后到达.
-            Some(ChannelMsg::Eof) => {}
-            Some(ChannelMsg::Close) | None => {
-                if is_permanent_monitor_exit(*c_sampled, z_exit_code) {
-                    return Ok(MonitorStreamOutcome::Unsupported("服务器不支持 /proc 系统监控".into()));
+            let z_message = tokio::select! {
+                biased;
+                _ = &mut *c_stop => {
+                    shutdown_monitor_channel(&mut channel, &mut z_stdin).await;
+                    return Ok(MonitorStreamOutcome::Stopped);
                 }
-                return Ok(MonitorStreamOutcome::Transient {
-                    err: anyhow::anyhow!("远端监控已结束"),
-                    exit_code: z_exit_code,
-                });
+                l_res = tokio::time::timeout(Duration::from_secs(25).saturating_sub(z_wait_started.elapsed()), channel.wait()) => {
+                    match l_res {
+                        Ok(l_msg) => l_msg,
+                        Err(_) => {
+                            channel.shutdown().await;
+                            bail!("远端监控无响应");
+                        }
+                    }
+                }
+            };
+            match z_message {
+                Some(ChannelMsg::Data { data }) => {
+                    let l_prev_len = z_buffer.len();
+                    z_buffer.extend_from_slice(&data);
+                    let mut l_scan_from = l_prev_len.saturating_sub(SAMPLE_END.len().saturating_sub(1));
+                    let mut l_offset = 0usize;
+                    while let Some(l_rel) = z_buffer[l_scan_from..]
+                        .windows(SAMPLE_END.len())
+                        .position(|c| c == SAMPLE_END)
+                    {
+                        let l_end = l_scan_from + l_rel;
+                        let l_frame_len = l_end - l_offset;
+                        ensure!(l_frame_len <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
+                        let l_sample = parse_proc_sample(&String::from_utf8_lossy(&z_buffer[l_offset..l_end]))?;
+                        apply_monitor_sample(c_session, c_gen, &mut z_previous, &mut z_previous_proc, l_sample);
+                        *c_sampled = true;
+                        z_frame_done = true;
+                        l_offset = l_end + SAMPLE_END.len();
+                        l_scan_from = l_offset;
+                    }
+                    if l_offset > 0 {
+                        z_buffer.drain(..l_offset);
+                    }
+                    ensure!(z_buffer.len() <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
+                Some(ChannelMsg::Failure) => {
+                    channel.shutdown().await;
+                    return Ok(MonitorStreamOutcome::Unsupported("服务器拒绝执行监控命令".into()));
+                }
+                Some(ChannelMsg::Eof) => {}
+                Some(ChannelMsg::Close) | None => {
+                    if is_permanent_monitor_exit(*c_sampled, z_exit_code) {
+                        return Ok(MonitorStreamOutcome::Unsupported("服务器不支持 /proc 系统监控".into()));
+                    }
+                    return Ok(MonitorStreamOutcome::Transient {
+                        err: anyhow::anyhow!("远端监控已结束"),
+                        exit_code: z_exit_code,
+                    });
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
+        }
+        if z_want_proc {
+            // 按发起时刻记录进程采样基点, 避免跨国 RTT 导致稳态前台每 3 秒漏拍或提前压缩网络曲线.
+            z_last_proc_at = Some(z_req_at);
+        }
+        // 对齐 1 秒节拍; 仅当本轮后台 L 采样期间切入前台且缺近期进程数据时, 缩短等待至最多 400ms 尽快补采进程.
+        let z_done_at = Instant::now();
+        let mut z_next_due = (z_req_at + Duration::from_secs(1))
+            .max(z_done_at + Duration::from_millis(200));
+        let z_fast_due = z_done_at + Duration::from_millis(400);
+        if !z_is_fg
+            && *c_foreground.borrow_and_update()
+            && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800))
+        {
+            z_next_due = z_next_due.min(z_fast_due);
+        }
+        loop {
+            let l_wait = z_next_due.saturating_duration_since(Instant::now());
+            if l_wait.is_zero() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut *c_stop => {
+                    shutdown_monitor_channel(&mut channel, &mut z_stdin).await;
+                    return Ok(MonitorStreamOutcome::Stopped);
+                }
+                l_changed = c_foreground.changed(), if !z_fg_closed => {
+                    match l_changed {
+                        Ok(()) => {
+                            if *c_foreground.borrow_and_update()
+                                && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800))
+                            {
+                                z_next_due = z_next_due.min(z_fast_due);
+                            }
+                        }
+                        Err(_) => {
+                            // watch 发送端已被 disarm_monitor 释放: 关闭本分支守卫防止 biased select 空转.
+                            z_fg_closed = true;
+                        }
+                    }
+                }
+                l_msg = channel.wait() => {
+                    match l_msg {
+                        Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
+                        Some(ChannelMsg::Failure) => {
+                            channel.shutdown().await;
+                            return Ok(MonitorStreamOutcome::Unsupported("服务器拒绝执行监控命令".into()));
+                        }
+                        Some(ChannelMsg::Eof) => {}
+                        Some(ChannelMsg::Close) | None => {
+                            if is_permanent_monitor_exit(*c_sampled, z_exit_code) {
+                                return Ok(MonitorStreamOutcome::Unsupported("服务器不支持 /proc 系统监控".into()));
+                            }
+                            return Ok(MonitorStreamOutcome::Transient {
+                                err: anyhow::anyhow!("远端监控已结束"),
+                                exit_code: z_exit_code,
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep(l_wait) => break,
+            }
         }
     }
 }
@@ -9952,10 +10333,14 @@ fn apply_monitor_sample(
     });
     // 沿用 monitor_ctrl -> monitor 固定锁序校验代次, 防止已停用的旧流在途包覆盖新流或已清空状态.
     let z_ctrl = lock_unpoison(&c_session.monitor_ctrl);
-    if z_ctrl.0 == c_gen
+    if z_ctrl.generation == c_gen
         && let Ok(mut monitor) = c_session.monitor.lock()
     {
-        let mut z_prev = monitor.take().map(|c| c.data);
+        let z_is_active = z_ctrl.active;
+        // 写时复制: 绝大多数情况下引用计数为 1 (尤其后台会话), 直接拿回所有权零拷贝复用历史队列与进程 Arc.
+        let mut z_prev = monitor
+            .take()
+            .map(|c| Arc::try_unwrap(c).unwrap_or_else(|l| (*l).clone()));
         let z_prior_valid = z_prev.as_ref().is_some_and(|m| m.memory_total_bytes > 0);
         // 最小化恢复或短暂断流重连后的首帧尚无增量: 保留已有历史与速率不注入伪 0 谷值, 待 1 秒后次帧写入真实速率.
         let z_keep_prior_rates = !z_has_delta && z_prior_valid;
@@ -10000,33 +10385,38 @@ fn apply_monitor_sample(
         } else {
             z_tx_rate
         };
-        let (z_procs, z_procs_truncated) = match z_processes {
-            Some((l_processes, l_trunc)) => (l_processes, l_trunc),
-            None => match z_prev.as_mut() {
-                Some(m) => (std::mem::take(&mut m.processes), m.processes_truncated),
-                None => (Vec::new(), false),
-            },
+        // 按值移出旧进程 Arc, 避免 std::mem::take 为轻量帧无谓分配空 ArcInner.
+        let (z_procs, z_procs_rev, z_procs_truncated) = match (z_processes, z_prev) {
+            (Some((l_processes, l_trunc)), l_prev) => (
+                Arc::new(l_processes),
+                l_prev.map_or(1, |m| m.processes_rev.wrapping_add(1)),
+                l_trunc,
+            ),
+            (None, Some(m)) => (m.processes, m.processes_rev, m.processes_truncated),
+            (None, None) => (Arc::new(Vec::new()), 0, false),
         };
-        *monitor = Some(CachedMonitor {
-            data: Monitor {
-                cpu_percent: z_eff_cpu,
-                memory_used_bytes: z_sample.memory_used,
-                memory_total_bytes: z_sample.memory_total,
-                swap_used_bytes: z_sample.swap_used,
-                swap_total_bytes: z_sample.swap_total,
-                memory_cache_bytes: z_sample.memory_cache,
-                rx_bytes_per_sec: z_eff_rx,
-                tx_bytes_per_sec: z_eff_tx,
-                processes_truncated: z_procs_truncated,
-                processes: z_procs,
-                interfaces: z_interfaces,
-                interfaces_truncated: z_sample.interfaces_truncated,
-                error: None,
-                history,
-            },
-            json: None,
-        });
-        c_session.bump_state();
+        *monitor = Some(Arc::new(MonitorData {
+            cpu_percent: z_eff_cpu,
+            memory_used_bytes: z_sample.memory_used,
+            memory_total_bytes: z_sample.memory_total,
+            swap_used_bytes: z_sample.swap_used,
+            swap_total_bytes: z_sample.swap_total,
+            memory_cache_bytes: z_sample.memory_cache,
+            rx_bytes_per_sec: z_eff_rx,
+            tx_bytes_per_sec: z_eff_tx,
+            processes_truncated: z_procs_truncated,
+            processes: z_procs,
+            processes_rev: z_procs_rev,
+            interfaces: z_interfaces,
+            interfaces_truncated: z_sample.interfaces_truncated,
+            error: None,
+            history,
+        }));
+        c_session.monitor_rev.fetch_add(1, Ordering::Release);
+        // 仅活跃标签推进 active_monitor_rev 触发桌面侧栏刷新, 后台标签静默入缓存, 零界面重绘与零快照重建.
+        if z_is_active {
+            c_session.active_monitor_rev.fetch_add(1, Ordering::Release);
+        }
     }
     drop(z_ctrl);
     if z_sample.has_processes {
@@ -10041,12 +10431,16 @@ fn apply_monitor_sample(
 
 fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error) {
     let z_ctrl = lock_unpoison(&c_session.monitor_ctrl);
-    if z_ctrl.0 != c_gen {
+    if z_ctrl.generation != c_gen {
         return;
     }
+    let z_is_active = z_ctrl.active;
     if let Ok(mut monitor) = c_session.monitor.lock() {
         let z_msg = safe_error(&format!("{err:#}"));
-        let z_next = match monitor.take().map(|c| c.data) {
+        let z_next = match monitor
+            .take()
+            .map(|c| Arc::try_unwrap(c).unwrap_or_else(|l| (*l).clone()))
+        {
             Some(mut m) => {
                 m.rx_bytes_per_sec = 0;
                 m.tx_bytes_per_sec = 0;
@@ -10057,7 +10451,7 @@ fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error)
                 m.error = Some(z_msg);
                 m
             }
-            None => Monitor {
+            None => MonitorData {
                 cpu_percent: 0.0,
                 memory_used_bytes: 0,
                 memory_total_bytes: 0,
@@ -10066,7 +10460,8 @@ fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error)
                 memory_cache_bytes: 0,
                 rx_bytes_per_sec: 0,
                 tx_bytes_per_sec: 0,
-                processes: Vec::new(),
+                processes: Arc::new(Vec::new()),
+                processes_rev: 0,
                 processes_truncated: false,
                 interfaces: Vec::new(),
                 interfaces_truncated: false,
@@ -10074,8 +10469,11 @@ fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error)
                 history: MonitorHistory::default(),
             },
         };
-        *monitor = Some(CachedMonitor { data: z_next, json: None });
-        c_session.bump_state();
+        *monitor = Some(Arc::new(z_next));
+        c_session.monitor_rev.fetch_add(1, Ordering::Release);
+        if z_is_active {
+            c_session.active_monitor_rev.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -10471,7 +10869,7 @@ mod tests {
     use std::collections::HashMap;
     use super::{
         AUTO_RECONNECT_MAX_ATTEMPTS, AUTO_RECONNECT_STABLE_SECS, AutoReconnectCheck, Backend,
-        InterfaceSample, MONITOR_SCRIPT, Monitor, MonitorHistory, ResumeSessionIdentity,
+        InterfaceSample, MONITOR_BOOTSTRAP_CMD, MONITOR_SCRIPT, MonitorData, MonitorHistory, ResumeSessionIdentity,
         SshLinkState, Task, Terminal, TerminalColor, ansi_rgb, apply_directory_progress_snapshot,
         apply_progress_update, auto_reconnect_delay_ms, build_interface_metrics,
         build_posix_cp_script, build_posix_rm_script, check_local_download_metadata,
@@ -11168,11 +11566,19 @@ mod tests {
 
     #[test]
     fn r4_monitor_script_hoists_getconf_and_parse_degrades_without_params() {
-        let z_loop_pos = MONITOR_SCRIPT.find("while :;").expect("监控脚本应包含采样主循环");
+        let z_loop_pos = MONITOR_SCRIPT
+            .find("while IFS= read -r m; do")
+            .expect("监控脚本应包含采样主循环");
         let z_ps_pos = MONITOR_SCRIPT.find("getconf PAGESIZE").expect("监控脚本应采集 PAGESIZE");
         let z_ct_pos = MONITOR_SCRIPT.find("getconf CLK_TCK").expect("监控脚本应采集 CLK_TCK");
         assert!(z_ps_pos < z_loop_pos, "PAGESIZE 必须外提至 while 循环前仅执行一次");
         assert!(z_ct_pos < z_loop_pos, "CLK_TCK 必须外提至 while 循环前仅执行一次");
+        // 启动命令必须兼容 fish/csh/tcsh: 单引号内绝不含反斜杠、换行、感叹号.
+        assert!(!MONITOR_BOOTSTRAP_CMD.contains('\\'));
+        assert!(!MONITOR_BOOTSTRAP_CMD.contains('\n'));
+        assert!(!MONITOR_BOOTSTRAP_CMD.contains('!'));
+        assert!(MONITOR_SCRIPT.contains("HIPSSH_READY"));
+        assert!(MONITOR_SCRIPT.ends_with("HIPSSH_SCRIPT_END\n"));
 
         // 缺少 PAGESIZE 与 CLK_TCK 时降级关闭进程列表且绝不硬编码 4096, CPU/内存/Swap/网络保持正常.
         let z_missing_both = concat!(
@@ -11296,7 +11702,7 @@ mod tests {
         z_backend.set_ui_active(true);
         assert!(z_backend.state_revision() > z_rev_paused, "最小化恢复应推进 state_revision");
 
-        let z_monitor = Monitor {
+        let z_monitor = MonitorData {
             cpu_percent: 32.5,
             memory_used_bytes: 2_000,
             memory_total_bytes: 8_000,
@@ -11305,7 +11711,8 @@ mod tests {
             memory_cache_bytes: 500,
             rx_bytes_per_sec: 1234,
             tx_bytes_per_sec: 5678,
-            processes: Vec::new(),
+            processes: std::sync::Arc::new(Vec::new()),
+            processes_rev: 0,
             processes_truncated: false,
             interfaces: Vec::new(),
             interfaces_truncated: false,
@@ -11909,5 +12316,199 @@ mod tests {
         assert_eq!(z_json["quick_commands"], *z_s5.quick_commands);
 
         let _ = std::fs::remove_dir_all(&z_dir);
+    }
+
+    #[test]
+    fn monitor_background_keepalive_and_silent_cache_update() {
+        use super::{LiveSession, LiveSessionInit, MonitorSyncAction, apply_monitor_sample, ensure_monitor};
+        use crate::config::{ConfigStore, lock_unpoison};
+        use crate::model::{Actor, AdminPassword, AuthMethod, Connection};
+        use crate::transfer::TransferWriteStats;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let z_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let z_dir = std::env::temp_dir().join(format!(
+            "hipshell-test-mon-bg-{}-{z_nanos}",
+            std::process::id()
+        ));
+        let z_store = Arc::new(ConfigStore::load(z_dir.clone()).unwrap());
+        let z_backend = Backend::new(z_store);
+
+        let z_make_session = |c_id: &str| {
+            let (l_tx, _l_rx) = tokio::sync::mpsc::channel(4);
+            let (l_rtx, _l_rrx) = tokio::sync::watch::channel((24u16, 80u16));
+            let l_session = LiveSession::new(LiveSessionInit {
+                id: c_id.into(),
+                link: z_backend.next_session_link(),
+                history_bytes: 0,
+                part_registry: z_backend.part_registry.clone(),
+                transfer_auth: None,
+                proxy: None,
+                host_fingerprint: None,
+                main_link: Arc::new(SshLinkState::default()),
+                main_write_stats: Arc::new(TransferWriteStats::new()),
+                connection: Connection {
+                    id: format!("conn-{c_id}"),
+                    name: c_id.into(),
+                    host: "10.0.0.1".into(),
+                    port: 22,
+                    username: "root".into(),
+                    group: "默认".into(),
+                    auth: AuthMethod::Password,
+                    private_key_path: None,
+                    mcp_allowed: false,
+                    proxy_id: None,
+                    admin_password: AdminPassword::None,
+                },
+                actor: Actor::User,
+                handle: None,
+                socket: None,
+                terminal_tx: l_tx,
+                terminal_gen: 1,
+                resize_tx: l_rtx,
+                terminal: Terminal::new(24, 80, 1000),
+                state_rev: z_backend.state_rev.clone(),
+                sessions_rev: z_backend.sessions_rev.clone(),
+                active_monitor_rev: z_backend.active_monitor_rev.clone(),
+                connect_cancel: None,
+                had_shell: true,
+                auto_reconnect_streak: 0,
+            });
+            *lock_unpoison(&l_session.status) = "connected".into();
+            l_session.shell.store(true, Ordering::Release);
+            l_session.shell_ready.store(true, Ordering::Release);
+            l_session
+        };
+
+        let z_s1 = z_make_session("tab-1");
+        let z_s2 = z_make_session("tab-2");
+        {
+            let mut l_state = lock_unpoison(&z_backend.state);
+            l_state.monitor_enabled = true;
+            l_state.active_session_id = Some("tab-1".into());
+            l_state.sessions.insert("tab-1".into(), z_s1.clone());
+            l_state.sessions.insert("tab-2".into(), z_s2.clone());
+        }
+
+        // 模拟两会话均已启动监控: s1 为前台, s2 为后台.
+        let (z_gen1, _z_stop1, mut z_fg1) = match ensure_monitor(&z_s1, true) {
+            MonitorSyncAction::Start { generation, stop_rx, fg_rx } => (generation, stop_rx, fg_rx),
+            _ => panic!("s1 首次应分配启动句柄"),
+        };
+        let (z_gen2, _z_stop2, mut z_fg2) = match ensure_monitor(&z_s2, false) {
+            MonitorSyncAction::Start { generation, stop_rx, fg_rx } => (generation, stop_rx, fg_rx),
+            _ => panic!("s2 首次应分配启动句柄"),
+        };
+        assert!(*z_fg1.borrow());
+        assert!(!*z_fg2.borrow());
+
+        let z_sample_with_proc = concat!(
+            "HIPSSH_PROC_BEGIN\n",
+            "C\t100\t10\t5\t1\t1024\tnginx\n",
+            "HIPSSH_PROC_END\t0\n",
+            "HIPSSH_PAGE_SIZE\t4096\n",
+            "HIPSSH_CLK_TCK\t100\n",
+            "HIPSSH_UPTIME\t100.00 200.00\n",
+            "cpu  100 0 50 850 0 0 0 0 0 0\n",
+            "cpu0 100 0 50 850 0 0 0 0 0 0\n",
+            "MemTotal:        8000000 kB\n",
+            "MemAvailable:    4000000 kB\n",
+            "HIPSSH_NET_BEGIN\n",
+            "  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n",
+            "HIPSSH_NET_END\n",
+        );
+        let z_sample_light = concat!(
+            "HIPSSH_UPTIME\t101.00 202.00\n",
+            "cpu  120 0 60 920 0 0 0 0 0 0\n",
+            "cpu0 120 0 60 920 0 0 0 0 0 0\n",
+            "MemTotal:        8000000 kB\n",
+            "MemAvailable:    3800000 kB\n",
+            "HIPSSH_NET_BEGIN\n",
+            "  eth0: 5000 5 0 0 0 0 0 0 7000 5 0 0 0 0 0 0\n",
+            "HIPSSH_NET_END\n",
+        );
+
+        let z_state_rev0 = z_backend.state_revision();
+        let z_act_mon_rev0 = z_backend.active_monitor_revision();
+
+        // 1) 后台标签 s2 连续两次采样: 写入历史曲线但不推进 state_revision 与 active_monitor_revision.
+        let mut z_prev2 = None;
+        let mut z_prev_proc2 = None;
+        apply_monitor_sample(&z_s2, z_gen2, &mut z_prev2, &mut z_prev_proc2, parse_proc_sample(z_sample_with_proc).unwrap());
+        apply_monitor_sample(&z_s2, z_gen2, &mut z_prev2, &mut z_prev_proc2, parse_proc_sample(z_sample_light).unwrap());
+        assert_eq!(z_backend.state_revision(), z_state_rev0, "后台监控采样不得推进全局 state_revision");
+        assert_eq!(z_backend.active_monitor_revision(), z_act_mon_rev0, "后台监控采样不得推进 active_monitor_revision");
+        let z_snap2 = z_backend.monitor_snapshot("tab-2");
+        assert_eq!(z_snap2.phase, super::MonitorPhase::ConnectedShell);
+        assert_eq!(z_snap2.link, z_s2.link);
+        assert!(z_snap2.rev >= 2);
+        let z_mon2 = z_snap2.data.expect("后台会话应保留最新监控快照");
+        assert_eq!(z_mon2.history.rx_bytes_per_sec.len(), 1);
+        assert_eq!(z_mon2.rx_bytes_per_sec, 4000);
+        assert_eq!(z_mon2.tx_bytes_per_sec, 5000);
+        assert_eq!(z_mon2.processes.len(), 1);
+        assert_eq!(z_mon2.processes_rev, 1);
+
+        // 2) 前台标签 s1 采样: 仅推进 active_monitor_revision, 不推进 state_revision; 无进程帧零拷贝复用旧 processes Arc.
+        let mut z_prev1 = None;
+        let mut z_prev_proc1 = None;
+        apply_monitor_sample(&z_s1, z_gen1, &mut z_prev1, &mut z_prev_proc1, parse_proc_sample(z_sample_with_proc).unwrap());
+        let z_mon1_a = z_backend.monitor_snapshot("tab-1").data.unwrap();
+        let z_act_mon_rev1 = z_backend.active_monitor_revision();
+        assert!(z_act_mon_rev1 > z_act_mon_rev0, "前台采样应推进 active_monitor_revision");
+        assert_eq!(z_backend.state_revision(), z_state_rev0, "前台监控采样不应重建全局 state_snapshot");
+        apply_monitor_sample(&z_s1, z_gen1, &mut z_prev1, &mut z_prev_proc1, parse_proc_sample(z_sample_light).unwrap());
+        let z_mon1_b = z_backend.monitor_snapshot("tab-1").data.unwrap();
+        assert!(Arc::ptr_eq(&z_mon1_a.processes, &z_mon1_b.processes), "无进程帧应零拷贝复用旧进程 Arc");
+        assert_eq!(z_mon1_a.processes_rev, z_mon1_b.processes_rev);
+
+        // 3) 切换活跃标签 tab-1 -> tab-2: 两会话监控通道保持同一代次不停流、不清空, 仅动态切换前后台模式.
+        {
+            let mut l_state = lock_unpoison(&z_backend.state);
+            l_state.active_session_id = Some("tab-2".into());
+        }
+        z_backend.sync_monitors();
+        assert_eq!(lock_unpoison(&z_s1.monitor_ctrl).generation, z_gen1, "切走标签不应重启监控通道");
+        assert_eq!(lock_unpoison(&z_s2.monitor_ctrl).generation, z_gen2, "切入标签不应重启监控通道");
+        assert!(!*z_fg1.borrow_and_update(), "旧前台应降为后台模式");
+        assert!(*z_fg2.borrow_and_update(), "新前台应升为前台模式");
+        assert!(z_backend.monitor_snapshot("tab-1").data.is_some(), "切走标签数据应继续保留");
+        assert!(z_backend.monitor_snapshot("tab-2").data.is_some(), "切入标签数据应瞬间可读");
+
+        // 4) 窗口最小化暂停: 停止通道但保留全部在线会话历史曲线与监控快照.
+        z_backend.set_ui_active(false);
+        assert!(z_backend.monitor_snapshot("tab-1").data.is_some());
+        assert!(z_backend.monitor_snapshot("tab-2").data.is_some());
+        assert_eq!(z_backend.monitor_snapshot("non-existent").phase, super::MonitorPhase::Empty);
+
+        let _ = std::fs::remove_dir_all(&z_dir);
+    }
+
+    #[test]
+    fn monitor_script_single_line_concat_is_balanced() {
+        let z_body_lines: Vec<&str> = MONITOR_SCRIPT
+            .lines()
+            .take_while(|c| *c != "HIPSSH_SCRIPT_END")
+            .collect();
+        assert!(!z_body_lines.is_empty());
+        for l_line in &z_body_lines {
+            let l_trim = l_line.trim();
+            assert!(!l_trim.starts_with('#'), "单行拼接脚本不得包含 # 注释行");
+            let l_valid_end = l_trim.ends_with(';')
+                || l_trim.ends_with("do")
+                || l_trim.ends_with("then")
+                || l_trim == "else"
+                || l_trim == "done";
+            assert!(l_valid_end, "单行拼接行尾缺少显式分隔符: {l_trim}");
+        }
+        let z_joined = z_body_lines.join(" ");
+        assert!(z_joined.contains("while IFS= read -r m; do"));
+        assert!(z_joined.contains("printf 'HIPSSH_READY\\n'"));
+        assert!(z_joined.contains("[ \"$m\" = Q ] && exit 0;"));
+        assert!(z_joined.contains("[ \"$m\" = F ]"));
     }
 }

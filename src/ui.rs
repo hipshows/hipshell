@@ -1,5 +1,8 @@
 use crate::{
-    backend::{Backend, TerminalColor, TerminalRunData, TerminalView, UserStateSnapshot, local_file_name, local_name_key},
+    backend::{
+        Backend, MonitorData, MonitorPhase, MonitorSnapshot, ProcessMetric, TerminalColor,
+        TerminalRunData, TerminalView, UserStateSnapshot, local_file_name, local_name_key,
+    },
     i18n::{self, is_en, localize_error as friendly_error, t},
     model::Actor,
 };
@@ -70,6 +73,18 @@ thread_local! {
     static FILE_SELECTION: RefCell<FileSelectionTracker> = RefCell::default();
     // 终态任务行缓存: 结合后端不可变 Arc<Value> 做 O(1) 指针命中复用, 避免 500ms 轮询重复格式化已完成任务.
     static TASK_CACHE: RefCell<TaskRowCache> = RefCell::default();
+    // 监控侧栏渲染去重缓存: 相同 (会话, 监控版本, 展开态) 跳过整栏刷新; 仅基础指标更新时按 processes_rev 跳过 128 行进程排序与格式化.
+    static MONITOR_RENDER_CACHE: RefCell<MonitorRenderCache> = RefCell::default();
+}
+
+#[derive(Default)]
+struct MonitorRenderCache {
+    session_id: String,
+    session_link: u64,
+    monitor_rev: u64,
+    has_data: bool,
+    expanded: bool,
+    proc_key: Option<(String, u64, u64, bool, i32)>,
 }
 
 pub(crate) fn rendered_history_base() -> Option<u64> {
@@ -302,8 +317,8 @@ pub fn run(
     crate::native_drop::apply_window_theme(z_ui.window(), !z_dark);
     z_ui.set_is_macos(cfg!(target_os = "macos"));
     restore_layout(&z_ui, &z_settings.layout);
-    // 桌面界面启动即开启监控 (无论侧栏是否展开, 保证折叠态竖条实时更新且展开立即可见历史曲线;
-    // 后台仍只采集当前活跃且带终端的标签, 窗口最小化时自动暂停并保留快照).
+    // 桌面界面启动即开启监控 (无论侧栏是否展开, 保证折叠态竖条实时更新且切标签瞬间可见连续网络曲线;
+    // 所有已连接带终端的标签均在后台保活轻量采集, 仅前台标签定期采进程, 窗口最小化时全员暂停并保留快照).
     {
         let _l_guard = c_runtime.enter();
         c_backend.set_monitor_enabled(true);
@@ -628,9 +643,9 @@ pub fn run(
             }
         }
     });
-    let z_snapshot = z_state.clone();
+    let z_nic_backend = c_backend.clone();
     let z_weak = z_ui.as_weak();
-    z_ui.on_monitor_selection_changed(move || {
+    z_ui.on_network_interface_changed(move || {
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
@@ -642,20 +657,35 @@ pub fn run(
             SharedString::default()
         };
         z_ui.set_network_interface_name(z_name);
-        let Ok(z_state) = z_snapshot.lock() else {
+        let z_active = z_ui.get_active_session();
+        let z_snap = z_nic_backend.monitor_snapshot(z_active.as_str());
+        if z_ui.get_monitor_expanded() {
+            apply_monitor_history(&z_ui, z_snap.data.as_deref());
+        }
+    });
+    let z_sort_backend = c_backend.clone();
+    let z_weak = z_ui.as_weak();
+    z_ui.on_process_sort_changed(move || {
+        let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
         let z_active = z_ui.get_active_session();
-        let z_session = z_state.as_ref().and_then(|c| {
-            json_array(&c.sessions)
-                .iter()
-                .find(|l| string(l, "session_id") == z_active.as_str())
-        });
-        apply_monitor_processes(&z_ui, z_session);
-        apply_monitor_history(&z_ui, z_session);
+        let z_snap = z_sort_backend.monitor_snapshot(z_active.as_str());
+        if z_ui.get_monitor_expanded() {
+            apply_monitor_processes(&z_ui, z_snap.data.as_deref());
+            let z_proc_key = (
+                z_active.to_string(),
+                z_snap.link,
+                z_snap.data.as_ref().map_or(0, |c| c.processes_rev),
+                z_snap.data.is_some(),
+                z_ui.get_process_sort(),
+            );
+            MONITOR_RENDER_CACHE.with_borrow_mut(|c| c.proc_key = Some(z_proc_key));
+        }
     });
-    // 侧栏收起时后台监控照常运行以驱动折叠栏 MiniBar, 仅跳过曲线/进程/MCP 详情渲染; 展开瞬间从快照立即补刷.
+    // 侧栏收起时后台监控照常运行以驱动折叠栏 MiniBar, 仅跳过曲线/进程/MCP 详情渲染; 展开瞬间从强类型缓存立即补刷.
     let z_snapshot = z_state.clone();
+    let z_toggle_backend = c_backend.clone();
     let z_weak = z_ui.as_weak();
     z_ui.on_monitor_toggled(move |c_expanded| {
         if !c_expanded {
@@ -664,20 +694,14 @@ pub fn run(
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
-        let Ok(z_state) = z_snapshot.lock() else {
-            return;
-        };
-        let Some(z_state) = z_state.as_ref() else {
-            return;
-        };
+        if let Ok(l_state) = z_snapshot.lock()
+            && let Some(l_snap) = l_state.as_ref()
+        {
+            apply_mcp_status(&z_ui, &l_snap.mcp_status);
+        }
         let z_active = z_ui.get_active_session();
-        let z_session = json_array(&z_state.sessions)
-            .iter()
-            .find(|c| string(c, "session_id") == z_active.as_str());
-        apply_mcp_status(&z_ui, &z_state.mcp_status);
-        apply_monitor_usage(&z_ui, z_session);
-        apply_monitor_history(&z_ui, z_session);
-        apply_monitor_processes(&z_ui, z_session);
+        let z_mon = z_toggle_backend.monitor_snapshot(z_active.as_str());
+        apply_monitor_view(&z_ui, z_active.as_str(), &z_mon, true);
     });
     let z_answers = Arc::new(Mutex::new(Vec::<String>::new()));
     // 语言切换: 立即更新全局语言并按缓存状态重建文案, 再顺序落盘.
@@ -685,12 +709,13 @@ pub fn run(
     let z_weak = z_ui.as_weak();
     let z_lang_state = z_state.clone();
     let z_lang_answers = z_answers.clone();
+    let z_lang_backend = c_backend.clone();
     z_ui.on_language_changed(move |c_index| {
         let z_next = if c_index == 1 { i18n::Lang::En } else { i18n::Lang::Zh };
         i18n::set(z_next);
         if let Some(z_ui) = z_weak.upgrade() {
             let l_state = z_lang_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            refresh_language_ui(&z_ui, l_state.as_ref(), &z_lang_answers);
+            refresh_language_ui(&z_ui, l_state.as_ref(), &z_lang_answers, &z_lang_backend);
         }
         let _ = z_lang_tx.send(z_next);
     });
@@ -724,7 +749,7 @@ pub fn run(
         if let Some(z_ui) = z_weak.upgrade() {
             let l_state = z_last_state.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(l_snap) = l_state.as_ref() {
-                apply_state_snapshot(&z_ui, l_snap, None, &z_group_answers);
+                apply_state_snapshot(&z_ui, l_snap, None, &z_group_answers, Some(&z_backend), false);
             }
         }
         dispatch(&z_runtime, &z_backend, z_weak.clone(), "set_tab_show_group", json!({"show":c_show}));
@@ -1172,21 +1197,27 @@ pub fn run(
                 // 缓存只用于立即显示, 切回后必须重新取一页; 仍保留滚动偏移, 不把历史浏览推到底部.
                 *z_view_sequence.lock().unwrap() = (String::new(), u64::MAX, -1);
                 *z_view_last_seen.lock().unwrap() = None;
-                // 从最近状态快照立即回填连接 ID、断开原因与监控元数据 (try_lock 避开 apply_state 重入死锁);
-                // 新建标签尚未进入快照时清空旧标签的监控曲线、进程与 MiniBar, 防止残留上一服务器数据.
+                // 从最近状态快照与后端强类型监控实时快照立即回填连接 ID、断开原因与完整监控曲线 (try_lock 避开 apply_state 重入死锁);
+                // 后台保活标签切入瞬间零等待直接展示历史曲线与资源用量, 新建标签则立即同步初始状态并清空上一标签残留.
+                let l_mon = z_backend.monitor_snapshot(&z_arg);
                 if let Ok(l_state) = z_view_snapshot.try_lock()
                     && let Some(l_snap) = l_state.as_ref()
                 {
                     let l_sessions = json_array(&l_snap.sessions);
                     if l_sessions.iter().any(|c| string(c, "session_id") == z_arg) {
-                        apply_active_session(&z_ui, l_sessions, json_array(&l_snap.connections), &z_arg, None);
+                        apply_active_session(
+                            &z_ui,
+                            l_sessions,
+                            json_array(&l_snap.connections),
+                            &z_arg,
+                            Some(&l_mon),
+                            true,
+                        );
                     } else {
-                        apply_monitor_usage(&z_ui, None);
-                        if z_ui.get_monitor_expanded() {
-                            apply_monitor_history(&z_ui, None);
-                            apply_monitor_processes(&z_ui, None);
-                        }
+                        apply_monitor_view(&z_ui, &z_arg, &l_mon, true);
                     }
+                } else {
+                    apply_monitor_view(&z_ui, &z_arg, &l_mon, true);
                 }
                 z_ui.invoke_terminal_refresh();
             }
@@ -1774,6 +1805,7 @@ pub fn run(
     let z_ui_active = Arc::new(AtomicBool::new(true));
     let z_poll_clock = Rc::new(Cell::new(Instant::now() - Duration::from_secs(1)));
     let z_last_state_rev = Arc::new(AtomicU64::new(u64::MAX));
+    let z_last_monitor_rev = Arc::new(AtomicU64::new(u64::MAX));
     let z_last_task_rev: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let z_last_mcp_refresh_ms = Arc::new(AtomicU64::new(0));
     let z_resize_timer = Rc::new(slint::Timer::default());
@@ -1790,6 +1822,7 @@ pub fn run(
     let z_active_flag = z_ui_active.clone();
     let z_active_poll_clock = z_poll_clock.clone();
     let z_active_state_rev = z_last_state_rev.clone();
+    let z_active_monitor_rev = z_last_monitor_rev.clone();
     let z_active_last_seen = z_last_seen.clone();
     let z_active_resize_timer = z_resize_timer.clone();
     let z_active_backend = c_backend.clone();
@@ -1814,6 +1847,13 @@ pub fn run(
         let Some(z_ui) = z_weak.upgrade() else {
             return;
         };
+        // 无锁单原子检查活跃标签监控修订号: 仅当前前台标签有新采样或阶段切换时微秒级强类型直刷侧栏; 后台标签采样零触发、零快照重建.
+        let z_mon_global_rev = c_backend.active_monitor_revision();
+        if z_last_monitor_rev.swap(z_mon_global_rev, Ordering::AcqRel) != z_mon_global_rev {
+            let l_active = z_ui.get_active_session();
+            let l_mon = c_backend.monitor_snapshot(l_active.as_str());
+            apply_monitor_view(&z_ui, l_active.as_str(), &l_mon, false);
+        }
         if z_poll_clock.get().elapsed() >= Duration::from_millis(500) && !z_state_busy.swap(true, Ordering::AcqRel) {
             z_poll_clock.set(Instant::now());
             let l_state_rev = c_backend.state_revision();
@@ -2179,6 +2219,7 @@ pub fn run(
             z_active_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || l_tick(false));
             z_active_poll_clock.set(Instant::now() - Duration::from_secs(1));
             z_active_state_rev.store(u64::MAX, Ordering::Release);
+            z_active_monitor_rev.store(u64::MAX, Ordering::Release);
             *z_active_last_seen.lock().unwrap() = None;
             z_active_tick(true);
         } else {
@@ -2575,7 +2616,7 @@ fn apply_polled_state(
             }
         }
     }
-    apply_state_snapshot(c_ui, &z_snap, z_prev.as_ref(), c_answers);
+    apply_state_snapshot(c_ui, &z_snap, z_prev.as_ref(), c_answers, Some(c_backend), false);
     let z_active = c_ui.get_active_session().to_string();
     let z_active_session = z_sessions
         .iter()
@@ -3755,11 +3796,13 @@ fn complete(
                                     z_ui.set_remote_ready(false);
                                     z_ui.set_remote_listed_session(SharedString::default());
                                     SYNC_CWD_SESSIONS.with_borrow_mut(|c| { c.insert(z_id.to_owned()); });
-                                    apply_monitor_usage(&z_ui, None);
-                                    if z_ui.get_monitor_expanded() {
-                                        apply_monitor_history(&z_ui, None);
-                                        apply_monitor_processes(&z_ui, None);
-                                    }
+                                    let l_connecting = MonitorSnapshot {
+                                        link: 0,
+                                        rev: 0,
+                                        phase: MonitorPhase::Connecting,
+                                        data: None,
+                                    };
+                                    apply_monitor_view(&z_ui, z_id, &l_connecting, false);
                                 }
                                 z_ui.set_managing(false);
                                 // 复用空白标签时 show_session 不会重新激活, 且激活时仍按空标签禁用输入; 状态更新后再交还焦点.
@@ -4272,12 +4315,22 @@ fn open_delete_confirm(c_ui: &AppWindow, c_action: &str, c_target: &str) {
 }
 
 // 切换语言后立即重建 Rust 侧已写入界面的状态文本与列表数据.
-fn refresh_language_ui(c_ui: &AppWindow, c_state: Option<&UserStateSnapshot>, c_answers: &Arc<Mutex<Vec<String>>>) {
+fn refresh_language_ui(
+    c_ui: &AppWindow,
+    c_state: Option<&UserStateSnapshot>,
+    c_answers: &Arc<Mutex<Vec<String>>>,
+    c_backend: &Backend,
+) {
     if let Some(l_snap) = c_state {
-        apply_state_snapshot(c_ui, l_snap, None, c_answers);
+        apply_state_snapshot(c_ui, l_snap, None, c_answers, Some(c_backend), true);
         apply_mcp_status(c_ui, &l_snap.mcp_status);
-    } else if c_ui.get_editing() {
-        refresh_edit_proxy_choices(c_ui);
+    } else {
+        let l_active = c_ui.get_active_session();
+        let l_mon = c_backend.monitor_snapshot(l_active.as_str());
+        apply_monitor_view(c_ui, l_active.as_str(), &l_mon, true);
+        if c_ui.get_editing() {
+            refresh_edit_proxy_choices(c_ui);
+        }
     }
     let z_status = c_ui.get_status();
     if matches!(z_status.as_str(), "就绪" | "Ready") {
@@ -4624,19 +4677,21 @@ fn apply_state_snapshot(
     c_state: &UserStateSnapshot,
     c_prev: Option<&UserStateSnapshot>,
     c_answers: &Arc<Mutex<Vec<String>>>,
+    c_backend: Option<&Backend>,
+    c_force_monitor: bool,
 ) {
     let z_today = local_today();
     let z_day_changed = !c_state.tasks.is_empty() && LAST_LOCAL_DAY.get() != z_today;
     let z_sections = diff_snapshot_sections(c_prev, c_state, z_day_changed);
-    let z_prev_sessions = c_prev.map(|c| json_array(&c.sessions));
     apply_state_slice(
         c_ui,
         StateSlice::from_snapshot(c_state),
-        z_prev_sessions,
         z_sections,
         z_today,
         c_state.connections_rev,
         c_answers,
+        c_backend,
+        c_force_monitor,
     );
 }
 
@@ -4651,15 +4706,15 @@ fn apply_state(
     let z_tasks = array(c_state, "tasks");
     let z_day_changed = !z_tasks.is_empty() && LAST_LOCAL_DAY.get() != z_today;
     let z_sections = diff_state_sections(c_prev, c_state, z_day_changed);
-    let z_prev_sessions = c_prev.filter(|c| !c.is_null()).map(|c| array(c, "sessions"));
     apply_state_slice(
         c_ui,
         StateSlice::from_value(c_state),
-        z_prev_sessions,
         z_sections,
         z_today,
         0,
         c_answers,
+        None,
+        false,
     );
 }
 
@@ -4820,11 +4875,12 @@ fn build_task_row(
 fn apply_state_slice(
     c_ui: &AppWindow,
     c_state: StateSlice<'_>,
-    c_prev_sessions: Option<&[Value]>,
     c_sections: StateSections,
     c_today: (i32, u32, u32),
     c_connections_rev: u64,
     c_answers: &Arc<Mutex<Vec<String>>>,
+    c_backend: Option<&Backend>,
+    c_force_monitor: bool,
 ) {
     if matches!(c_ui.get_status().as_str(), "正在加载连接..." | "Loading hosts...") {
         notify(c_ui, NOTE_INFO, t("就绪", "Ready"));
@@ -4972,12 +5028,16 @@ fn apply_state_slice(
             c_ui.invoke_action("show_session".into(), z_id.into());
         }
         let z_active = c_ui.get_active_session();
-        let z_prev_active = if z_active_changed {
-            None
-        } else {
-            c_prev_sessions.and_then(|c| c.iter().find(|l| string(l, "session_id") == z_active.as_str()))
-        };
-        apply_active_session(c_ui, c_state.sessions, c_state.connections, z_active.as_str(), z_prev_active);
+        let z_mon_snap = c_backend.map(|c| c.monitor_snapshot(z_active.as_str()));
+        // 若 z_active_changed 已在上方同步触发 show_session, MONITOR_RENDER_CACHE 自动命中跳过同帧重复绘制.
+        apply_active_session(
+            c_ui,
+            c_state.sessions,
+            c_state.connections,
+            z_active.as_str(),
+            z_mon_snap.as_ref(),
+            c_force_monitor,
+        );
     } else {
         refresh_reconnect_countdown(c_ui, c_state.sessions);
     }
@@ -5140,7 +5200,8 @@ fn apply_active_session(
     c_sessions: &[Value],
     c_connections: &[Value],
     c_active: &str,
-    c_prev_session: Option<&Value>,
+    c_monitor: Option<&MonitorSnapshot>,
+    c_force_monitor: bool,
 ) {
     let z_session = c_sessions
         .iter()
@@ -5200,20 +5261,16 @@ fn apply_active_session(
         .unwrap_or_default();
     c_ui.set_monitor_server_name(z_session.filter(|c| !boolean(c, "empty")).map(server_label).unwrap_or_default().into());
     c_ui.set_monitor_server_host(z_host.into());
-    c_ui.set_monitor_text(
-        z_session
-            .map(monitor_text)
-            .unwrap_or_else(|| t("尚未连接", "Not connected").into())
-            .into(),
-    );
-    // 活跃标签监控快照未变化时跳过曲线 SVG 构造、进程排序与用量重算.
-    let z_monitor_changed = c_prev_session.is_none_or(|c| c.get("monitor") != z_session.and_then(|s| s.get("monitor")));
-    if z_monitor_changed {
-        if c_ui.get_monitor_expanded() {
-            apply_monitor_history(c_ui, z_session);
-            apply_monitor_processes(c_ui, z_session);
-        }
-        apply_monitor_usage(c_ui, z_session);
+    if let Some(l_mon) = c_monitor {
+        apply_monitor_view(c_ui, c_active, l_mon, c_force_monitor);
+    } else {
+        let l_fallback = MonitorSnapshot {
+            link: z_session.map(|c| number(c, "link") as u64).unwrap_or(0),
+            rev: 0,
+            phase: monitor_phase_from_json(z_session),
+            data: None,
+        };
+        apply_monitor_view(c_ui, c_active, &l_fallback, c_force_monitor);
     }
 }
 
@@ -6072,16 +6129,77 @@ fn session_error(c_status: &str) -> String {
     }
 }
 
-fn apply_monitor_usage(c_ui: &AppWindow, c_session: Option<&Value>) {
-    let z_monitor = c_session
-        .and_then(|c| c.get("monitor"))
-        .unwrap_or(&Value::Null);
-    let z_total = number(z_monitor, "memory_total_bytes");
-    let z_used = number(z_monitor, "memory_used_bytes");
-    let z_swap_total = number(z_monitor, "swap_total_bytes");
-    let z_swap_used = number(z_monitor, "swap_used_bytes");
-    let z_cache = number(z_monitor, "memory_cache_bytes");
-    let z_cpu = number(z_monitor, "cpu_percent").clamp(0.0, 100.0);
+// 统一刷新侧栏监控视图: 始终按实时 MonitorPhase 同步固定标题行状态文本, 并按 (会话, 连接代次, 监控版本, 展开态) 与 processes_rev 跳过无变化重算.
+fn apply_monitor_view(
+    c_ui: &AppWindow,
+    c_session_id: &str,
+    c_snap: &MonitorSnapshot,
+    c_force: bool,
+) {
+    let z_monitor = c_snap.data.as_deref();
+    let (z_text, z_is_error, z_tooltip) = monitor_status(c_snap.phase, z_monitor);
+    if c_ui.get_monitor_text().as_str() != z_text {
+        c_ui.set_monitor_text(z_text.into());
+    }
+    if c_ui.get_monitor_error() != z_is_error {
+        c_ui.set_monitor_error(z_is_error);
+    }
+    if c_ui.get_monitor_tooltip().as_str() != z_tooltip {
+        c_ui.set_monitor_tooltip(z_tooltip.into());
+    }
+    let z_expanded = c_ui.get_monitor_expanded();
+    let z_has_data = z_monitor.is_some();
+    let z_skip_all = !c_force
+        && MONITOR_RENDER_CACHE.with_borrow(|c| {
+            c.session_id == c_session_id
+                && c.session_link == c_snap.link
+                && c.monitor_rev == c_snap.rev
+                && c.has_data == z_has_data
+                && c.expanded == z_expanded
+        });
+    if z_skip_all {
+        return;
+    }
+    apply_monitor_usage(c_ui, z_monitor);
+    let mut z_next_proc_key = None;
+    if z_expanded {
+        apply_monitor_history(c_ui, z_monitor);
+        let z_proc_key = (
+            c_session_id.to_owned(),
+            c_snap.link,
+            z_monitor.map_or(0, |c| c.processes_rev),
+            z_has_data,
+            c_ui.get_process_sort(),
+        );
+        let z_need_procs = c_force
+            || MONITOR_RENDER_CACHE.with_borrow(|c| c.proc_key.as_ref() != Some(&z_proc_key));
+        if z_need_procs {
+            apply_monitor_processes(c_ui, z_monitor);
+        }
+        z_next_proc_key = Some(z_proc_key);
+    }
+    MONITOR_RENDER_CACHE.with_borrow_mut(|c| {
+        c.session_id.clear();
+        c.session_id.push_str(c_session_id);
+        c.session_link = c_snap.link;
+        c.monitor_rev = c_snap.rev;
+        c.has_data = z_has_data;
+        c.expanded = z_expanded;
+        if let Some(l_key) = z_next_proc_key {
+            c.proc_key = Some(l_key);
+        } else if c_force {
+            c.proc_key = None;
+        }
+    });
+}
+
+fn apply_monitor_usage(c_ui: &AppWindow, c_monitor: Option<&MonitorData>) {
+    let z_total = c_monitor.map_or(0.0, |c| c.memory_total_bytes as f64);
+    let z_used = c_monitor.map_or(0.0, |c| c.memory_used_bytes as f64);
+    let z_swap_total = c_monitor.map_or(0.0, |c| c.swap_total_bytes as f64);
+    let z_swap_used = c_monitor.map_or(0.0, |c| c.swap_used_bytes as f64);
+    let z_cache = c_monitor.map_or(0.0, |c| c.memory_cache_bytes as f64);
+    let z_cpu = c_monitor.map_or(0.0, |c| c.cpu_percent).clamp(0.0, 100.0);
     c_ui.set_cpu_ratio((z_cpu / 100.0) as f32);
     c_ui.set_memory_ratio((z_used / z_total.max(1.0)).clamp(0.0, 1.0) as f32);
     c_ui.set_swap_ratio((z_swap_used / z_swap_total.max(1.0)).clamp(0.0, 1.0) as f32);
@@ -6758,17 +6876,15 @@ fn terminal_mouse_payload(c_code: i32, c_row: i32, c_col: i32, c_release: bool, 
     ])
 }
 
-fn apply_monitor_history(c_ui: &AppWindow, c_session: Option<&Value>) {
-    let z_monitor = c_session
-        .and_then(|c| c.get("monitor"))
-        .unwrap_or(&Value::Null);
-    let z_interfaces = array(z_monitor, "interfaces");
+fn apply_monitor_history(c_ui: &AppWindow, c_monitor: Option<&MonitorData>) {
+    let z_interfaces = c_monitor.map_or(&[][..], |c| c.interfaces.as_slice());
     let z_selected = c_ui.get_network_interface_name();
     let z_index = z_interfaces
         .iter()
-        .position(|c| string(c, "name") == z_selected.as_str());
-    let mut z_names = vec![SharedString::from(t("全部网卡", "All Interfaces"))];
-    z_names.extend(z_interfaces.iter().map(|c| string(c, "name").into()));
+        .position(|c| c.name == z_selected.as_str());
+    let mut z_names = Vec::with_capacity(z_interfaces.len() + 1);
+    z_names.push(SharedString::from(t("全部网卡", "All Interfaces")));
+    z_names.extend(z_interfaces.iter().map(|c| SharedString::from(c.name.as_str())));
     // 复用原模型逐行比较, 数据未变时不标脏, 避免软件渲染整窗重画.
     c_ui.set_network_interfaces(update_rows(c_ui.get_network_interfaces(), z_names));
     c_ui.set_network_interface_index(z_index.map(|c| c as i32 + 1).unwrap_or(0));
@@ -6776,12 +6892,18 @@ fn apply_monitor_history(c_ui: &AppWindow, c_session: Option<&Value>) {
     if !z_interfaces.is_empty() && z_index.is_none() && !z_selected.is_empty() {
         c_ui.set_network_interface_name("".into());
     }
-    let z_source = z_index.map(|c| &z_interfaces[c]).unwrap_or(z_monitor);
-    let z_history = z_source.get("history").unwrap_or(&Value::Null);
-    let z_sampled = number(z_monitor, "memory_total_bytes") > 0.0;
+    let z_sampled = c_monitor.is_some_and(|c| c.memory_total_bytes > 0);
+    let (z_rx_rate, z_tx_rate, z_history) = match (c_monitor, z_index) {
+        (Some(_), Some(i)) => {
+            let l_iface = &z_interfaces[i];
+            (l_iface.rx_bytes_per_sec, l_iface.tx_bytes_per_sec, Some(&l_iface.history))
+        }
+        (Some(l_mon), None) => (l_mon.rx_bytes_per_sec, l_mon.tx_bytes_per_sec, Some(&l_mon.history)),
+        (None, _) => (0, 0, None),
+    };
     c_ui.set_network_download_rate(
         if z_sampled {
-            format!("{}/s", format_bytes(number(z_source, "rx_bytes_per_sec")))
+            format!("{}/s", format_bytes(z_rx_rate as f64))
         } else {
             "—".into()
         }
@@ -6789,104 +6911,173 @@ fn apply_monitor_history(c_ui: &AppWindow, c_session: Option<&Value>) {
     );
     c_ui.set_network_upload_rate(
         if z_sampled {
-            format!("{}/s", format_bytes(number(z_source, "tx_bytes_per_sec")))
+            format!("{}/s", format_bytes(z_tx_rate as f64))
         } else {
             "—".into()
         }
         .into(),
     );
-    let z_rx = array(z_history, "rx_bytes_per_sec");
-    let z_tx = array(z_history, "tx_bytes_per_sec");
-    let z_len = z_rx.len().min(z_tx.len()).min(120);
-    let z_rx = z_rx[z_rx.len() - z_len..].iter().map(|c| c.as_f64().unwrap_or(0.0)).collect::<Vec<_>>();
-    let z_tx = z_tx[z_tx.len() - z_len..].iter().map(|c| c.as_f64().unwrap_or(0.0)).collect::<Vec<_>>();
-    // 上下行共用同一峰值缩放, 两条曲线可直接比较高低.
-    let z_peak = z_rx.iter().chain(&z_tx).copied().fold(1024.0, f64::max);
-    let (z_rx_line, z_rx_area) = network_paths(&z_rx, z_peak);
-    let (z_tx_line, z_tx_area) = network_paths(&z_tx, z_peak);
+    let (z_rx_line, z_rx_area, z_tx_line, z_tx_area) = if let Some(l_hist) = z_history
+        && !l_hist.rx_bytes_per_sec.is_empty()
+        && !l_hist.tx_bytes_per_sec.is_empty()
+    {
+        let l_len = l_hist.rx_bytes_per_sec.len().min(l_hist.tx_bytes_per_sec.len()).min(120);
+        let l_rx_start = l_hist.rx_bytes_per_sec.len() - l_len;
+        let l_tx_start = l_hist.tx_bytes_per_sec.len() - l_len;
+        // 上下行共用同一峰值缩放, 两条曲线可直接比较高低; 直接遍历队列, 零中间 Vec 分配.
+        let mut l_peak = 1024.0f64;
+        for l_i in 0..l_len {
+            l_peak = l_peak
+                .max(l_hist.rx_bytes_per_sec[l_rx_start + l_i] as f64)
+                .max(l_hist.tx_bytes_per_sec[l_tx_start + l_i] as f64);
+        }
+        let (l_rxl, l_rxa) = network_paths(&l_hist.rx_bytes_per_sec, l_len, l_peak);
+        let (l_txl, l_txa) = network_paths(&l_hist.tx_bytes_per_sec, l_len, l_peak);
+        (l_rxl, l_rxa, l_txl, l_txa)
+    } else {
+        let l_base = String::from(NETWORK_EMPTY_LINE);
+        (l_base.clone(), String::new(), l_base, String::new())
+    };
     c_ui.set_network_rx_line(z_rx_line.into());
     c_ui.set_network_rx_area(z_rx_area.into());
     c_ui.set_network_tx_line(z_tx_line.into());
     c_ui.set_network_tx_area(z_tx_area.into());
 }
 
-// 采样两两合并为 60 个点; 时间轴固定占满图框, 新采样从右侧进入, 未采样部分保持基线.
-fn network_paths(c_values: &[f64], c_peak: f64) -> (String, String) {
-    let z_normalized = c_values
-        .chunks(2)
-        .map(|c| (c.iter().copied().fold(0.0, f64::max) / c_peak).clamp(0.0, 1.0))
-        .collect::<Vec<_>>();
-    let mut z_line = String::with_capacity(1024);
+const NETWORK_EMPTY_LINE: &str = "M 0 100.00 L 59 100.00";
+
+// 采样两两合并为 60 个点 (栈数组零堆分配, 预留 768 B 避免 60 段写入中途扩容); 时间轴固定占满图框, 新采样从右侧进入.
+fn network_paths(c_values: &std::collections::VecDeque<u64>, c_len: usize, c_peak: f64) -> (String, String) {
+    let z_len = c_len.min(c_values.len()).min(120);
+    if z_len == 0 {
+        return (NETWORK_EMPTY_LINE.into(), String::new());
+    }
+    let z_start = c_values.len() - z_len;
+    let mut z_normalized = [0.0f64; 60];
+    let mut z_count = 0usize;
+    let mut z_i = 0usize;
+    while z_i < z_len {
+        let l_v0 = c_values[z_start + z_i] as f64;
+        let l_v = if z_i + 1 < z_len {
+            l_v0.max(c_values[z_start + z_i + 1] as f64)
+        } else {
+            l_v0
+        };
+        z_normalized[z_count] = (l_v / c_peak).clamp(0.0, 1.0);
+        z_count += 1;
+        z_i += 2;
+    }
+    let mut z_line = String::with_capacity(768);
+    let z_pad = 60 - z_count;
     for z_x in 0usize..60 {
-        let z_value = z_x
-            .checked_sub(60 - z_normalized.len())
-            .and_then(|i| z_normalized.get(i))
-            .copied()
-            .unwrap_or(0.0);
+        let z_value = if z_x >= z_pad { z_normalized[z_x - z_pad] } else { 0.0 };
         let _ = write!(z_line, "{} {z_x} {:.2} ", if z_x == 0 { 'M' } else { 'L' }, 100.0 - z_value * 96.0);
     }
-    let z_area = if z_normalized.is_empty() { String::new() } else { format!("{z_line}L 59 100 L 0 100 Z") };
+    let z_area = format!("{z_line}L 59 100 L 0 100 Z");
     (z_line, z_area)
 }
 
-fn apply_monitor_processes(c_ui: &AppWindow, c_session: Option<&Value>) {
-    let z_monitor = c_session
-        .and_then(|c| c.get("monitor"))
-        .unwrap_or(&Value::Null);
-    c_ui.set_processes_truncated(boolean(z_monitor, "processes_truncated"));
-    let mut z_processes = array(z_monitor, "processes").iter().collect::<Vec<_>>();
-    let (z_key, z_secondary) = if c_ui.get_process_sort() == 1 {
-        ("memory_bytes", "cpu_percent")
+fn apply_monitor_processes(c_ui: &AppWindow, c_monitor: Option<&MonitorData>) {
+    let z_procs: &[ProcessMetric] = c_monitor.map_or(&[][..], |c| c.processes.as_slice());
+    if z_procs.is_empty() {
+        c_ui.set_processes(update_rows(c_ui.get_processes(), Vec::new()));
+        return;
+    }
+    let z_by_mem = c_ui.get_process_sort() == 1;
+    let mut z_order: Vec<usize> = (0..z_procs.len()).collect();
+    if z_by_mem {
+        z_order.sort_by(|&a, &b| {
+            let (l_a, l_b) = (&z_procs[a], &z_procs[b]);
+            l_b.memory_bytes
+                .cmp(&l_a.memory_bytes)
+                .then_with(|| l_b.cpu_percent.total_cmp(&l_a.cpu_percent))
+                .then_with(|| l_a.pid.cmp(&l_b.pid))
+        });
     } else {
-        ("cpu_percent", "memory_bytes")
-    };
-    z_processes.sort_by(|a, b| {
-        number(b, z_key)
-            .total_cmp(&number(a, z_key))
-            .then_with(|| number(b, z_secondary).total_cmp(&number(a, z_secondary)))
-            .then_with(|| number(a, "pid").total_cmp(&number(b, "pid")))
-    });
+        z_order.sort_by(|&a, &b| {
+            let (l_a, l_b) = (&z_procs[a], &z_procs[b]);
+            l_b.cpu_percent
+                .total_cmp(&l_a.cpu_percent)
+                .then_with(|| l_b.memory_bytes.cmp(&l_a.memory_bytes))
+                .then_with(|| l_a.pid.cmp(&l_b.pid))
+        });
+    }
     c_ui.set_processes(update_rows(
         c_ui.get_processes(),
-        z_processes
+        z_order
             .into_iter()
             .take(128)
-            .map(|c| ProcessRow {
-                pid: number(c, "pid").clamp(0.0, i32::MAX as f64) as i32,
-                name: string(c, "name").into(),
-                // 按整机占比后, 多核机器上普通进程的数值很小, 10% 以下多保留一位小数.
-                cpu_text: { let l_cpu = number(c, "cpu_percent"); if l_cpu < 10.0 { format!("{l_cpu:.2}%") } else { format!("{l_cpu:.1}%") } }.into(),
-                memory_text: format_bytes(number(c, "memory_bytes")).into(),
+            .map(|i| {
+                let c = &z_procs[i];
+                ProcessRow {
+                    pid: c.pid.min(i32::MAX as u32) as i32,
+                    name: c.name.as_str().into(),
+                    // 按整机占比后, 多核机器上普通进程的数值很小, 10% 以下多保留一位小数.
+                    cpu_text: {
+                        if c.cpu_percent < 10.0 {
+                            format!("{:.2}%", c.cpu_percent)
+                        } else {
+                            format!("{:.1}%", c.cpu_percent)
+                        }
+                    }
+                    .into(),
+                    memory_text: format_bytes(c.memory_bytes as f64).into(),
+                }
             })
             .collect::<Vec<_>>(),
     ));
 }
 
-fn monitor_text(c_session: &Value) -> String {
-    if boolean(c_session, "empty") {
-        return t("尚未连接", "Not connected").into();
-    }
-    let z_status = string(c_session, "status");
-    if z_status != "connected" {
-        return if matches!(
-            z_status,
-            "connecting" | "reconnecting" | "host_key_confirmation" | "auth_required" | "authenticating"
-        ) {
-            t("正在连接…", "Connecting…").into()
-        } else {
-            t("连接已断开", "Disconnected").into()
-        };
-    }
-    if !boolean(c_session, "shell") {
-        return t("仅文件模式, 未开启监控", "Files-only mode; monitor inactive").into();
-    }
-    let Some(z_monitor) = c_session.get("monitor").filter(|c_item| c_item.is_object()) else {
-        return t("等待监控数据", "Waiting for monitor data").into();
+fn monitor_phase_from_json(c_session: Option<&Value>) -> MonitorPhase {
+    let Some(z_session) = c_session else {
+        return MonitorPhase::Empty;
     };
-    if !string(z_monitor, "error").is_empty() {
-        return format!("{}\n{}", t("监控暂不可用", "Monitor unavailable"), friendly_error(string(z_monitor, "error")));
+    if boolean(z_session, "empty") {
+        return MonitorPhase::Empty;
     }
-    String::new()
+    let z_status = string(z_session, "status");
+    if z_status == "connected" {
+        if boolean(z_session, "shell") {
+            MonitorPhase::ConnectedShell
+        } else {
+            MonitorPhase::ConnectedFilesOnly
+        }
+    } else if matches!(
+        z_status,
+        "connecting" | "reconnecting" | "host_key_confirmation" | "auth_required" | "authenticating"
+    ) {
+        MonitorPhase::Connecting
+    } else {
+        MonitorPhase::Disconnected
+    }
+}
+
+// 返回 (固定标题行单行状态, 是否错误高亮, 悬停完整详情): 单行不换行避免撑高侧栏, 较长或报错文案供悬停气泡完整查看.
+fn monitor_status(c_phase: MonitorPhase, c_monitor: Option<&MonitorData>) -> (String, bool, String) {
+    match c_phase {
+        MonitorPhase::Empty => (t("尚未连接", "Not connected").into(), false, String::new()),
+        MonitorPhase::Connecting => (t("正在连接…", "Connecting…").into(), false, String::new()),
+        MonitorPhase::Disconnected => (t("连接已断开", "Disconnected").into(), false, String::new()),
+        MonitorPhase::ConnectedFilesOnly => {
+            let l_text = t("仅文件模式, 未开启监控", "Files-only mode; monitor inactive");
+            (l_text.into(), false, l_text.into())
+        }
+        MonitorPhase::ConnectedShell => {
+            let Some(z_monitor) = c_monitor else {
+                return (t("等待监控数据", "Waiting for monitor data").into(), false, String::new());
+            };
+            if let Some(l_err) = z_monitor.error.as_deref().filter(|c| !c.is_empty()) {
+                let l_title = t("监控暂不可用", "Monitor unavailable");
+                let l_reason = friendly_error(l_err);
+                return (
+                    format!("{l_title} · {l_reason}"),
+                    true,
+                    format!("{l_title}\n{l_reason}"),
+                );
+            }
+            (String::new(), false, String::new())
+        }
+    }
 }
 // 任务详情: 先说明执行了什么 (命令或传输路径、服务器、来源、状态与用时), 再给出结果输出.
 fn task_output(c_ui: &AppWindow, c_task: &Value) -> String {
@@ -9109,7 +9300,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn monitor_history_preserves_selected_nic_on_empty_snapshot_and_sets_truncated() {
+    fn monitor_history_preserves_selected_nic_on_empty_snapshot() {
+        use crate::backend::{InterfaceMetric, RateHistory};
         let (z_ui, _z_win) = init_test_window(1200, 760);
         z_ui.set_network_interface_name("eth0".into());
         // 断连或首帧空白快照不得抹掉已选网卡名.
@@ -9118,66 +9310,97 @@ pub(crate) mod tests {
         assert_eq!(z_ui.get_network_interface_index(), 0);
 
         // 重连恢复后返回包含 eth0 的列表, 自动恢复选中下标.
-        let z_with_eth0 = json!({
-            "monitor": {
-                "memory_total_bytes": 1024,
-                "interfaces": [
-                    {"name": "eth0", "rx_bytes_per_sec": 100.0, "tx_bytes_per_sec": 50.0, "history": {"rx_bytes_per_sec": [], "tx_bytes_per_sec": []}}
-                ],
-                "processes": [],
-                "processes_truncated": true
-            }
-        });
+        let z_with_eth0 = MonitorData {
+            cpu_percent: 12.0,
+            memory_used_bytes: 512,
+            memory_total_bytes: 1024,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            memory_cache_bytes: 128,
+            rx_bytes_per_sec: 100,
+            tx_bytes_per_sec: 50,
+            processes: Arc::new(Vec::new()),
+            processes_rev: 1,
+            processes_truncated: true,
+            interfaces: vec![InterfaceMetric {
+                name: "eth0".into(),
+                rx_bytes: 100,
+                tx_bytes: 50,
+                rx_bytes_per_sec: 100,
+                tx_bytes_per_sec: 50,
+                history: RateHistory::default(),
+            }],
+            interfaces_truncated: false,
+            error: None,
+            history: RateHistory::default(),
+        };
         apply_monitor_history(&z_ui, Some(&z_with_eth0));
         assert_eq!(z_ui.get_network_interface_name().as_str(), "eth0");
         assert_eq!(z_ui.get_network_interface_index(), 1);
-        apply_monitor_processes(&z_ui, Some(&z_with_eth0));
-        assert!(z_ui.get_processes_truncated());
 
         // 远端返回非空网卡列表但 eth0 已移除时, 回退至全部网卡并清空名称.
-        let z_without_eth0 = json!({
-            "monitor": {
-                "memory_total_bytes": 1024,
-                "interfaces": [
-                    {"name": "ens3", "rx_bytes_per_sec": 10.0, "tx_bytes_per_sec": 10.0, "history": {"rx_bytes_per_sec": [], "tx_bytes_per_sec": []}}
-                ],
-                "processes": [],
-                "processes_truncated": false
-            }
-        });
+        let z_without_eth0 = MonitorData {
+            interfaces: vec![InterfaceMetric {
+                name: "ens3".into(),
+                rx_bytes: 10,
+                tx_bytes: 10,
+                rx_bytes_per_sec: 10,
+                tx_bytes_per_sec: 10,
+                history: RateHistory::default(),
+            }],
+            processes_truncated: false,
+            ..z_with_eth0
+        };
         apply_monitor_history(&z_ui, Some(&z_without_eth0));
         assert_eq!(z_ui.get_network_interface_name().as_str(), "");
         assert_eq!(z_ui.get_network_interface_index(), 0);
-        apply_monitor_processes(&z_ui, Some(&z_without_eth0));
-        assert!(!z_ui.get_processes_truncated());
     }
 
     #[test]
     fn monitor_text_distinguishes_session_states() {
-        assert_eq!(monitor_text(&json!({"empty": true, "status": "empty"})), t("尚未连接", "Not connected"));
-        assert_eq!(monitor_text(&json!({"empty": false, "status": "connecting", "shell": true})), t("正在连接…", "Connecting…"));
-        assert_eq!(monitor_text(&json!({"empty": false, "status": "reconnecting", "shell": true})), t("正在连接…", "Connecting…"));
-        assert_eq!(monitor_text(&json!({"empty": false, "status": "disconnected", "shell": true})), t("连接已断开", "Disconnected"));
-        assert_eq!(monitor_text(&json!({"empty": false, "status": "error: timeout", "shell": true})), t("连接已断开", "Disconnected"));
+        use crate::backend::RateHistory;
+        assert_eq!(monitor_status(monitor_phase_from_json(Some(&json!({"empty": true, "status": "empty"}))), None).0, t("尚未连接", "Not connected"));
+        assert_eq!(monitor_status(monitor_phase_from_json(Some(&json!({"empty": false, "status": "connecting", "shell": true}))), None).0, t("正在连接…", "Connecting…"));
+        assert_eq!(monitor_status(monitor_phase_from_json(Some(&json!({"empty": false, "status": "reconnecting", "shell": true}))), None).0, t("正在连接…", "Connecting…"));
+        assert_eq!(monitor_status(monitor_phase_from_json(Some(&json!({"empty": false, "status": "disconnected", "shell": true}))), None).0, t("连接已断开", "Disconnected"));
+        assert_eq!(monitor_status(monitor_phase_from_json(Some(&json!({"empty": false, "status": "error: timeout", "shell": true}))), None).0, t("连接已断开", "Disconnected"));
         assert_eq!(
-            monitor_text(&json!({"empty": false, "status": "connected", "shell": false})),
+            monitor_status(monitor_phase_from_json(Some(&json!({"empty": false, "status": "connected", "shell": false}))), None).0,
             t("仅文件模式, 未开启监控", "Files-only mode; monitor inactive")
         );
         assert_eq!(
-            monitor_text(&json!({"empty": false, "status": "connected", "shell": true})),
+            monitor_status(MonitorPhase::ConnectedShell, None).0,
             t("等待监控数据", "Waiting for monitor data")
         );
-        assert_eq!(
-            monitor_text(&json!({"empty": false, "status": "connected", "shell": true, "monitor": {}})),
-            ""
-        );
-        let z_err = monitor_text(&json!({
-            "empty": false,
-            "status": "connected",
-            "shell": true,
-            "monitor": {"error": "远端 /proc/stat 不可用"}
-        }));
-        assert!(z_err.contains(t("监控暂不可用", "Monitor unavailable")));
+        let z_ok = MonitorData {
+            cpu_percent: 5.0,
+            memory_used_bytes: 100,
+            memory_total_bytes: 1000,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            memory_cache_bytes: 50,
+            rx_bytes_per_sec: 10,
+            tx_bytes_per_sec: 20,
+            processes: Arc::new(Vec::new()),
+            processes_rev: 0,
+            processes_truncated: false,
+            interfaces: Vec::new(),
+            interfaces_truncated: false,
+            error: None,
+            history: RateHistory::default(),
+        };
+        let (z_ok_text, z_ok_err, _) = monitor_status(MonitorPhase::ConnectedShell, Some(&z_ok));
+        assert_eq!(z_ok_text, "");
+        assert!(!z_ok_err);
+        let z_failed = MonitorData {
+            error: Some("远端 /proc/stat 不可用".into()),
+            ..z_ok
+        };
+        let (z_err_text, z_is_err, z_err_tip) = monitor_status(MonitorPhase::ConnectedShell, Some(&z_failed));
+        assert!(z_is_err);
+        assert!(z_err_text.contains(t("监控暂不可用", "Monitor unavailable")));
+        assert!(!z_err_text.contains('\n'), "标题行单行状态不得包含换行符, 避免撑高卡片");
+        assert!(z_err_tip.contains('\n'), "悬停气泡应保留完整两行错误说明");
     }
 
     #[test]
@@ -9758,17 +9981,125 @@ pub(crate) mod tests {
 
         let (z_ui, _z_win) = init_test_window(1000, 700);
         let z_answers = Arc::new(Mutex::new(Vec::<String>::new()));
-        apply_state_snapshot(&z_ui, &z_s1, None, &z_answers);
+        apply_state_snapshot(&z_ui, &z_s1, None, &z_answers, None, false);
         assert_eq!(z_ui.get_tasks().row_count(), 1);
         assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-a"));
         assert!(TASK_CACHE.with_borrow(|c| c.entries.contains_key("t-done")));
 
         // 仅 tasks_rev 变化且终态 Arc 指针不变时直接命中缓存.
-        apply_state_snapshot(&z_ui, &z_s2, Some(&z_s1), &z_answers);
+        apply_state_snapshot(&z_ui, &z_s2, Some(&z_s1), &z_answers, None, false);
         assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-a"));
 
         // connections_rev 变化时缓存失效, 立即刷新新主机名称.
-        apply_state_snapshot(&z_ui, &z_s3, Some(&z_s2), &z_answers);
+        apply_state_snapshot(&z_ui, &z_s3, Some(&z_s2), &z_answers, None, false);
         assert!(z_ui.get_tasks().row_data(0).unwrap().server.contains("srv-b"));
+    }
+
+    #[test]
+    fn monitor_view_switches_tabs_instantly_and_skips_redundant_process_sort() {
+        use crate::backend::{InterfaceMetric, RateHistory};
+        let (z_ui, _z_win) = init_test_window(1200, 760);
+        z_ui.set_monitor_expanded(true);
+        let mut z_hist_1 = RateHistory::default();
+        z_hist_1.rx_bytes_per_sec.extend([1000, 2000, 3000]);
+        z_hist_1.tx_bytes_per_sec.extend([500, 1500, 2500]);
+        let z_mon_1 = MonitorData {
+            cpu_percent: 25.0,
+            memory_used_bytes: 512 * 1024 * 1024,
+            memory_total_bytes: 1024 * 1024 * 1024,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            memory_cache_bytes: 128 * 1024 * 1024,
+            rx_bytes_per_sec: 3000,
+            tx_bytes_per_sec: 2500,
+            processes: Arc::new(vec![
+                ProcessMetric { pid: 10, name: "alpha".into(), cpu_percent: 1.0, memory_bytes: 5000 },
+                ProcessMetric { pid: 20, name: "beta".into(), cpu_percent: 8.0, memory_bytes: 1000 },
+            ]),
+            processes_rev: 1,
+            processes_truncated: false,
+            interfaces: vec![InterfaceMetric {
+                name: "eth0".into(),
+                rx_bytes: 3000,
+                tx_bytes: 2500,
+                rx_bytes_per_sec: 3000,
+                tx_bytes_per_sec: 2500,
+                history: z_hist_1.clone(),
+            }],
+            interfaces_truncated: false,
+            error: None,
+            history: z_hist_1,
+        };
+        let mut z_hist_2 = RateHistory::default();
+        z_hist_2.rx_bytes_per_sec.extend([9000, 8000]);
+        z_hist_2.tx_bytes_per_sec.extend([4000, 4000]);
+        let z_mon_2 = MonitorData {
+            cpu_percent: 75.0,
+            rx_bytes_per_sec: 8000,
+            tx_bytes_per_sec: 4000,
+            processes: Arc::new(vec![
+                ProcessMetric { pid: 99, name: "solana".into(), cpu_percent: 42.0, memory_bytes: 99999 },
+            ]),
+            processes_rev: 3,
+            history: z_hist_2,
+            ..z_mon_1.clone()
+        };
+
+        // 展示 s1: 立刻呈现 CPU、网络曲线与按 CPU 排序的进程.
+        let z_snap_1 = MonitorSnapshot {
+            link: 101,
+            rev: 1,
+            phase: MonitorPhase::ConnectedShell,
+            data: Some(Arc::new(z_mon_1.clone())),
+        };
+        apply_monitor_view(&z_ui, "s1", &z_snap_1, true);
+        assert_eq!(z_ui.get_monitor_text().as_str(), "");
+        assert_eq!(z_ui.get_cpu_usage().as_str(), "25.0%");
+        assert!(!z_ui.get_network_rx_area().is_empty());
+        assert_eq!(z_ui.get_processes().row_data(0).unwrap().name.as_str(), "beta");
+
+        // 同标签重连 (link 变更但 rev 同样为 1): 缓存按 link 区分绝不误跳过刷新.
+        let z_snap_1_reconnected = MonitorSnapshot {
+            link: 102,
+            rev: 1,
+            phase: MonitorPhase::ConnectedShell,
+            data: Some(Arc::new(MonitorData { cpu_percent: 66.0, ..z_mon_1.clone() })),
+        };
+        apply_monitor_view(&z_ui, "s1", &z_snap_1_reconnected, false);
+        assert_eq!(z_ui.get_cpu_usage().as_str(), "66.0%");
+
+        // 切至后台保活的 s2: 0 等待直接切换为 s2 数据与曲线.
+        let z_snap_2 = MonitorSnapshot {
+            link: 201,
+            rev: 5,
+            phase: MonitorPhase::ConnectedShell,
+            data: Some(Arc::new(z_mon_2)),
+        };
+        apply_monitor_view(&z_ui, "s2", &z_snap_2, true);
+        assert_eq!(z_ui.get_monitor_text().as_str(), "");
+        assert_eq!(z_ui.get_cpu_usage().as_str(), "75.0%");
+        assert_eq!(z_ui.get_processes().row_data(0).unwrap().name.as_str(), "solana");
+
+        // 切回 s1 且切换按内存排序: 立即按内存将 alpha 排首位.
+        z_ui.set_process_sort(1);
+        let z_snap_1_v2 = MonitorSnapshot {
+            link: 101,
+            rev: 2,
+            phase: MonitorPhase::ConnectedShell,
+            data: Some(Arc::new(z_mon_1)),
+        };
+        apply_monitor_view(&z_ui, "s1", &z_snap_1_v2, false);
+        assert_eq!(z_ui.get_cpu_usage().as_str(), "25.0%");
+        assert_eq!(z_ui.get_processes().row_data(0).unwrap().name.as_str(), "alpha");
+
+        // network_paths 边界验证: 空队列直接返回静态基线且面积为空, 奇数点正常输出 60 格路径.
+        let z_empty = std::collections::VecDeque::new();
+        let (z_el, z_ea) = network_paths(&z_empty, 0, 1024.0);
+        assert_eq!(z_el, NETWORK_EMPTY_LINE);
+        assert!(z_ea.is_empty());
+        let z_odd: std::collections::VecDeque<u64> = [100, 500, 1024].into_iter().collect();
+        let (z_ol, z_oa) = network_paths(&z_odd, 3, 1024.0);
+        assert!(z_ol.contains("L 59 4.00 "));
+        assert!(z_oa.ends_with("L 59 100 L 0 100 Z"));
     }
 }

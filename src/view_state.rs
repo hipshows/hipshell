@@ -42,8 +42,6 @@ impl SessionViews {
         );
         c_ui.set_monitor_server_name(SharedString::default());
         c_ui.set_monitor_server_host(SharedString::default());
-        c_ui.set_monitor_text(crate::i18n::t("尚未连接", "Not connected").into());
-        c_ui.set_processes_truncated(false);
         c_ui.set_selected_terminal_text(SharedString::default());
         c_ui.set_selection_spans(ModelRc::default());
         c_ui.set_selection_dragging(false);

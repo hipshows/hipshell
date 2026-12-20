@@ -1159,16 +1159,35 @@ global TipState {
     in-out property <length> y;
 }
 
-// 悬停区域: 盖在名称、状态标签等元素上, 鼠标进入时登记说明, 离开时清除.
+// 悬停区域: 盖在名称、状态标签等元素上, 鼠标进入时登记说明, 离开或文案动态清空/变更时同步更新并清除, 避免残留卡死.
 component HoverTip inherits TouchArea {
     in property <string> text;
+    private property <string> active-text;
     changed has-hover => {
         if self.has-hover && root.text != "" {
             TipState.x = self.absolute-position.x + self.width / 2;
             TipState.y = self.absolute-position.y + self.height;
             TipState.text = root.text;
-        } else if !self.has-hover && TipState.text == root.text {
+            root.active-text = root.text;
+        } else if !self.has-hover && root.active-text != "" && TipState.text == root.active-text {
             TipState.text = "";
+            root.active-text = "";
+        }
+    }
+    changed text => {
+        if self.has-hover {
+            if root.text != "" {
+                TipState.x = self.absolute-position.x + self.width / 2;
+                TipState.y = self.absolute-position.y + self.height;
+                TipState.text = root.text;
+                root.active-text = root.text;
+            } else if root.active-text != "" && TipState.text == root.active-text {
+                TipState.text = "";
+                root.active-text = "";
+            }
+        } else if root.active-text != "" && TipState.text == root.active-text {
+            TipState.text = "";
+            root.active-text = "";
         }
     }
 }
@@ -1784,6 +1803,8 @@ export component AppWindow inherits Window {
     // 终端尺寸文字由程序写入; 直接绑定 terminal-cols 会与布局形成循环依赖.
     in property <string> terminal-size-text;
     in-out property <string> monitor-text: I18n.t("尚未连接", "Not connected");
+    in property <bool> monitor-error;
+    in property <string> monitor-tooltip;
     in property <string> monitor-server-name;
     in property <string> monitor-server-host;
     in property <float> cpu-ratio;
@@ -1799,7 +1820,6 @@ export component AppWindow inherits Window {
     in property <string> network-tx-line;
     in property <string> network-tx-area;
     in property <[ProcessRow]> processes;
-    in property <bool> processes-truncated;
     in-out property <int> process-sort;
     in property <[string]> network-interfaces;
     in-out property <int> network-interface-index;
@@ -2041,7 +2061,8 @@ export component AppWindow inherits Window {
         root.reset-window();
     }
     callback reset-window();
-    callback monitor-selection-changed();
+    callback network-interface-changed();
+    callback process-sort-changed();
     callback monitor-toggled(bool);
     callback restore-terminal-view();
     callback terminal-font-changed(string, int);
@@ -2123,7 +2144,8 @@ export component AppWindow inherits Window {
         root.reveal-cursor();
     }
     changed terminal-history-lines => { root.sync-terminal-scroll(); root.reveal-cursor(); }
-    changed monitor-expanded => { root.monitor-toggled(self.monitor-expanded); }
+    changed monitor-expanded => { TipState.text = ""; root.monitor-toggled(self.monitor-expanded); }
+    changed settings-open => { TipState.text = ""; }
     changed active-session => {
         // 在两个空标签之间切换时页面不重建, 同样清除.
         root.quick-selected = "";
@@ -3516,11 +3538,34 @@ export component AppWindow inherits Window {
                             VerticalLayout { alignment: center; PanelToggle { direction: 1; label: I18n.t("收起监控", "Collapse monitor"); clicked => { root.monitor-expanded = false; } } }
                         }
                         SideCard {
+                            // 固定高度标题行承载监控状态与悬停详情, 切标签、等待数据或报错均不改变卡片高度, 消除侧栏整体跳动.
+                            HorizontalLayout {
+                                height: 20px; spacing: 6px;
+                                Text { text: I18n.t("系统", "System"); color: Theme.text; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 0; }
+                                Rectangle {
+                                    horizontal-stretch: 1; min-width: 0px; height: 20px;
+                                    status-text := Text {
+                                        width: 100%; height: 100%;
+                                        text: root.monitor-text;
+                                        color: root.monitor-error ? Theme.warning : Theme.muted;
+                                        font-size: 10px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    // 仅覆盖右对齐状态文案自身宽度且常驻挂载, 避免宽侧栏空白处误触发或条件销毁导致气泡残留.
+                                    HoverTip {
+                                        x: parent.width - min(parent.width, status-text.preferred-width);
+                                        width: min(parent.width, status-text.preferred-width);
+                                        height: 100%;
+                                        text: root.monitor-tooltip;
+                                    }
+                                }
+                            }
                             if root.monitor-expanded: UsageBar { label: "CPU"; ratio: root.cpu-ratio; usage: root.cpu-usage; fill: Theme.cpu; }
                             if root.monitor-expanded: UsageBar { label: I18n.t("内存", "RAM"); ratio: root.memory-ratio; usage: root.memory-usage; fill: Theme.memory; }
                             if root.monitor-expanded: UsageBar { label: I18n.t("缓存", "Cache"); ratio: root.cache-ratio; usage: root.cache-usage; fill: Theme.cache; }
                             if root.monitor-expanded: UsageBar { label: "Swap"; ratio: root.swap-ratio; usage: root.swap-usage; fill: Theme.swap; }
-                            if root.monitor-text != "": Text { text: root.monitor-text; color: Theme.secondary; wrap: word-wrap; font-size: 11px; }
                         }
                         SideCard {
                             HorizontalLayout {
@@ -3530,7 +3575,7 @@ export component AppWindow inherits Window {
                                 Text { text: root.network-upload-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; min-width: 0px; overflow: elide; }
                                 VerticalLayout { alignment: center; TransferArrow { up: false; color: Theme.memory; } }
                                 Text { text: root.network-download-rate; color: Theme.secondary; font-size: 10px; vertical-alignment: center; min-width: 0px; overflow: elide; }
-                                MiniDropdown { label: I18n.t("切换网卡", "Select interface"); model: root.network-interfaces; index <=> root.network-interface-index; changed => { root.monitor-selection-changed(); } }
+                                MiniDropdown { label: I18n.t("切换网卡", "Select interface"); model: root.network-interfaces; index <=> root.network-interface-index; changed => { root.network-interface-changed(); } }
                             }
                             NetChart { rx-line: root.network-rx-line; rx-area: root.network-rx-area; tx-line: root.network-tx-line; tx-area: root.network-tx-area; }
                         }
@@ -3539,8 +3584,7 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 height: 22px; spacing: 6px;
                                 Text { text: I18n.t("进程", "Processes"); color: Theme.text; font-size: 12px; font-weight: 600; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
-                                if root.processes-truncated: Text { text: I18n.t("部分", "Partial"); color: Theme.muted; font-size: 10px; vertical-alignment: center; }
-                                SortSwitch { index <=> root.process-sort; changed => { root.monitor-selection-changed(); } }
+                                SortSwitch { index <=> root.process-sort; changed => { root.process-sort-changed(); } }
                             }
                             process-box := Rectangle {
                                 // 去掉嵌套外框与常驻竖向滚动条轨道: 滚动条移到卡片右边距槽内并自动隐身, 下方溢出时底部柔化渐隐.
@@ -3751,6 +3795,14 @@ export component AppWindow inherits Window {
         let z_in-panel = c_x >= root.transfer-panel-x && c_x < root.transfer-panel-x + root.transfer-panel-width
             && c_y >= root.transfer-panel-y && c_y < root.transfer-panel-y + root.transfer-panel-height;
         return !z_in-button && !z_in-panel;
+    }
+
+    // 主窗口层悬停说明: 位于主内容之上、传输面板与各对话框之下, 供侧栏监控状态等主界面元素使用.
+    if TipState.text != "" && !root.settings-open: TipBubble {
+        x: max(8px, min(root.width - self.width - 8px, TipState.x - 16px));
+        y: TipState.y + 8px;
+        arrow-x: TipState.x - self.x;
+        text: TipState.text;
     }
 
     // 传输面板: 挂在顶栏传输按钮下方, 右边与按钮对齐; 在面板外按下任意键即收起 (见 transfers-outside).

@@ -958,6 +958,7 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("服务器不支持 /proc 系统监控", "Server does not support /proc monitoring"),
     ("打开监控通道超时", "Timed out opening monitor channel"),
     ("启动远端监控命令超时", "Timed out starting remote monitor command"),
+    ("发送监控采样指令失败: ", "Failed to send monitor probe: "),
     ("远端 /proc/stat 不可用", "Remote /proc/stat unavailable"),
     ("远端 /proc 不可用", "Remote /proc unavailable"),
     ("仅文件模式, 未开启监控", "Files-only mode; monitor inactive"),
