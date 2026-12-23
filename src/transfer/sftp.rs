@@ -461,6 +461,8 @@ pub enum SftpError {
         code: SftpStatusCode,
         message: String,
     },
+    /// 服务端明确未启用、拒绝或未安装 SFTP 子系统 (永久不可重试, 禁止重复补拨与重试).
+    SubsystemUnavailable(String),
     Closed,
     Protocol(String),
     Timeout,
@@ -532,15 +534,26 @@ impl SftpError {
         )
     }
 
-    /// 是否为服务端明确答复的业务/协议状态 (无权限、不存在、同名冲突等), 非连接中断类错误.
+    pub fn is_subsystem_unavailable(&self) -> bool {
+        matches!(self, Self::SubsystemUnavailable(_))
+    }
+
+    /// 是否为服务端明确答复的业务/协议状态 (无权限、不存在、同名冲突、未安装 SFTP 等), 非连接中断类错误.
     pub fn is_definite(&self) -> bool {
         matches!(
             self,
-            Self::Status { code, .. }
-                if !matches!(
-                    code,
-                    SftpStatusCode::NoConnection | SftpStatusCode::ConnectionLost
-                )
+            Self::SubsystemUnavailable(_)
+                | Self::Status {
+                    code: SftpStatusCode::Ok
+                        | SftpStatusCode::Eof
+                        | SftpStatusCode::NoSuchFile
+                        | SftpStatusCode::PermissionDenied
+                        | SftpStatusCode::Failure
+                        | SftpStatusCode::BadMessage
+                        | SftpStatusCode::OpUnsupported
+                        | SftpStatusCode::Other(_),
+                    ..
+                }
         )
     }
 
@@ -559,6 +572,12 @@ impl SftpError {
     }
 }
 
+/// 判断错误链中是否包含服务端 SFTP 子系统不可用 (未启用或未安装).
+pub fn is_sftp_subsystem_unavailable(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<SftpError>().is_some_and(SftpError::is_subsystem_unavailable))
+}
+
 impl fmt::Display for SftpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -569,6 +588,7 @@ impl fmt::Display for SftpError {
                     write!(f, "SFTP {code}: {message}")
                 }
             }
+            Self::SubsystemUnavailable(msg) => f.write_str(msg),
             Self::Closed => f.write_str("SFTP 通道已关闭"),
             Self::Protocol(msg) => write!(f, "SFTP 协议错误: {msg}"),
             Self::Timeout => f.write_str("SFTP 操作超时"),
@@ -1192,6 +1212,44 @@ pub struct RusshSftpV3 {
     writer_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn append_handshake_stderr(buf: &mut Vec<u8>, data: &[u8]) {
+    const MAX_STDERR: usize = 512;
+    let room = MAX_STDERR.saturating_sub(buf.len());
+    if room > 0 {
+        buf.extend_from_slice(&data[..data.len().min(room)]);
+    }
+}
+
+// 仅当握手期间尚未收到任何 SFTP 数据字节且满足以下任一明确缺失条件时, 才归类为未安装 SFTP 服务:
+// 1. 远端退出码为 POSIX 命令不可执行/不存在 (126/127);
+// 2. 远端非零退出且 stderr 同时提及 sftp 与二进制缺失措辞 (not found / no such file / cannot execute / does not exist),
+//    或明确返回 subsystem request failed.
+// 普通网络断连、资源耗尽 (如 "sftp-server: Too many open files") 或无关路径缺失仍严格归类为 SftpError::Closed 保留重试.
+fn classify_handshake_close(
+    received_any_data: bool,
+    exit_status: Option<u32>,
+    stderr_buf: &[u8],
+) -> SftpError {
+    if !received_any_data {
+        let missing_code = matches!(exit_status, Some(126 | 127));
+        let missing_stderr = exit_status.is_some_and(|c| c != 0) && {
+            let lower = String::from_utf8_lossy(stderr_buf).to_ascii_lowercase();
+            let missing_phrase = lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("cannot execute")
+                || lower.contains("does not exist");
+            (lower.contains("sftp") && missing_phrase)
+                || lower.contains("subsystem request failed")
+        };
+        if missing_code || missing_stderr {
+            return SftpError::SubsystemUnavailable(
+                "服务器未安装 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)".into(),
+            );
+        }
+    }
+    SftpError::Closed
+}
+
 impl RusshSftpV3 {
     /// 在已启动 `"sftp"` 子系统的 SSH 通道上执行 SFTP v3 握手与 `limits@openssh.com` 探测.
     pub async fn new(channel: Channel<client::Msg>) -> Result<Self, SftpError> {
@@ -1223,14 +1281,44 @@ impl RusshSftpV3 {
                 .request_subsystem(true, "sftp")
                 .await
                 .map_err(map_russh_err)?;
+            let mut exit_status = None;
+            let mut stderr_buf = Vec::new();
+            let mut eof_deadline: Option<tokio::time::Instant> = None;
+            let eof_grace = (timeout / 4).min(Duration::from_millis(300));
             loop {
-                match channel.wait().await {
+                let msg = if let Some(grace_until) = eof_deadline {
+                    let left = grace_until.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(classify_handshake_close(false, exit_status, &stderr_buf));
+                    }
+                    match tokio::time::timeout(left, channel.wait()).await {
+                        Ok(m) => m,
+                        Err(_) => {
+                            return Err(classify_handshake_close(false, exit_status, &stderr_buf));
+                        }
+                    }
+                } else {
+                    channel.wait().await
+                };
+                match msg {
                     Some(ChannelMsg::Success) => return Ok(()),
                     Some(ChannelMsg::Failure) => {
-                        return Err(SftpError::Protocol("服务器拒绝启动 SFTP 子系统".into()));
+                        return Err(SftpError::SubsystemUnavailable(
+                            "服务器未启用 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)"
+                                .into(),
+                        ));
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                        return Err(SftpError::Closed);
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        append_handshake_stderr(&mut stderr_buf, &data);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                        exit_status = Some(code);
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        eof_deadline.get_or_insert_with(|| tokio::time::Instant::now() + eof_grace);
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        return Err(classify_handshake_close(false, exit_status, &stderr_buf));
                     }
                     Some(_) => {}
                 }
@@ -1268,20 +1356,96 @@ impl RusshSftpV3 {
 
         let mut decoder = FrameDecoder::new();
         let mut initial_frames = Vec::new();
+        let eof_grace = (handshake_timeout / 4).min(Duration::from_millis(300));
 
         let handshake_res = tokio::time::timeout(handshake_timeout, async {
-            writer.write_frame(init_frame).await?;
+            let mut received_any_data = false;
+            let mut exit_status = None;
+            let mut stderr_buf = Vec::new();
+            let mut eof_deadline: Option<tokio::time::Instant> = None;
+            if let Err(err) = writer.write_frame(init_frame).await {
+                if matches!(err, SftpError::Closed) {
+                    // 远端可能因缺少 sftp-server 在收到 SSH_FXP_INIT 前即关闭通道, 短暂排空读端以捕获退出码与 stderr.
+                    let drain_deadline = tokio::time::Instant::now() + eof_grace;
+                    loop {
+                        let left = drain_deadline
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(left, reader.wait()).await {
+                            Ok(Some(ChannelMsg::ExtendedData { data, .. })) => {
+                                append_handshake_stderr(&mut stderr_buf, &data);
+                            }
+                            Ok(Some(ChannelMsg::ExitStatus { exit_status: code })) => {
+                                exit_status = Some(code);
+                            }
+                            Ok(Some(ChannelMsg::Data { data })) => {
+                                if !data.is_empty() {
+                                    received_any_data = true;
+                                }
+                            }
+                            Ok(Some(ChannelMsg::Close) | None) | Err(_) => break,
+                            Ok(Some(_)) => {}
+                        }
+                    }
+                    return Err(classify_handshake_close(
+                        received_any_data,
+                        exit_status,
+                        &stderr_buf,
+                    ));
+                }
+                return Err(err);
+            }
             loop {
                 if !initial_frames.is_empty() {
                     let version_frame = initial_frames.remove(0);
                     return decode_version(version_frame);
                 }
-                match reader.wait().await {
+                let msg = if let Some(grace_until) = eof_deadline {
+                    let left = grace_until.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(classify_handshake_close(
+                            received_any_data,
+                            exit_status,
+                            &stderr_buf,
+                        ));
+                    }
+                    match tokio::time::timeout(left, reader.wait()).await {
+                        Ok(m) => m,
+                        Err(_) => {
+                            return Err(classify_handshake_close(
+                                received_any_data,
+                                exit_status,
+                                &stderr_buf,
+                            ));
+                        }
+                    }
+                } else {
+                    reader.wait().await
+                };
+                match msg {
                     Some(ChannelMsg::Data { data }) => {
+                        if !data.is_empty() {
+                            received_any_data = true;
+                        }
                         decoder.push_and_drain(data, &mut initial_frames)?;
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                        return Err(SftpError::Closed);
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        append_handshake_stderr(&mut stderr_buf, &data);
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status: code }) => {
+                        exit_status = Some(code);
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        eof_deadline.get_or_insert_with(|| tokio::time::Instant::now() + eof_grace);
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        return Err(classify_handshake_close(
+                            received_any_data,
+                            exit_status,
+                            &stderr_buf,
+                        ));
                     }
                     Some(_) => {}
                 }
@@ -4914,5 +5078,219 @@ mod tests {
             ..SftpAttrs::default()
         };
         assert!(!fifo.is_regular_or_unknown());
+    }
+
+    #[tokio::test]
+    async fn russh_sftp_v3_handshake_distinguishes_missing_sftp_server_from_network_close() {
+        // 1) Dropbear 缺 /usr/libexec/sftp-server: 依次发 stderr + Eof + ExitStatus(127) + Close -> 识别为 SubsystemUnavailable.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx
+                    .send(ChannelMsg::ExtendedData {
+                        data: Bytes::from_static(b"/bin/ash: /usr/libexec/sftp-server: not found\n"),
+                        ext: 1,
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::Eof).await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 127 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .expect("缺 sftp-server 时初始化必须报错");
+            assert!(err.is_subsystem_unavailable(), "应归类为 SubsystemUnavailable, 实际为 {err:?}");
+            assert!(err.is_definite());
+            assert!(!err.is_transport_lost());
+            server.await.unwrap();
+        }
+
+        // 2) 非零退出码 (1) 且 stderr 明确报 sftp-server No such file -> 识别为 SubsystemUnavailable.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx
+                    .send(ChannelMsg::ExtendedData {
+                        data: Bytes::from_static(b"exec /usr/libexec/sftp-server: No such file or directory\n"),
+                        ext: 1,
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 1 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.is_subsystem_unavailable(), "退出码 1 + sftp-server 缺失 stderr 应识别为 SubsystemUnavailable: {err:?}");
+            server.await.unwrap();
+        }
+
+        // 3) 普通网络断连 (仅发 Eof + Close, 无退出码) -> 严格保持为 SftpError::Closed, 不误判为无 SFTP 服务.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx.send(ChannelMsg::Eof).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed);
+            assert!(err.is_transport_lost());
+            server.await.unwrap();
+        }
+
+        // 4) 非零退出码 (1) 但无相关 stderr (如临时权限/资源失败) -> 保守保持为 SftpError::Closed, 防止误杀正常服务器.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 1 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed);
+            server.await.unwrap();
+        }
+
+        // 5) 写端在发 SSH_FXP_INIT 前即遇 Closed, 排空读端缓存的 stderr + ExitStatus(127) 仍应精准识别 SubsystemUnavailable.
+        {
+            let (reader, writer, server_tx, server_rx, _closed_flag) = make_test_pair();
+            drop(server_rx);
+            server_tx
+                .send(ChannelMsg::ExtendedData {
+                    data: Bytes::from_static(b"ash: /usr/libexec/sftp-server: not found\n"),
+                    ext: 1,
+                })
+                .await
+                .unwrap();
+            server_tx
+                .send(ChannelMsg::ExitStatus { exit_status: 127 })
+                .await
+                .unwrap();
+            server_tx.send(ChannelMsg::Close).await.unwrap();
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.is_subsystem_unavailable(), "写端先关时排空读端应识别 SubsystemUnavailable: {err:?}");
+        }
+
+        // 6) 仅发 Eof 而不发 Close (连接悬挂): eof_grace 到期后应返回 Closed 而非误报 Timeout.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx.send(ChannelMsg::Eof).await;
+                let _ = done_rx.await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_millis(80))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed, "仅 Eof 宽限到期应返回 Closed 而非 Timeout");
+            let _ = done_tx.send(());
+            server.await.unwrap();
+        }
+
+        // 7) 已收到部分 SFTP 字节后再遇 ExitStatus(127) + Close -> 属于中途异常中断, 保持为 SftpError::Closed.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                // 只发半截帧头 (2 字节), 表明 SFTP 进程已启动并吐出字节.
+                let _ = server_tx
+                    .send(ChannelMsg::Data {
+                        data: Bytes::from_static(&[0x00, 0x00]),
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 127 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed);
+            server.await.unwrap();
+        }
+
+        // 8) 普通服务器 sftp-server 临时资源错误 (exit 1 + "sftp-server: Too many open files") -> 不得误判为未安装, 保持可重试 Closed.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx
+                    .send(ChannelMsg::ExtendedData {
+                        data: Bytes::from_static(b"sftp-server: Too many open files\n"),
+                        ext: 1,
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 1 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed);
+            assert!(err.is_transport_lost());
+            server.await.unwrap();
+        }
+
+        // 9) 普通服务器无关路径报错 (exit 1 + "/home/app: No such file or directory") -> 不含 sftp 关键词, 保持可重试 Closed.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx
+                    .send(ChannelMsg::ExtendedData {
+                        data: Bytes::from_static(b"/home/app: No such file or directory\n"),
+                        ext: 1,
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 1 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, SftpError::Closed);
+            assert!(err.is_transport_lost());
+            server.await.unwrap();
+        }
+
+        // 10) 明确回报 "subsystem request failed" + 非零退出码 -> 归类为 SubsystemUnavailable.
+        {
+            let (reader, writer, server_tx, mut server_rx, _closed_flag) = make_test_pair();
+            let server = tokio::spawn(async move {
+                let _ = server_rx.recv().await;
+                let _ = server_tx
+                    .send(ChannelMsg::ExtendedData {
+                        data: Bytes::from_static(b"subsystem request failed on channel 0\n"),
+                        ext: 1,
+                    })
+                    .await;
+                let _ = server_tx.send(ChannelMsg::ExitStatus { exit_status: 255 }).await;
+                let _ = server_tx.send(ChannelMsg::Close).await;
+            });
+            let err = RusshSftpV3::init_from_parts(reader, writer, Duration::from_secs(5))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.is_subsystem_unavailable());
+            server.await.unwrap();
+        }
     }
 }

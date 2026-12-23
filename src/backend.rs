@@ -4,15 +4,15 @@ use crate::{
     transfer::{
         self, CancellationToken, ChannelLease, DirectoryProgressSnapshot,
         DirectoryTransferOptions, DownloadRequest, LinkRole, LinkTrafficObserver,
-        PartOwnerRegistry, ProgressSink, ProgressUpdate, ProxyRoute, RemoteBannerCell,
+        PartOwnerRegistry, PoolConfig, ProgressSink, ProgressUpdate, ProxyRoute, RemoteBannerCell,
         ResumeSessionIdentity, RusshDialConfig, RusshLinkDialer, RusshPoolLinkHandle,
         SessionTransferHub, SftpAttrs, SftpClient, SftpDirEntry, SftpError, SftpHandle,
         SftpOpenFlags, TransferAuth, TransferLane, TransferLinkDisconnect, TransferPool,
         TransferResume, TransferWriteStats, UploadRequest, authenticate_key,
-        authenticate_password, is_pool_retired, is_pool_stopped, is_transfer_cancelled,
-        is_transfer_commit_uncertain, is_transfer_retryable, local_part_path, next_pool_link_id,
-        open_sftp_channel_v3_arc, part_meta_path, part_tag, remote_part_path,
-        retry_local_file_change,
+        authenticate_password, is_pool_retired, is_pool_stopped, is_sftp_subsystem_unavailable,
+        is_transfer_cancelled, is_transfer_commit_uncertain, is_transfer_retryable,
+        local_part_path, next_pool_link_id, open_sftp_channel_v3_arc, part_meta_path, part_tag,
+        remote_part_path, retry_local_file_change,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -403,6 +403,8 @@ struct LiveSession {
     file_slot: Arc<tokio::sync::Mutex<()>>,
     // 主连接目录浏览与文件操作复用的 SFTP v3 客户端 (受 file_slot 串行保护); 失效时自动重建或临时借用专连池租约.
     browse_sftp: Mutex<Option<Arc<dyn SftpClient>>>,
+    // 远端已确认未启用或未安装 SFTP 服务时的原因缓存: 停止重复补拨独立连接、重试与后台预热.
+    sftp_unavailable: Mutex<Option<String>>,
     file_details: Mutex<Option<FileDetailsTask>>,
     // 本终端历史按预算分配的字节数 (行数 x 列数 x 每格约 32 字节), 各终端合计用于新终端的额度计算.
     history_bytes: std::sync::atomic::AtomicUsize,
@@ -523,6 +525,7 @@ impl LiveSession {
             link: c_init.link,
             file_slot: Arc::new(tokio::sync::Mutex::new(())),
             browse_sftp: Mutex::new(None),
+            sftp_unavailable: Mutex::new(None),
             file_details: Mutex::new(None),
             history_bytes: std::sync::atomic::AtomicUsize::new(c_init.history_bytes),
             transfer_hub: Arc::new(SessionTransferHub::with_part_registry(c_init.part_registry)),
@@ -1000,6 +1003,8 @@ struct InterfaceSample {
     name: String,
     rx_bytes: u64,
     tx_bytes: u64,
+    // 依据内核 /sys/class/net/<iface>/lower_* 判定该接口是否依附于同机另一张可见网卡 (如 DSA lan4->eth0、网桥、VLAN、Bond).
+    layered: bool,
 }
 #[derive(Clone)]
 pub struct ProcessMetric {
@@ -4566,7 +4571,12 @@ impl Backend {
         }
         ensure!(z_current(), "标签已重新连接, 请刷新目录");
         // 浏览目录时后台静默预热独立传输连接, 下载起步即可直接走高速通道 (warm_one 内部天然单飞幂等).
-        if c_actor == Actor::User && c_session.transfer_hub.can_dial_dedicated() {
+        // Dropbear (多为局域网软路由/低配嵌入式设备) 建连延迟极低且资源受限, 跳过目录预热改为传输时按需建连.
+        if c_actor == Actor::User
+            && c_session.transfer_hub.can_dial_dedicated()
+            && !c_session.main_link.remote_banner.is_dropbear()
+            && lock_unpoison(&c_session.sftp_unavailable).is_none()
+        {
             let l_hub = c_session.transfer_hub.clone();
             tokio::spawn(async move {
                 let _ = l_hub.warm_one().await;
@@ -5693,6 +5703,9 @@ impl Backend {
             }
         };
 
+        // 同步会话级 SFTP 不可用状态 (供后台预热抑制), 不拦截后续用户主动重试.
+        sync_sftp_unavailable_result(c_session, &z_result);
+
         // 终态失败或取消时兜底清理上一轮为续传刻意保留的 .hipssh-part 与 .meta (提交结果未知时保留现场供核对).
         if z_result
             .as_ref()
@@ -5881,6 +5894,8 @@ impl Backend {
             }
         };
 
+        sync_sftp_unavailable_result(c_session, &z_dir_result);
+
         // 终态取消、强制关闭或重试耗尽时兜底清理上一轮为续传刻意保留的大文件 .hipssh-part 与 .meta (提交结果未知时保留现场).
         let z_outcome = match z_dir_result {
             Ok(l_out) => l_out,
@@ -5972,10 +5987,14 @@ impl Backend {
     }
 
     // 打开文件选择框时提前建好独立连接: 用户选文件的这段时间连接已就绪, 建不起来也已在等待之外得出结果.
+    // Dropbear 局域网低配设备或已确认缺少 SFTP 的会话跳过预热, 改为实际传输时按需建连.
     fn warm_transfer(self: &Arc<Self>, c_args: &Value, c_actor: Actor) -> Result<Value> {
         require_user(c_actor)?;
         let z_session = self.session_args(c_args, c_actor)?;
-        if lock_unpoison(&z_session.status).as_str() != "connected" {
+        if lock_unpoison(&z_session.status).as_str() != "connected"
+            || z_session.main_link.remote_banner.is_dropbear()
+            || lock_unpoison(&z_session.sftp_unavailable).is_some()
+        {
             return Ok(json!({}));
         }
         let z_hub = z_session.transfer_hub.clone();
@@ -6037,7 +6056,20 @@ impl Backend {
             max_channels_per_link: transfer::LINK_DEFAULT_MAX_CHANNELS,
         }));
         let z_can_dial = transfer::LinkDialer::can_dial_dedicated(z_dialer.as_ref());
-        let z_pool = TransferPool::new(z_dialer);
+        // 仅当远端 SSH 标识明确为 Dropbear 时温和收敛专连池至 2 条 (支持 1 上 1 下隔离或至多 2 路单向并发, 减轻低配路由压力);
+        // 常规 OpenSSH 及其他服务端保持默认满血并发配置不变.
+        let z_pool = if c_session.main_link.remote_banner.is_dropbear() {
+            TransferPool::with_config(
+                z_dialer,
+                PoolConfig {
+                    max_conns: 2,
+                    single_dir_max_conns: 2,
+                    ..PoolConfig::default()
+                },
+            )
+        } else {
+            TransferPool::new(z_dialer)
+        };
         c_session
             .transfer_hub
             .retire_and_replace_pool(Some(z_pool), z_can_dial);
@@ -6062,10 +6094,19 @@ impl Backend {
         }
         match open_sftp_channel_v3_arc(c_handle.clone(), Duration::from_secs(20)).await {
             Ok(l_sftp) => {
+                // 若用户在终端补装 openssh-sftp-server 后手动刷新成功, 立即清除会话级不可用标记.
+                *lock_unpoison(&c_session.sftp_unavailable) = None;
                 *lock_unpoison(&c_session.browse_sftp) = Some(l_sftp.clone());
                 Ok(BrowseClient::CachedPrimary(l_sftp))
             }
             Err(primary_err) => {
+                // 服务端明确拒绝或未安装 SFTP 子系统且底层连接仍存活: 标记不可用 (抑制后台预热) 并直接返回,
+                // 不再补拨独立连接或触发外层重试; 后续用户主动刷新仍允许单次重测以便终端补装后即刻恢复.
+                if !c_handle.is_closed()
+                    && let Some(l_reason) = record_sftp_unavailable(c_session, &primary_err)
+                {
+                    return Err(anyhow::Error::new(SftpError::SubsystemUnavailable(l_reason)));
+                }
                 if c_session.transfer_hub.can_dial_dedicated()
                     && let Some(l_pool) = c_session.transfer_hub.pool()
                 {
@@ -6077,12 +6118,16 @@ impl Backend {
                     .await
                     {
                         Ok(Ok(l_lease)) if !l_lease.is_fallback_primary() => {
+                            *lock_unpoison(&c_session.sftp_unavailable) = None;
                             return Ok(BrowseClient::PoolLease(l_lease));
                         }
                         Ok(Ok(l_lease)) => {
                             drop(l_lease);
                         }
                         Ok(Err(pool_err)) => {
+                            if let Some(l_reason) = record_sftp_unavailable(c_session, &pool_err) {
+                                return Err(anyhow::Error::new(SftpError::SubsystemUnavailable(l_reason)));
+                            }
                             return Err(pool_err)
                                 .with_context(|| format!("主连接{primary_err:#}, 改用独立连接也失败"));
                         }
@@ -8642,6 +8687,30 @@ fn is_browse_retryable(c_err: &anyhow::Error) -> bool {
     is_transfer_retryable(c_err) || is_pool_stopped(c_err)
 }
 
+fn record_sftp_unavailable(c_session: &LiveSession, c_err: &anyhow::Error) -> Option<String> {
+    if !is_sftp_subsystem_unavailable(c_err) {
+        return None;
+    }
+    let z_reason = c_err
+        .chain()
+        .find_map(|c| match c.downcast_ref::<SftpError>() {
+            Some(SftpError::SubsystemUnavailable(l_msg)) => Some(l_msg.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| c_err.to_string());
+    *lock_unpoison(&c_session.sftp_unavailable) = Some(z_reason.clone());
+    Some(z_reason)
+}
+
+fn sync_sftp_unavailable_result<T>(c_session: &LiveSession, c_result: &Result<T>) {
+    match c_result {
+        Ok(_) => *lock_unpoison(&c_session.sftp_unavailable) = None,
+        Err(err) => {
+            let _ = record_sftp_unavailable(c_session, err);
+        }
+    }
+}
+
 async fn resolve_remote_path(c_raw: &dyn SftpClient, c_path: &str) -> Result<String> {
     let z_path = tokio::time::timeout(Duration::from_secs(20), c_raw.realpath(c_path))
         .await
@@ -9481,12 +9550,26 @@ async fn query_file_times(
         z_input.push_str(&format!("@{z_timestamp}\n"));
     }
     ensure!(z_input.len() <= 512 * 1024, "远端文件时间输入超过512KiB上限");
-    // 时间戳仅走标准输入, 文件名和路径不会拼入远端命令. 两种工具都按日期查询本地时区规则.
+    // 时间戳仅走标准输入, 文件名和路径不会拼入远端命令.
+    // 主路径保持 GNU date -> Python 3 原样不变; 仅在两者均不可用时 (如 OpenWrt/ImmortalWrt/BusyBox/精简 NAS)
+    // 输出 POSIX 时区规则与单次基础 date, 由本机确定性换算, 并排空 stdin 避免大目录写端提前遇关闭.
     let z_command = r#"LC_ALL=C; export LC_ALL
 z_timezone=${TZ-}
 if [ -z "$z_timezone" ]; then
     z_timezone=$(readlink /etc/localtime 2>/dev/null)
     case "$z_timezone" in */zoneinfo/*) z_timezone=${z_timezone#*/zoneinfo/};; *) z_timezone=;; esac
+fi
+if [ -z "$z_timezone" ] && [ -r /etc/timezone ]; then
+    IFS= read -r z_timezone < /etc/timezone
+fi
+if [ -z "$z_timezone" ] && [ -r /etc/config/system ]; then
+    while read -r z_k z_f z_v; do
+        if [ "$z_k" = option ] && [ "$z_f" = zonename ] && [ -n "$z_v" ]; then
+            z_v=${z_v#\'}; z_v=${z_v%\'}; z_v=${z_v#\"}; z_v=${z_v%\"}
+            z_timezone=$z_v
+            break
+        fi
+    done < /etc/config/system
 fi
 printf 'HIPSSH_ZONE %s\n' "$z_timezone"
 if date --version >/dev/null 2>&1; then
@@ -9499,7 +9582,14 @@ for z_line in sys.stdin:
     z_epoch=int(time.time()) if z_line=="now" else int(z_line[1:])
     print("HIPSSH_TIME",z_epoch,time.strftime("%Y-%m-%d %H:%M %Z %z",time.localtime(z_epoch)))'
 else
-    exit 127
+    z_ptz=${TZ-}
+    if [ -z "$z_ptz" ] && [ -r /etc/TZ ]; then
+        IFS= read -r z_ptz < /etc/TZ
+    fi
+    printf 'HIPSSH_POSIX_TZ %s\n' "$z_ptz"
+    z_now=$(date '+%s %Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null) || exit 127
+    printf 'HIPSSH_NOW_LOCAL %s\n' "$z_now"
+    cat >/dev/null 2>&1 || true
 fi"#;
     // 守卫负责关闭: 超时或切换目录中止查询时也会关闭通道, 不留下等待输入的远端进程.
     let mut z_channel = None;
@@ -9511,7 +9601,7 @@ fi"#;
             exec_collect(z_channel.as_mut().unwrap(), z_command, z_input.as_bytes(), 2 * 1024 * 1024).await?;
         ensure!(
             z_exit_status == Some(0),
-            "服务器没有可用的 GNU date/Python 3 批量转换或命令执行失败"
+            "服务器没有可用的时间查询命令或命令执行失败"
         );
         Ok::<_, anyhow::Error>(z_output)
     })
@@ -9521,10 +9611,445 @@ fi"#;
     parse_file_times(&z_output, c_timestamps)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PosixTz {
+    std_abbr: String,
+    // local - utc 秒数 (与 POSIX TZ 字符串符号相反, 如 CST-8 -> +28800).
+    std_utc_offset: i64,
+    dst: Option<PosixDstRule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PosixDstRule {
+    abbr: String,
+    utc_offset: i64,
+    start: PosixTransition,
+    end: PosixTransition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PosixTransition {
+    date: PosixTransitionDate,
+    time_secs: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PosixTransitionDate {
+    // M<month>.<week>.<weekday> (month: 1..=12, week: 1..=5, weekday: 0=Sun..=6=Sat).
+    MonthWeekDay { month: u32, week: u32, weekday: u32 },
+    // J<day> (1..=365, 不计闰日 2 月 29 日).
+    JulianNoLeap(u32),
+    // <day> (0..=365, 计闰日 2 月 29 日).
+    ZeroBasedDay(u32),
+}
+
+fn civil_from_days(c_days: i64) -> (i64, u32, u32) {
+    let z = c_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn days_from_civil(c_year: i64, c_month: u32, c_day: u32) -> i64 {
+    let y = c_year - i64::from(c_month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(c_month);
+    let d = u64::from(c_day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn is_leap_year(c_year: i64) -> bool {
+    (c_year % 4 == 0 && c_year % 100 != 0) || c_year % 400 == 0
+}
+
+fn days_in_month(c_year: i64, c_month: u32) -> u32 {
+    match c_month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(c_year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+fn weekday_from_days(c_days: i64) -> u32 {
+    // 1970-01-01 为星期四 (4), 0=周日..=6=周六.
+    (c_days + 4).rem_euclid(7) as u32
+}
+
+fn parse_posix_tz_abbr<'a>(c_input: &'a str) -> Option<(&'a str, &'a str)> {
+    if let Some(l_rest) = c_input.strip_prefix('<') {
+        let (l_abbr, l_after) = l_rest.split_once('>')?;
+        if l_abbr.len() < 3
+            || l_abbr.len() > 16
+            || !l_abbr
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-')
+        {
+            return None;
+        }
+        return Some((l_abbr, l_after));
+    }
+    let z_len = c_input
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if !(3..=16).contains(&z_len) {
+        return None;
+    }
+    Some((&c_input[..z_len], &c_input[z_len..]))
+}
+
+// 解析 POSIX 时区偏移或切换时刻 [+-]hh[:mm[:ss]], 返回带符号秒数.
+fn parse_posix_hms<'a>(c_input: &'a str, c_max_hours: i64) -> Option<(i64, &'a str)> {
+    let (z_sign, mut z_rest) = if let Some(l_r) = c_input.strip_prefix('+') {
+        (1i64, l_r)
+    } else if let Some(l_r) = c_input.strip_prefix('-') {
+        (-1i64, l_r)
+    } else {
+        (1i64, c_input)
+    };
+    let z_h_len = z_rest.bytes().take_while(u8::is_ascii_digit).count();
+    if z_h_len == 0 || z_h_len > 3 {
+        return None;
+    }
+    let z_hours: i64 = z_rest[..z_h_len].parse().ok()?;
+    if z_hours > c_max_hours {
+        return None;
+    }
+    z_rest = &z_rest[z_h_len..];
+    let mut z_mins = 0i64;
+    let mut z_secs = 0i64;
+    if let Some(l_after) = z_rest.strip_prefix(':') {
+        let l_m_len = l_after.bytes().take_while(u8::is_ascii_digit).count();
+        if l_m_len == 0 || l_m_len > 2 {
+            return None;
+        }
+        z_mins = l_after[..l_m_len].parse().ok()?;
+        if z_mins >= 60 {
+            return None;
+        }
+        z_rest = &l_after[l_m_len..];
+        if let Some(l_after_s) = z_rest.strip_prefix(':') {
+            let l_s_len = l_after_s.bytes().take_while(u8::is_ascii_digit).count();
+            if l_s_len == 0 || l_s_len > 2 {
+                return None;
+            }
+            z_secs = l_after_s[..l_s_len].parse().ok()?;
+            if z_secs >= 60 {
+                return None;
+            }
+            z_rest = &l_after_s[l_s_len..];
+        }
+    }
+    Some((z_sign * (z_hours * 3600 + z_mins * 60 + z_secs), z_rest))
+}
+
+fn parse_posix_transition(c_rule: &str) -> Option<PosixTransition> {
+    let (z_date_str, z_time_secs) = match c_rule.split_once('/') {
+        Some((l_d, l_t)) => {
+            let (l_secs, l_rem) = parse_posix_hms(l_t, 167)?;
+            if !l_rem.is_empty() {
+                return None;
+            }
+            (l_d, l_secs)
+        }
+        None => (c_rule, 2 * 3600),
+    };
+    let z_date = if let Some(l_m) = z_date_str.strip_prefix('M') {
+        let mut l_parts = l_m.split('.');
+        let l_month: u32 = l_parts.next()?.parse().ok()?;
+        let l_week: u32 = l_parts.next()?.parse().ok()?;
+        let l_weekday: u32 = l_parts.next()?.parse().ok()?;
+        if l_parts.next().is_some()
+            || !(1..=12).contains(&l_month)
+            || !(1..=5).contains(&l_week)
+            || l_weekday > 6
+        {
+            return None;
+        }
+        PosixTransitionDate::MonthWeekDay {
+            month: l_month,
+            week: l_week,
+            weekday: l_weekday,
+        }
+    } else if let Some(l_j) = z_date_str.strip_prefix('J') {
+        let l_day: u32 = l_j.parse().ok()?;
+        if !(1..=365).contains(&l_day) {
+            return None;
+        }
+        PosixTransitionDate::JulianNoLeap(l_day)
+    } else {
+        let l_day: u32 = z_date_str.parse().ok()?;
+        if l_day > 365 {
+            return None;
+        }
+        PosixTransitionDate::ZeroBasedDay(l_day)
+    };
+    Some(PosixTransition {
+        date: z_date,
+        time_secs: z_time_secs,
+    })
+}
+
+// 解析标准 POSIX TZ 规则 (如 OpenWrt /etc/TZ 里的 CST-8、EST5EDT,M3.2.0,M11.1.0、AEST-10AEDT,M10.1.0,M4.1.0/3).
+// 拒绝 IANA 名称、冒号前缀及缺少明确切换规则的夏令时缩写, 交由单次 date 偏移兜底避免猜测规则.
+fn parse_posix_tz(c_raw: &str) -> Option<PosixTz> {
+    let z_trimmed = c_raw.trim();
+    if z_trimmed.is_empty()
+        || z_trimmed.len() > 128
+        || z_trimmed.starts_with(':')
+        || z_trimmed.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let (z_std_abbr, z_rest) = parse_posix_tz_abbr(z_trimmed)?;
+    let (z_std_posix_offset, z_rest) = parse_posix_hms(z_rest, 14)?;
+    // POSIX TZ 偏移符号为 UTC - local, 取反得到标准 UTC 偏移 (local - UTC), 限制在有效 ±14 小时范围.
+    let z_std_utc_offset = -z_std_posix_offset;
+    if z_std_utc_offset.abs() > 14 * 3600 {
+        return None;
+    }
+    if z_rest.is_empty() {
+        return Some(PosixTz {
+            std_abbr: z_std_abbr.to_owned(),
+            std_utc_offset: z_std_utc_offset,
+            dst: None,
+        });
+    }
+    let (z_dst_abbr, z_rest) = parse_posix_tz_abbr(z_rest)?;
+    let (z_dst_utc_offset, z_rest) = if z_rest.starts_with(',') {
+        (z_std_utc_offset + 3600, z_rest)
+    } else {
+        let (l_dst_posix, l_after) = parse_posix_hms(z_rest, 14)?;
+        (-l_dst_posix, l_after)
+    };
+    if z_dst_utc_offset.abs() > 14 * 3600 {
+        return None;
+    }
+    // 仅有夏令时缩写而无 ,start,end 切换规则时语义依平台而异, 不猜测规则.
+    let z_rules = z_rest.strip_prefix(',')?;
+    let (z_start_str, z_end_str) = z_rules.split_once(',')?;
+    if z_end_str.contains(',') {
+        return None;
+    }
+    let z_start = parse_posix_transition(z_start_str)?;
+    let z_end = parse_posix_transition(z_end_str)?;
+    Some(PosixTz {
+        std_abbr: z_std_abbr.to_owned(),
+        std_utc_offset: z_std_utc_offset,
+        dst: Some(PosixDstRule {
+            abbr: z_dst_abbr.to_owned(),
+            utc_offset: z_dst_utc_offset,
+            start: z_start,
+            end: z_end,
+        }),
+    })
+}
+
+impl PosixTransition {
+    fn local_secs_in_year(self, c_year: i64) -> i64 {
+        let z_days = match self.date {
+            PosixTransitionDate::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            } => {
+                let l_first = days_from_civil(c_year, month, 1);
+                let l_delta = (weekday + 7 - weekday_from_days(l_first)) % 7;
+                let mut l_dom = 1 + l_delta + (week - 1) * 7;
+                let l_dim = days_in_month(c_year, month);
+                if week == 5 && l_dom > l_dim {
+                    l_dom -= 7;
+                }
+                days_from_civil(c_year, month, l_dom)
+            }
+            PosixTransitionDate::JulianNoLeap(l_day) => {
+                let l_extra = i64::from(is_leap_year(c_year) && l_day >= 60);
+                days_from_civil(c_year, 1, 1) + i64::from(l_day - 1) + l_extra
+            }
+            PosixTransitionDate::ZeroBasedDay(l_day) => {
+                days_from_civil(c_year, 1, 1) + i64::from(l_day)
+            }
+        };
+        z_days * 86_400 + self.time_secs
+    }
+}
+
+const MIN_FILE_EPOCH_SECS: i64 = -86_400;
+const MAX_FILE_EPOCH_SECS: i64 = 253_402_300_799;
+
+impl PosixTz {
+    fn resolve(&self, c_epoch: i64) -> (i64, &str) {
+        let Some(z_dst) = &self.dst else {
+            return (self.std_utc_offset, self.std_abbr.as_str());
+        };
+        // 钳位输入时间戳至有效公历范围, 杜绝极端或畸形远端时间戳触发 i64 加法/乘法溢出.
+        let z_epoch = c_epoch.clamp(MIN_FILE_EPOCH_SECS, MAX_FILE_EPOCH_SECS);
+        let z_std_days = (z_epoch + self.std_utc_offset).div_euclid(86_400);
+        let (z_year, _, _) = civil_from_days(z_std_days);
+        let z_start_utc = z_dst.start.local_secs_in_year(z_year) - self.std_utc_offset;
+        let z_end_utc = z_dst.end.local_secs_in_year(z_year) - z_dst.utc_offset;
+        let z_in_dst = if z_start_utc <= z_end_utc {
+            z_epoch >= z_start_utc && z_epoch < z_end_utc
+        } else {
+            // 南半球夏令时跨年 (start 在下半年, end 在上半年).
+            z_epoch >= z_start_utc || z_epoch < z_end_utc
+        };
+        if z_in_dst {
+            (z_dst.utc_offset, z_dst.abbr.as_str())
+        } else {
+            (self.std_utc_offset, self.std_abbr.as_str())
+        }
+    }
+}
+
+fn parse_utc_offset_hhmm(c_token: &str) -> Option<i64> {
+    let z_bytes = c_token.as_bytes();
+    if z_bytes.len() != 5
+        || !matches!(z_bytes[0], b'+' | b'-')
+        || !z_bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let z_hours: i64 = c_token[1..3].parse().ok()?;
+    let z_mins: i64 = c_token[3..5].parse().ok()?;
+    if z_hours > 14 || z_mins >= 60 || (z_hours == 14 && z_mins > 0) {
+        return None;
+    }
+    let z_sign = if z_bytes[0] == b'-' { -1 } else { 1 };
+    Some(z_sign * (z_hours * 3600 + z_mins * 60))
+}
+
+fn format_utc_offset_hhmm(c_offset_secs: i64) -> String {
+    let z_sign = if c_offset_secs < 0 { '-' } else { '+' };
+    let z_abs_mins = c_offset_secs.abs() / 60;
+    format!("{z_sign}{:02}{:02}", z_abs_mins / 60, z_abs_mins % 60)
+}
+
+fn format_zone_display(c_abbr: &str, c_offset_secs: i64) -> String {
+    let z_offset_text = format_utc_offset_hhmm(c_offset_secs);
+    if c_abbr.is_empty() || c_abbr == z_offset_text {
+        z_offset_text
+    } else {
+        format!("{c_abbr} {z_offset_text}")
+    }
+}
+
+fn format_epoch_with_offset(c_epoch: u64, c_offset_secs: i64, c_abbr: &str) -> String {
+    // 钳位至 [1969-12-31, 9999-12-31] 保证 YYYY-MM-DD HH:MM 恒为 16 字节且负偏移不丢失 1970 纪元前边界.
+    let z_clamped = c_epoch.min(MAX_FILE_EPOCH_SECS as u64) as i64;
+    let z_local = (z_clamped + c_offset_secs).clamp(MIN_FILE_EPOCH_SECS, MAX_FILE_EPOCH_SECS);
+    let z_days = z_local.div_euclid(86_400);
+    let z_tod = z_local.rem_euclid(86_400);
+    let (z_year, z_month, z_day) = civil_from_days(z_days);
+    let z_zone = format_zone_display(c_abbr, c_offset_secs);
+    format!(
+        "{z_year:04}-{z_month:02}-{z_day:02} {:02}:{:02} {z_zone}",
+        z_tod / 3600,
+        (z_tod % 3600) / 60
+    )
+}
+
+// 解析兜底输出 `HIPSSH_NOW_LOCAL <epoch> <YYYY-MM-DD> <HH:MM:SS> [abbr] [±HHMM]`:
+// 优先使用 date 给出的有效 %z 偏移; 极精简 BusyBox 缺 %z 时用同一次 date 的本地墙钟与 %s 之差精确求偏移.
+fn parse_now_local_fallback(c_line: &str) -> Result<(i64, i64, String)> {
+    let mut z_parts = c_line.split_whitespace();
+    let z_epoch: i64 = z_parts
+        .next()
+        .context("服务器时间行无效")?
+        .parse()
+        .context("服务器时间戳无效")?;
+    ensure!(
+        (MIN_FILE_EPOCH_SECS..=MAX_FILE_EPOCH_SECS).contains(&z_epoch),
+        "服务器时间戳无效"
+    );
+    let z_date = z_parts.next().context("服务器时间格式无效")?;
+    let z_clock = z_parts.next().context("服务器时间格式无效")?;
+    ensure!(
+        z_date.len() == 10
+            && z_date.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+            && z_clock.len() == 8
+            && z_clock.bytes().enumerate().all(|(i, b)| match i {
+                2 | 5 => b == b':',
+                _ => b.is_ascii_digit(),
+            }),
+        "服务器时间格式无效"
+    );
+    let z_year: i64 = z_date[0..4].parse().context("服务器时间格式无效")?;
+    let z_month: u32 = z_date[5..7].parse().context("服务器时间格式无效")?;
+    let z_day: u32 = z_date[8..10].parse().context("服务器时间格式无效")?;
+    let z_hour: i64 = z_clock[0..2].parse().context("服务器时间格式无效")?;
+    let z_min: i64 = z_clock[3..5].parse().context("服务器时间格式无效")?;
+    let z_sec: i64 = z_clock[6..8].parse().context("服务器时间格式无效")?;
+    ensure!(
+        (1970..=9999).contains(&z_year)
+            && (1..=12).contains(&z_month)
+            && (1..=days_in_month(z_year, z_month)).contains(&z_day)
+            && (0..24).contains(&z_hour)
+            && (0..60).contains(&z_min)
+            && (0..=60).contains(&z_sec),
+        "服务器时间格式无效"
+    );
+
+    let z_tail: Vec<&str> = z_parts.collect();
+    let (z_parsed_offset, z_abbr_tokens) = match z_tail.last().and_then(|c| parse_utc_offset_hhmm(c)) {
+        Some(l_off) => (Some(l_off), &z_tail[..z_tail.len() - 1]),
+        None => {
+            // 若旧 BusyBox 把不支持的 %z 原样输出为 "%z", 剔除尾部占位符后再提取时区缩写.
+            let l_end = if z_tail.last().is_some_and(|c| *c == "%z") {
+                z_tail.len() - 1
+            } else {
+                z_tail.len()
+            };
+            (None, &z_tail[..l_end])
+        }
+    };
+    let z_offset_secs = match z_parsed_offset {
+        Some(l_off) => l_off,
+        None => {
+            let l_local_secs =
+                days_from_civil(z_year, z_month, z_day) * 86_400 + z_hour * 3600 + z_min * 60 + z_sec;
+            let l_diff = l_local_secs
+                .checked_sub(z_epoch)
+                .context("服务器时间缺少有效UTC偏移")?;
+            ensure!(
+                l_diff.abs() <= 14 * 3600 && l_diff % 60 == 0,
+                "服务器时间缺少有效UTC偏移"
+            );
+            l_diff
+        }
+    };
+    let z_abbr: String = z_abbr_tokens
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(24)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let z_abbr = if z_abbr == "%Z" { String::new() } else { z_abbr };
+    Ok((z_epoch, z_offset_secs, z_abbr))
+}
+
 fn parse_file_times(c_output: &[u8], c_timestamps: &[u64]) -> Result<ServerFileTimes> {
     let z_text = std::str::from_utf8(c_output).context("服务器时间输出不是UTF-8")?;
     let mut z_zone = None;
     let mut z_current_zone = None;
+    let mut z_posix_tz_raw = None;
+    let mut z_now_local_raw = None;
+    let mut z_has_batch_time = false;
     let mut z_formatted = HashMap::with_capacity(c_timestamps.len());
     for z_line in z_text.lines() {
         if let Some(z_name) = z_line.strip_prefix("HIPSSH_ZONE ") {
@@ -9537,9 +10062,30 @@ fn parse_file_times(c_output: &[u8], c_timestamps: &[u64]) -> Result<ServerFileT
             z_zone = Some(z_name);
             continue;
         }
+        if let Some(z_ptz) = z_line.strip_prefix("HIPSSH_POSIX_TZ ") {
+            ensure!(
+                z_posix_tz_raw.is_none()
+                    && z_ptz.len() <= 128
+                    && !z_ptz.chars().any(char::is_control),
+                "服务器时区名称无效"
+            );
+            z_posix_tz_raw = Some(z_ptz);
+            continue;
+        }
+        if let Some(z_now) = z_line.strip_prefix("HIPSSH_NOW_LOCAL ") {
+            ensure!(
+                z_now_local_raw.is_none()
+                    && z_now.len() <= 128
+                    && !z_now.chars().any(char::is_control),
+                "服务器时间格式无效"
+            );
+            z_now_local_raw = Some(z_now);
+            continue;
+        }
         let Some(z_time) = z_line.strip_prefix("HIPSSH_TIME ") else {
             continue;
         };
+        z_has_batch_time = true;
         let (z_timestamp, z_display) = z_time.split_once(' ').context("服务器时间行无效")?;
         let z_calendar = z_display.get(..16).context("服务器时间格式无效")?;
         ensure!(
@@ -9578,6 +10124,33 @@ fn parse_file_times(c_output: &[u8], c_timestamps: &[u64]) -> Result<ServerFileT
         );
         z_formatted.insert(z_timestamp, z_display.to_owned());
     }
+
+    // 兜底路径: 远端缺少 GNU date/Python 3, 仅输出单次 date 与可选 POSIX TZ, 由本机确定性换算.
+    if !z_has_batch_time
+        && let Some(l_now_line) = z_now_local_raw
+    {
+        let (l_now_epoch, l_now_offset, l_now_abbr) = parse_now_local_fallback(l_now_line)?;
+        // 交叉校验: 仅当 POSIX TZ 在当前时刻算出的偏移与远端真实 date 偏移完全一致时才采用, 防止陈旧 /etc/TZ 误导.
+        let l_posix = z_posix_tz_raw
+            .and_then(parse_posix_tz)
+            .filter(|c| c.resolve(l_now_epoch).0 == l_now_offset);
+        for &l_ts in c_timestamps {
+            let (l_off, l_abbr) = match &l_posix {
+                Some(l_tz) => l_tz.resolve(l_ts.min(MAX_FILE_EPOCH_SECS as u64) as i64),
+                None => (l_now_offset, l_now_abbr.as_str()),
+            };
+            z_formatted.insert(l_ts, format_epoch_with_offset(l_ts, l_off, l_abbr));
+        }
+        let l_now_display = match &l_posix {
+            Some(l_tz) => {
+                let (l_off, l_abbr) = l_tz.resolve(l_now_epoch);
+                format_zone_display(l_abbr, l_off)
+            }
+            None => format_zone_display(&l_now_abbr, l_now_offset),
+        };
+        z_current_zone = Some(l_now_display);
+    }
+
     ensure!(
         z_formatted.len() == c_timestamps.len(),
         "服务器没有返回全部文件时间"
@@ -9608,6 +10181,67 @@ fn apply_file_times(
             .unwrap_or(Value::Null);
     }
     (c_times.timezone.clone(), c_times.hint.clone())
+}
+
+// 构造经 sh -s 执行的远端属主名称解析脚本:
+// 正常 Linux 优先走 getent (兼容 LDAP/SSSD/AD 域账号); 缺 getent 或未命中时单次扫描 /etc/passwd 与 /etc/group,
+// 仍未命中的 UID 再回退 id -un (兼容 macOS OpenDirectory).
+fn build_file_owners_script(c_missing: &[(char, u32)]) -> String {
+    let mut z_specs = String::new();
+    for (kind, id) in c_missing {
+        z_specs.push_str(&format!(" {kind}:{id}"));
+    }
+    format!(
+        "LC_ALL=C; export LC_ALL\n\
+has_getent=0; command -v getent >/dev/null 2>&1 && has_getent=1\n\
+miss_u=' '; miss_g=' '\n\
+for spec in{z_specs}; do\n\
+  kind=${{spec%%:*}}; id=${{spec#*:}}; name=\n\
+  if [ \"$has_getent\" -eq 1 ]; then\n\
+    if [ \"$kind\" = U ]; then name=$(getent passwd \"$id\" 2>/dev/null | cut -d: -f1)\n\
+    else name=$(getent group \"$id\" 2>/dev/null | cut -d: -f1); fi\n\
+  fi\n\
+  if [ -n \"$name\" ]; then\n\
+    case \"$name\" in *[!A-Za-z0-9_.@+-]*) name=;; esac\n\
+    printf 'HIPSSH_ID\\t%s\\t%s\\t%s\\n' \"$kind\" \"$id\" \"$name\"\n\
+  elif [ \"$kind\" = U ]; then\n\
+    miss_u=\"${{miss_u}}${{id}} \"\n\
+  else\n\
+    miss_g=\"${{miss_g}}${{id}} \"\n\
+  fi\n\
+done\n\
+if [ \"$miss_u\" != ' ' ] && [ -r /etc/passwd ]; then\n\
+  while IFS=: read -r n _ i _ || [ -n \"$i\" ]; do\n\
+    case \"$i\" in ''|*[!0-9]*) continue;; esac\n\
+    pat=\" $i \"\n\
+    case \"$miss_u\" in *\"$pat\"*)\n\
+      case \"$n\" in *[!A-Za-z0-9_.@+-]*) n=;; esac\n\
+      printf 'HIPSSH_ID\\tU\\t%s\\t%s\\n' \"$i\" \"$n\"\n\
+      miss_u=\"${{miss_u%%$pat*}} ${{miss_u#*$pat}}\"\n\
+      [ \"$miss_u\" = ' ' ] && break\n\
+    ;; esac\n\
+  done < /etc/passwd\n\
+fi\n\
+if [ \"$miss_g\" != ' ' ] && [ -r /etc/group ]; then\n\
+  while IFS=: read -r n _ i _ || [ -n \"$i\" ]; do\n\
+    case \"$i\" in ''|*[!0-9]*) continue;; esac\n\
+    pat=\" $i \"\n\
+    case \"$miss_g\" in *\"$pat\"*)\n\
+      case \"$n\" in *[!A-Za-z0-9_.@+-]*) n=;; esac\n\
+      printf 'HIPSSH_ID\\tG\\t%s\\t%s\\n' \"$i\" \"$n\"\n\
+      miss_g=\"${{miss_g%%$pat*}} ${{miss_g#*$pat}}\"\n\
+      [ \"$miss_g\" = ' ' ] && break\n\
+    ;; esac\n\
+  done < /etc/group\n\
+fi\n\
+if [ \"$has_getent\" -eq 0 ] && [ \"$miss_u\" != ' ' ]; then\n\
+  for id in $miss_u; do\n\
+    name=$(id -un \"$id\" 2>/dev/null)\n\
+    case \"$name\" in *[!A-Za-z0-9_.@+-]*) name=;; esac\n\
+    printf 'HIPSSH_ID\\tU\\t%s\\t%s\\n' \"$id\" \"$name\"\n\
+  done\n\
+fi\n"
+    )
 }
 
 // OPT8: 仅执行远端属主名称查询并写入会话缓存; 返回 true 表示并发抢槽遇 ChannelOpenFailure 需单次串行补查.
@@ -9641,23 +10275,20 @@ async fn fetch_file_owners(
     if z_missing.is_empty() {
         return false;
     }
-    let mut z_specs = String::new();
-    for (kind, id) in &z_missing {
-        z_specs.push_str(&format!(" {kind}:{id}"));
-    }
-    let z_command = format!(
-        "for spec in{z_specs}; do kind=${{spec%%:*}}; id=${{spec#*:}}; if [ \"$kind\" = U ]; then name=$(getent passwd \"$id\" 2>/dev/null | cut -d: -f1); [ -n \"$name\" ] || name=$(id -un \"$id\" 2>/dev/null); else name=$(getent group \"$id\" 2>/dev/null | cut -d: -f1); fi; case \"$name\" in *[!A-Za-z0-9_.@+-]*) name=;; esac; printf 'HIPSSH_ID\\t%s\\t%s\\t%s\\n' \"$kind\" \"$id\" \"$name\"; done"
-    );
+    let z_script = build_file_owners_script(&z_missing);
     // 只有正常退出 (退出码 0) 才算查询成功: 执行被拒绝或中途断开时输出不完整, 不能把漏掉的 ID 长期缓存为"没有名字".
     let z_channel_res = tokio::time::timeout(Duration::from_secs(12), open_channel(c_handle, 12)).await;
     let z_resolved = match z_channel_res {
         Ok(Ok(l_channel)) => {
             let mut l_guard = ClosingChannel(Some(l_channel));
-            tokio::time::timeout(Duration::from_secs(12), exec_collect(&mut l_guard, &z_command, &[], 16 * 1024))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|(l_out, _, l_code)| (l_code == Some(0)).then_some(l_out))
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                exec_collect(&mut l_guard, "sh -s", z_script.as_bytes(), 16 * 1024),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|(l_out, _, l_code)| (l_code == Some(0)).then_some(l_out))
         }
         Ok(Err(err)) if c_defer_refused && channel_open_refused(&err) => return true,
         Ok(Err(_)) | Err(_) => None,
@@ -9896,17 +10527,48 @@ const MONITOR_BOOTSTRAP_CMD: &str = "sh -c 's=;ok=0;while IFS= read -r l;do [ \"
 
 // 经 MONITOR_BOOTSTRAP_CMD 拼接执行的 POSIX 监控脚本 (每行末尾均含显式分号或块关键字, 不使用 # 注释):
 // 1. 启动先检查 /proc 可读性 (不支持返回 42), 外提 getconf PAGESIZE/CLK_TCK 与 awk 探测至循环前仅执行一次 (R4).
-// 2. 输出 HIPSSH_READY 后进入内建 read 阻塞等待 (零远端 sleep fork 开销): 收到 F 采全量含进程, 收到 L 仅采基础与网络, 收到 Q/EOF 立即退出.
+//    仅当 getconf 缺失或返回空 (如 OpenWrt/ImmortalWrt/Alpine/BusyBox) 时, 优先读取内核 ELF 辅助向量 /proc/self/auxv
+//    与 /proc/self/exe 前 6 字节头, 由客户端按真实字宽与字节序解码 AT_PAGESZ / AT_CLKTCK (兼容无 smaps 的精简内核及 64K 页/大小端架构);
+//    若连 hexdump/od 均缺失, 再回退 /proc/self/smaps + uname -m; 仍拿不到则保持安全跳过进程列表, 严禁硬编码 4096.
+// 2. 输出启动参数与 HIPSSH_READY 后进入内建 read 阻塞等待 (零远端 sleep fork 开销): 收到 F 采全量含进程, 收到 L 仅采基础与网络, 收到 Q/EOF 立即退出.
+// 3. 网络段同步枚举 /sys/class/net/*/lower_* 内核依附关系 (纯 shell 内建零 fork), 供客户端按真实层级去重而不堆砌网卡名称黑名单.
 const MONITOR_SCRIPT: &str = concat!(
     "exec 2>/dev/null;\n",
     "[ -r /proc/stat ] && [ -r /proc/meminfo ] || exit 42;\n",
     "PS=$(getconf PAGESIZE 2>/dev/null);\n",
+    "case \"$PS\" in ''|*[!0-9]*) PS=;; esac;\n",
     "CT=$(getconf CLK_TCK 2>/dev/null);\n",
+    "case \"$CT\" in ''|*[!0-9]*) CT=;; esac;\n",
+    "HAS_AUXV=0;\n",
+    "if [ -z \"$PS\" ] || [ -z \"$CT\" ]; then\n",
+    "  if [ -r /proc/self/auxv ] && [ -r /proc/self/exe ]; then\n",
+    "    if command -v hexdump >/dev/null 2>&1; then\n",
+    "      ELF_H=$(dd if=/proc/self/exe bs=6 count=1 2>/dev/null | hexdump -ve '1/1 \"%02x\"');\n",
+    "      AUXV_H=$(hexdump -ve '1/1 \"%02x\"' /proc/self/auxv);\n",
+    "    elif command -v od >/dev/null 2>&1; then\n",
+    "      ELF_H=$(dd if=/proc/self/exe bs=6 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\t\\r\\n');\n",
+    "      AUXV_H=$(od -An -tx1 /proc/self/auxv | tr -d ' \\t\\r\\n');\n",
+    "    fi;\n",
+    "    if [ -n \"$ELF_H\" ] && [ -n \"$AUXV_H\" ]; then\n",
+    "      printf 'HIPSSH_ELF\\t%s\\nHIPSSH_AUXV\\t%s\\n' \"$ELF_H\" \"$AUXV_H\";\n",
+    "      HAS_AUXV=1;\n",
+    "    fi;\n",
+    "  fi;\n",
+    "  if [ -z \"$PS\" ] && [ \"$HAS_AUXV\" -eq 0 ] && [ -r /proc/self/smaps ]; then\n",
+    "    while IFS=' ' read -r k v u; do\n",
+    "      case \"$k:$u\" in KernelPageSize::kB) case \"$v\" in ''|*[!0-9]*) ;; *) [ \"$v\" -gt 0 ] && { PS=$((v*1024)); break; };; esac;; esac;\n",
+    "    done < /proc/self/smaps;\n",
+    "  fi;\n",
+    "  if [ -z \"$CT\" ] && [ \"$HAS_AUXV\" -eq 0 ]; then\n",
+    "    case \"$(uname -m 2>/dev/null)\" in ''|alpha*|ia64*) ;; *) CT=100;; esac;\n",
+    "  fi;\n",
+    "fi;\n",
     "HAS_AWK=0; command -v awk >/dev/null 2>&1 && HAS_AWK=1;\n",
+    "printf 'HIPSSH_PAGE_SIZE\\t%s\\nHIPSSH_CLK_TCK\\t%s\\n' \"$PS\" \"$CT\";\n",
     "printf 'HIPSSH_READY\\n' || exit 0;\n",
     "while IFS= read -r m; do\n",
     "  [ \"$m\" = Q ] && exit 0;\n",
-    "  if [ \"$m\" = F ] && [ -n \"$PS\" ] && [ -n \"$CT\" ]; then\n",
+    "  if [ \"$m\" = F ] && { [ -n \"$PS\" ] && [ -n \"$CT\" ] || [ \"$HAS_AUXV\" -eq 1 ]; }; then\n",
     "    printf 'HIPSSH_PROC_BEGIN\\n';\n",
     "    if [ \"$HAS_AWK\" -eq 1 ]; then\n",
     "      printf '%s\\n' /proc/[0-9]*/stat | awk 'BEGIN{cap=2048;u=0;kn=0;tr=0}{f=$0;s=\"\";while((getline l < f)>0){s=s l}close(f);if(s==\"\")next;p1=index(s,\" (\");if(p1<2)next;pid=substr(s,1,p1-1);rest=substr(s,p1+2);p2=0;off=0;tmp=rest;while((k=index(tmp,\") \"))>0){p2=off+k;off+=k+1;tmp=substr(tmp,k+2)}if(p2<1)next;comm=substr(rest,1,p2-1);gsub(/\\t/,\" \",comm);n=split(substr(rest,p2+2),a,\" \");if(n<22)next;row=\"C\\t\" pid \"\\t\" a[12] \"\\t\" a[13] \"\\t\" a[20] \"\\t\" a[22] \"\\t\" comm;if(a[22]+0>0){if(u<cap){print row;u++}else{tr=1}}else{if(kn<cap){ka[++kn]=row}else{tr=1}}}END{rem=cap-u;if(kn>rem){tr=1;kn=rem}for(j=1;j<=kn;j++){print ka[j]}printf \"HIPSSH_PROC_END\\t%d\\n\",tr}';\n",
@@ -9929,6 +10591,7 @@ const MONITOR_SCRIPT: &str = concat!(
     "  cat /proc/stat /proc/meminfo;\n",
     "  printf 'HIPSSH_NET_BEGIN\\n';\n",
     "  cat /proc/net/dev;\n",
+    "  for d in /sys/class/net/*/lower_*; do [ -e \"$d\" ] && printf 'HIPSSH_NET_LOWER\\t%s\\n' \"${d#/sys/class/net/}\"; done;\n",
     "  printf 'HIPSSH_NET_END\\nHIPSSH_SAMPLE_END\\n' || exit 0;\n",
     "done\n",
     "HIPSSH_SCRIPT_END\n",
@@ -9977,7 +10640,7 @@ async fn monitor_stream(
     let mut z_buffer = Vec::with_capacity(64 * 1024);
     let mut z_exit_code = None;
     // 阶段 1: 写入脚本文本并等待远端回传 HIPSSH_READY, 边写边收避免对端拒绝 exec 或退出 42 时写端遮蔽真实原因.
-    {
+    let (z_startup_page_size, z_startup_clk_tck) = {
         let mut z_script_sent = false;
         let z_started = Instant::now();
         let mut z_write_fut = Box::pin(z_stdin.write_all(MONITOR_SCRIPT.as_bytes()));
@@ -10016,9 +10679,13 @@ async fn monitor_stream(
                         .windows(READY_MARK.len())
                         .position(|c| c == READY_MARK)
                     {
-                        let l_after = l_scan_from + l_rel + READY_MARK.len();
+                        let l_ready_pos = l_scan_from + l_rel;
+                        let l_params = parse_monitor_startup_params(&String::from_utf8_lossy(
+                            &z_buffer[..l_ready_pos],
+                        ));
+                        let l_after = l_ready_pos + READY_MARK.len();
                         z_buffer.drain(..l_after);
-                        break;
+                        break l_params;
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => z_exit_code = Some(exit_status),
@@ -10039,9 +10706,10 @@ async fn monitor_stream(
                 Some(_) => {}
             }
         }
-    }
+    };
 
     // 阶段 2: 请求-应答前后台分级循环. 前台每秒采基础并每 3 秒采进程 ("F"), 后台每秒仅采基础与网络 ("L").
+    let z_can_proc = z_startup_page_size > 0 && z_startup_clk_tck > 0;
     let mut z_previous: Option<ProcSample> = None;
     let mut z_previous_proc: Option<ProcProcessSample> = None;
     let mut z_last_proc_at: Option<Instant> = None;
@@ -10052,7 +10720,8 @@ async fn monitor_stream(
             return Ok(MonitorStreamOutcome::Stopped);
         }
         let z_is_fg = *c_foreground.borrow_and_update();
-        let z_want_proc = z_is_fg
+        let z_want_proc = z_can_proc
+            && z_is_fg
             && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800));
         let z_cmd: &[u8] = if z_want_proc { b"F\n" } else { b"L\n" };
         // 半双工锁步: 发起新一轮请求前清空缓冲, 防止意外噪声污染新帧.
@@ -10160,7 +10829,11 @@ async fn monitor_stream(
                         let l_end = l_scan_from + l_rel;
                         let l_frame_len = l_end - l_offset;
                         ensure!(l_frame_len <= 1024 * 1024, "远端监控采样输出超过1MiB上限");
-                        let l_sample = parse_proc_sample(&String::from_utf8_lossy(&z_buffer[l_offset..l_end]))?;
+                        let l_sample = parse_proc_sample_with_defaults(
+                            &String::from_utf8_lossy(&z_buffer[l_offset..l_end]),
+                            z_startup_page_size,
+                            z_startup_clk_tck,
+                        )?;
                         apply_monitor_sample(c_session, c_gen, &mut z_previous, &mut z_previous_proc, l_sample);
                         *c_sampled = true;
                         z_frame_done = true;
@@ -10199,7 +10872,8 @@ async fn monitor_stream(
         let mut z_next_due = (z_req_at + Duration::from_secs(1))
             .max(z_done_at + Duration::from_millis(200));
         let z_fast_due = z_done_at + Duration::from_millis(400);
-        if !z_is_fg
+        if z_can_proc
+            && !z_is_fg
             && *c_foreground.borrow_and_update()
             && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800))
         {
@@ -10219,7 +10893,8 @@ async fn monitor_stream(
                 l_changed = c_foreground.changed(), if !z_fg_closed => {
                     match l_changed {
                         Ok(()) => {
-                            if *c_foreground.borrow_and_update()
+                            if z_can_proc
+                                && *c_foreground.borrow_and_update()
                                 && z_last_proc_at.is_none_or(|c| c.elapsed() >= Duration::from_millis(2800))
                             {
                                 z_next_due = z_next_due.min(z_fast_due);
@@ -10477,7 +11152,141 @@ fn apply_monitor_error(c_session: &LiveSession, c_gen: u64, err: &anyhow::Error)
     }
 }
 
+fn decode_hex_bytes(c_hex: &str, c_max_bytes: usize) -> Option<Vec<u8>> {
+    let mut z_out = Vec::new();
+    let mut z_hi: Option<u8> = None;
+    for l_b in c_hex.bytes() {
+        if l_b.is_ascii_whitespace() {
+            continue;
+        }
+        let l_nibble = match l_b {
+            b'0'..=b'9' => l_b - b'0',
+            b'a'..=b'f' => l_b - b'a' + 10,
+            b'A'..=b'F' => l_b - b'A' + 10,
+            _ => return None,
+        };
+        if let Some(l_h) = z_hi.take() {
+            if z_out.len() >= c_max_bytes {
+                return None;
+            }
+            z_out.push((l_h << 4) | l_nibble);
+        } else {
+            z_hi = Some(l_nibble);
+        }
+    }
+    if z_hi.is_some() {
+        return None;
+    }
+    Some(z_out)
+}
+
+// 从远端 /proc/self/exe 前 6 字节 ELF 头 (字宽与字节序) 与 /proc/self/auxv 精确解码 AT_PAGESZ (6) 和 AT_CLKTCK (17).
+// 兼容 32/64 位与大小端全部 Linux 架构 (含 ARM64 64K 页与 MIPS 大端路由), 严格校验合理范围, 绝不猜测硬编码值.
+fn parse_elf_auxv(c_elf_hex: &str, c_auxv_hex: &str) -> Option<(Option<u64>, Option<u64>)> {
+    const AT_NULL: u64 = 0;
+    const AT_PAGESZ: u64 = 6;
+    const AT_CLKTCK: u64 = 17;
+    let z_elf = decode_hex_bytes(c_elf_hex, 64)?;
+    if z_elf.len() < 6 || z_elf[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return None;
+    }
+    let z_word_size = match z_elf[4] {
+        1 => 4usize,
+        2 => 8usize,
+        _ => return None,
+    };
+    let z_little_endian = match z_elf[5] {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let z_auxv = decode_hex_bytes(c_auxv_hex, 64 * 1024)?;
+    let z_pair_size = z_word_size * 2;
+    if z_auxv.len() < z_pair_size {
+        return None;
+    }
+    let z_read_word = |c_bytes: &[u8]| -> u64 {
+        match (z_word_size, z_little_endian) {
+            (4, true) => u32::from_le_bytes([c_bytes[0], c_bytes[1], c_bytes[2], c_bytes[3]]) as u64,
+            (4, false) => u32::from_be_bytes([c_bytes[0], c_bytes[1], c_bytes[2], c_bytes[3]]) as u64,
+            (8, true) => u64::from_le_bytes([
+                c_bytes[0], c_bytes[1], c_bytes[2], c_bytes[3],
+                c_bytes[4], c_bytes[5], c_bytes[6], c_bytes[7],
+            ]),
+            _ => u64::from_be_bytes([
+                c_bytes[0], c_bytes[1], c_bytes[2], c_bytes[3],
+                c_bytes[4], c_bytes[5], c_bytes[6], c_bytes[7],
+            ]),
+        }
+    };
+    let mut z_page_size = None;
+    let mut z_clk_tck = None;
+    for l_chunk in z_auxv.chunks_exact(z_pair_size) {
+        let l_kind = z_read_word(&l_chunk[..z_word_size]);
+        let l_val = z_read_word(&l_chunk[z_word_size..]);
+        if l_kind == AT_NULL {
+            break;
+        }
+        if l_kind == AT_PAGESZ
+            && (4096..=1_048_576).contains(&l_val)
+            && l_val.is_power_of_two()
+        {
+            z_page_size = Some(l_val);
+        } else if l_kind == AT_CLKTCK && (1..=10_000).contains(&l_val) {
+            z_clk_tck = Some(l_val);
+        }
+    }
+    Some((z_page_size, z_clk_tck))
+}
+
+fn parse_monitor_startup_params(c_text: &str) -> (u64, u64) {
+    let mut z_page_size = 0u64;
+    let mut z_clk_tck = 0u64;
+    let mut z_elf_hex: Option<&str> = None;
+    let mut z_auxv_hex: Option<&str> = None;
+    for l_line in c_text.lines() {
+        if let Some(l_val) = l_line.strip_prefix("HIPSSH_PAGE_SIZE\t") {
+            if let Ok(l_ps) = l_val.trim().parse::<u64>()
+                && l_ps > 0
+            {
+                z_page_size = l_ps;
+            }
+        } else if let Some(l_val) = l_line.strip_prefix("HIPSSH_CLK_TCK\t") {
+            if let Ok(l_ct) = l_val.trim().parse::<u64>()
+                && l_ct > 0
+            {
+                z_clk_tck = l_ct;
+            }
+        } else if let Some(l_val) = l_line.strip_prefix("HIPSSH_ELF\t") {
+            z_elf_hex = Some(l_val.trim());
+        } else if let Some(l_val) = l_line.strip_prefix("HIPSSH_AUXV\t") {
+            z_auxv_hex = Some(l_val.trim());
+        }
+    }
+    if (z_page_size == 0 || z_clk_tck == 0)
+        && let (Some(l_elf), Some(l_auxv)) = (z_elf_hex, z_auxv_hex)
+        && let Some((l_ps, l_ct)) = parse_elf_auxv(l_elf, l_auxv)
+    {
+        if z_page_size == 0 {
+            z_page_size = l_ps.unwrap_or(0);
+        }
+        if z_clk_tck == 0 {
+            z_clk_tck = l_ct.unwrap_or(0);
+        }
+    }
+    (z_page_size, z_clk_tck)
+}
+
+#[cfg(test)]
 fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
+    parse_proc_sample_with_defaults(c_text, 0, 0)
+}
+
+fn parse_proc_sample_with_defaults(
+    c_text: &str,
+    c_default_page_size: u64,
+    c_default_clk_tck: u64,
+) -> Result<ProcSample> {
     ensure!(c_text.lines().any(|c| c == "HIPSSH_NET_END"), "远端监控采样未完整返回");
     let z_has_processes = c_text.lines().any(|c| c.starts_with("HIPSSH_PROC_END\t"));
     let mut z_uptime = None;
@@ -10494,15 +11303,17 @@ fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
     let mut z_cached = 0;
     let mut z_sreclaimable = 0;
     let mut z_shmem = 0;
-    // 优先保留非虚拟网卡再补虚拟网卡, 防止 Docker/K8s 大量 veth 把物理主网卡挤出 32 槽上限.
-    let mut z_primary_interfaces = Vec::new();
+    // 先分桶收集非虚拟口 (最多 256 个) 与虚拟口 (最多 33 个), 再结合内核 lower_* 依附关系把底层主网卡排在最前,
+    // 防止容器 veth 或多口交换机 DSA/VLAN 子接口把物理主网卡挤出 32 槽上限.
+    let mut z_non_virtual_interfaces = Vec::new();
     let mut z_virtual_interfaces = Vec::new();
+    let mut z_net_lowers: Vec<(String, String)> = Vec::new();
     let mut z_interfaces_overflow = false;
     let mut z_raw_processes: Vec<(bool, &str)> = Vec::new();
     let mut z_processes = Vec::new();
     let mut z_processes_truncated = false;
-    let mut z_page_size = 0u64;
-    let mut z_clock_ticks = 0u64;
+    let mut z_page_size = c_default_page_size;
+    let mut z_clock_ticks = c_default_clk_tck;
     let mut z_in_net = false;
     for line in c_text.lines() {
         if let Some(z_compact) = line.strip_prefix("C\t") {
@@ -10530,11 +11341,19 @@ fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
             continue;
         }
         if let Some(z_value) = line.strip_prefix("HIPSSH_PAGE_SIZE\t") {
-            z_page_size = z_value.trim().parse().unwrap_or(0);
+            if let Ok(l_ps) = z_value.trim().parse::<u64>()
+                && l_ps > 0
+            {
+                z_page_size = l_ps;
+            }
             continue;
         }
         if let Some(z_value) = line.strip_prefix("HIPSSH_CLK_TCK\t") {
-            z_clock_ticks = z_value.trim().parse().unwrap_or(0);
+            if let Ok(l_ct) = z_value.trim().parse::<u64>()
+                && l_ct > 0
+            {
+                z_clock_ticks = l_ct;
+            }
             continue;
         }
         if line == "HIPSSH_NET_BEGIN" {
@@ -10549,6 +11368,28 @@ fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
             continue;
         }
         if z_in_net {
+            if let Some(z_rel) = line.strip_prefix("HIPSSH_NET_LOWER\t") {
+                if z_net_lowers.len() < 512
+                    && let Some((l_upper, l_lower)) = z_rel.split_once("/lower_")
+                {
+                    let l_upper: String = l_upper
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect();
+                    let l_lower: String = l_lower
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect();
+                    if !l_upper.is_empty() && !l_lower.is_empty() && l_upper != l_lower {
+                        z_net_lowers.push((l_upper, l_lower));
+                    }
+                }
+                continue;
+            }
             if let Some((z_name, z_values)) = line.rsplit_once(':') {
                 let z_name = z_name.trim();
                 if z_name != "lo" && !z_name.is_empty() {
@@ -10566,14 +11407,16 @@ fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
                             name: l_clean_name,
                             rx_bytes: z_values[0],
                             tx_bytes: z_values[8],
+                            layered: false,
                         };
-                        let l_target = if is_virtual_interface(&l_sample.name) {
-                            &mut z_virtual_interfaces
-                        } else {
-                            &mut z_primary_interfaces
-                        };
-                        if l_target.len() < 33 {
-                            l_target.push(l_sample);
+                        if is_virtual_interface(&l_sample.name) {
+                            if z_virtual_interfaces.len() < 33 {
+                                z_virtual_interfaces.push(l_sample);
+                            } else {
+                                z_interfaces_overflow = true;
+                            }
+                        } else if z_non_virtual_interfaces.len() < 256 {
+                            z_non_virtual_interfaces.push(l_sample);
                         } else {
                             z_interfaces_overflow = true;
                         }
@@ -10654,7 +11497,42 @@ fn parse_proc_sample(c_text: &str) -> Result<ProcSample> {
     } else {
         z_processes_truncated = false;
     }
+    let mut z_layered_names = std::collections::HashSet::new();
+    if !z_net_lowers.is_empty() {
+        let l_present_names: std::collections::HashSet<&str> = z_non_virtual_interfaces
+            .iter()
+            .chain(z_virtual_interfaces.iter())
+            .map(|c| c.name.as_str())
+            .collect();
+        for (l_upper, l_lower) in &z_net_lowers {
+            if l_lower != "lo" && l_present_names.contains(l_lower.as_str()) {
+                z_layered_names.insert(l_upper.as_str());
+            }
+        }
+    }
+    let mut z_primary_interfaces = Vec::new();
+    let mut z_layered_interfaces = Vec::new();
+    for mut l_iface in z_non_virtual_interfaces {
+        if z_layered_names.contains(l_iface.name.as_str()) {
+            l_iface.layered = true;
+            if z_layered_interfaces.len() < 33 {
+                z_layered_interfaces.push(l_iface);
+            } else {
+                z_interfaces_overflow = true;
+            }
+        } else if z_primary_interfaces.len() < 33 {
+            z_primary_interfaces.push(l_iface);
+        } else {
+            z_interfaces_overflow = true;
+        }
+    }
+    for l_iface in &mut z_virtual_interfaces {
+        if z_layered_names.contains(l_iface.name.as_str()) {
+            l_iface.layered = true;
+        }
+    }
     let mut z_interfaces = z_primary_interfaces;
+    z_interfaces.extend(z_layered_interfaces);
     z_interfaces.extend(z_virtual_interfaces);
     let z_interfaces_truncated = z_interfaces_overflow || z_interfaces.len() > 32;
     z_interfaces.truncate(32);
@@ -10806,13 +11684,25 @@ fn build_process_metrics(
     z_result
 }
 
-// 识别容器/网桥/虚拟化/VPN 虚拟网卡: 默认"全部网卡"总速率优先汇总非虚拟主网卡, 避免 Docker/K8s/VPN 下 2x-3x 重复计流.
+// 识别无内核 lower_* 依附关系的容器/VPN/L3 隧道/虚拟代理网卡:
+// 二层叠加接口 (如 DSA lan4->eth0、网桥 br-lan/br0/vmbr0、Bond、VLAN) 优先由内核 /sys/class/net/*/lower_* 实测去重,
+// 此处仅保留无 lower_* 关系的常规虚拟与隧道前缀, 避免堆砌网卡名称黑名单; 所有接口均保留在下拉列表中供单选查看.
 fn is_virtual_interface(c_name: &str) -> bool {
+    // 802.1Q VLAN 子接口 (如 eth0.1、eth0.2) 在无 /sys 时仍可安全识别为叠加口.
+    if c_name.contains('.') {
+        return true;
+    }
     const VIRTUAL_PREFIXES: &[&str] = &[
         "veth", "docker", "br-", "virbr", "cni", "flannel", "calico", "cali",
         "podman", "tun", "tap", "wg", "tailscale", "utun", "kube-ipvs", "vnet",
+        "ppp", "ifb", "sit", "gre", "ip6tnl", "ip6gre", "erspan",
+        "teql", "dummy", "zt", "mihomo", "Meta", "sing-",
     ];
     VIRTUAL_PREFIXES.iter().any(|c| c_name.starts_with(c))
+}
+
+fn is_secondary_interface(c_sample: &InterfaceSample) -> bool {
+    c_sample.layered || is_virtual_interface(&c_sample.name)
 }
 
 fn build_interface_metrics(
@@ -10822,11 +11712,11 @@ fn build_interface_metrics(
 ) -> (Vec<InterfaceMetric>, u64, u64) {
     let mut z_rx_total = 0u64;
     let mut z_tx_total = 0u64;
-    // 若存在至少一张非虚拟网卡则仅汇总非虚拟网卡; 纯容器/纯 VPN 主机全部匹配虚拟前缀时自动回退为全部非 lo 接口汇总.
+    // 若存在至少一张主网卡 (既非虚拟前缀也非内核 lower_* 依附口) 则仅汇总主网卡; 全部为次级接口时自动回退为全部非 lo 接口汇总.
     let z_has_primary = c_current
         .iter()
         .take(32)
-        .any(|c| !is_virtual_interface(&c.name));
+        .any(|c| !is_secondary_interface(c));
     let z_interfaces = c_current
         .iter()
         .take(32)
@@ -10847,7 +11737,7 @@ fn build_interface_metrics(
                     (z_rx, z_tx)
                 })
                 .unwrap_or((0, 0));
-            if !z_has_primary || !is_virtual_interface(&current.name) {
+            if !z_has_primary || !is_secondary_interface(current) {
                 z_rx_total = z_rx_total.saturating_add(z_rx_rate);
                 z_tx_total = z_tx_total.saturating_add(z_tx_rate);
             }
@@ -10871,21 +11761,24 @@ mod tests {
         AUTO_RECONNECT_MAX_ATTEMPTS, AUTO_RECONNECT_STABLE_SECS, AutoReconnectCheck, Backend,
         InterfaceSample, MONITOR_BOOTSTRAP_CMD, MONITOR_SCRIPT, MonitorData, MonitorHistory, ResumeSessionIdentity,
         SshLinkState, Task, Terminal, TerminalColor, ansi_rgb, apply_directory_progress_snapshot,
-        apply_progress_update, auto_reconnect_delay_ms, build_interface_metrics,
-        build_posix_cp_script, build_posix_rm_script, check_local_download_metadata,
-        collect_viewport_runs, color_hex, ensure_task_running_locked, is_browse_retryable,
-        is_permanent_monitor_exit, is_pool_retired, is_transfer_cancelled, is_transfer_retryable,
-        is_virtual_interface, is_windows_reserved_name, line_pending, mcp_cursor_sequence,
-        mcp_monitor_summary, next_auto_reconnect_streak, normalize_terminal_command,
-        parse_osc7_cwd, parse_proc_sample, posix_single_quote, read_directory_pages,
-        read_remote_entries, remote_part_path, run_data, runs_to_json, select_screen_cells,
-        should_auto_reconnect, sleep_gap_secs, strip_bracketed_paste_end, strip_verbatim_str,
-        trim_file_time_cache, validate_windows_path_segment, watch_sleep_duration,
+        apply_progress_update, auto_reconnect_delay_ms, build_file_owners_script,
+        build_interface_metrics, build_posix_cp_script, build_posix_rm_script,
+        check_local_download_metadata, collect_viewport_runs, color_hex,
+        ensure_task_running_locked, is_browse_retryable, is_permanent_monitor_exit,
+        is_pool_retired, is_sftp_subsystem_unavailable, is_transfer_cancelled,
+        is_transfer_retryable, is_virtual_interface, is_windows_reserved_name, line_pending,
+        mcp_cursor_sequence, mcp_monitor_summary, next_auto_reconnect_streak,
+        normalize_terminal_command, parse_elf_auxv, parse_file_times,
+        parse_monitor_startup_params, parse_osc7_cwd, parse_posix_tz, parse_proc_sample,
+        parse_proc_sample_with_defaults, posix_single_quote, read_directory_pages, read_remote_entries,
+        remote_part_path, run_data, runs_to_json, select_screen_cells, should_auto_reconnect,
+        sleep_gap_secs, strip_bracketed_paste_end, strip_verbatim_str, trim_file_time_cache,
+        validate_windows_path_segment, watch_sleep_duration,
     };
     use crate::transfer::{
         PoolError,
         resume::{part_tag_for, stable_short_hash},
-        sftp::{MockFs, MockSftp, SftpClient},
+        sftp::{MockFs, MockSftp, SftpClient, SftpError},
         telemetry::clamp_pre_commit_bytes,
         transport::interleave_happy_eyeballs_addrs,
     };
@@ -11900,10 +12793,10 @@ mod tests {
         assert!(!is_virtual_interface("enp0s3"));
 
         // 1) 混合宿主机: 默认汇总仅统计 eth0, 不叠加 docker0/veth/wg0 的 2x-3x 重复流量; 单网卡仍保留完整速率.
-        let z_old_eth = InterfaceSample { name: "eth0".into(), rx_bytes: 1000, tx_bytes: 2000 };
-        let z_old_doc = InterfaceSample { name: "docker0".into(), rx_bytes: 1000, tx_bytes: 2000 };
-        let z_old_veth = InterfaceSample { name: "vethab12".into(), rx_bytes: 1000, tx_bytes: 2000 };
-        let z_old_wg = InterfaceSample { name: "wg0".into(), rx_bytes: 500, tx_bytes: 500 };
+        let z_old_eth = InterfaceSample { name: "eth0".into(), rx_bytes: 1000, tx_bytes: 2000, layered: false };
+        let z_old_doc = InterfaceSample { name: "docker0".into(), rx_bytes: 1000, tx_bytes: 2000, layered: false };
+        let z_old_veth = InterfaceSample { name: "vethab12".into(), rx_bytes: 1000, tx_bytes: 2000, layered: false };
+        let z_old_wg = InterfaceSample { name: "wg0".into(), rx_bytes: 500, tx_bytes: 500, layered: false };
         let z_old_map: HashMap<&str, &InterfaceSample> = [
             ("eth0", &z_old_eth),
             ("docker0", &z_old_doc),
@@ -11913,10 +12806,10 @@ mod tests {
         .into_iter()
         .collect();
         let z_cur = vec![
-            InterfaceSample { name: "eth0".into(), rx_bytes: 2000, tx_bytes: 5000 },
-            InterfaceSample { name: "docker0".into(), rx_bytes: 2000, tx_bytes: 5000 },
-            InterfaceSample { name: "vethab12".into(), rx_bytes: 2000, tx_bytes: 5000 },
-            InterfaceSample { name: "wg0".into(), rx_bytes: 1500, tx_bytes: 1500 },
+            InterfaceSample { name: "eth0".into(), rx_bytes: 2000, tx_bytes: 5000, layered: false },
+            InterfaceSample { name: "docker0".into(), rx_bytes: 2000, tx_bytes: 5000, layered: false },
+            InterfaceSample { name: "vethab12".into(), rx_bytes: 2000, tx_bytes: 5000, layered: false },
+            InterfaceSample { name: "wg0".into(), rx_bytes: 1500, tx_bytes: 1500, layered: false },
         ];
         let (z_ifaces, z_rx, z_tx) = build_interface_metrics(&z_cur, &z_old_map, 1.0);
         assert_eq!(z_ifaces.len(), 4);
@@ -11924,14 +12817,14 @@ mod tests {
         assert_eq!(z_ifaces.iter().find(|c| c.name == "wg0").unwrap().rx_bytes_per_sec, 1000);
 
         // 2) 全虚拟接口环境 (如容器/仅 tun): 自动回退为汇总全部非 lo 接口.
-        let z_virt_old_a = InterfaceSample { name: "tun0".into(), rx_bytes: 100, tx_bytes: 200 };
-        let z_virt_old_b = InterfaceSample { name: "veth0".into(), rx_bytes: 300, tx_bytes: 400 };
+        let z_virt_old_a = InterfaceSample { name: "tun0".into(), rx_bytes: 100, tx_bytes: 200, layered: false };
+        let z_virt_old_b = InterfaceSample { name: "veth0".into(), rx_bytes: 300, tx_bytes: 400, layered: false };
         let z_virt_map: HashMap<&str, &InterfaceSample> = [("tun0", &z_virt_old_a), ("veth0", &z_virt_old_b)]
             .into_iter()
             .collect();
         let z_virt_cur = vec![
-            InterfaceSample { name: "tun0".into(), rx_bytes: 600, tx_bytes: 700 },
-            InterfaceSample { name: "veth0".into(), rx_bytes: 1300, tx_bytes: 1400 },
+            InterfaceSample { name: "tun0".into(), rx_bytes: 600, tx_bytes: 700, layered: false },
+            InterfaceSample { name: "veth0".into(), rx_bytes: 1300, tx_bytes: 1400, layered: false },
         ];
         let (_, z_vrx, z_vtx) = build_interface_metrics(&z_virt_cur, &z_virt_map, 1.0);
         assert_eq!((z_vrx, z_vtx), (1500, 1500));
@@ -12510,5 +13403,332 @@ mod tests {
         assert!(z_joined.contains("printf 'HIPSSH_READY\\n'"));
         assert!(z_joined.contains("[ \"$m\" = Q ] && exit 0;"));
         assert!(z_joined.contains("[ \"$m\" = F ]"));
+    }
+
+    #[test]
+    fn file_times_gnu_path_unchanged_and_fallback_posix_tz_and_offset() {
+        // 1) 主力外网 Linux (GNU date/Python 3 批量路径) 输出格式与结果保持原样.
+        let z_ts_list = [1_704_067_200u64, 1_719_792_000u64];
+        let z_gnu_out = concat!(
+            "HIPSSH_ZONE Asia/Shanghai\n",
+            "HIPSSH_TIME 1798059599 2026-12-24 04:59 CST +0800\n",
+            "HIPSSH_TIME 1704067200 2024-01-01 08:00 CST +0800\n",
+            "HIPSSH_TIME 1719792000 2024-07-01 08:00 CST +0800\n",
+        );
+        let z_gnu = parse_file_times(z_gnu_out.as_bytes(), &z_ts_list).expect("GNU date 输出应正常解析");
+        assert_eq!(z_gnu.timezone.as_deref(), Some("Asia/Shanghai (CST +0800)"));
+        assert_eq!(z_gnu.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 08:00 CST +0800"));
+        assert_eq!(z_gnu.formatted.get(&1_719_792_000).map(String::as_str), Some("2024-07-01 08:00 CST +0800"));
+
+        // 2) OpenWrt / ImmortalWrt 兜底 (无 GNU date/Python 3, /etc/TZ=CST-8 + 单次 date), 含非空目录与空目录 (/root).
+        let z_owrt_out = concat!(
+            "HIPSSH_ZONE Asia/Shanghai\n",
+            "HIPSSH_POSIX_TZ CST-8\n",
+            "HIPSSH_NOW_LOCAL 1798059599 2026-12-24 04:59:59 CST +0800\n",
+        );
+        let z_owrt = parse_file_times(z_owrt_out.as_bytes(), &z_ts_list).expect("OpenWrt CST-8 兜底应解析成功");
+        assert_eq!(z_owrt.timezone.as_deref(), Some("Asia/Shanghai (CST +0800)"));
+        assert_eq!(z_owrt.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 08:00 CST +0800"));
+        assert_eq!(z_owrt.formatted.get(&1_719_792_000).map(String::as_str), Some("2024-07-01 08:00 CST +0800"));
+        assert!(z_owrt.hint.is_none());
+
+        let z_owrt_empty = parse_file_times(z_owrt_out.as_bytes(), &[]).expect("空目录应正常解析服务器时区");
+        assert_eq!(z_owrt_empty.timezone.as_deref(), Some("Asia/Shanghai (CST +0800)"));
+        assert!(z_owrt_empty.formatted.is_empty());
+
+        // 3) 北半球夏令时 POSIX TZ (EST5EDT,M3.2.0,M11.1.0): 冬令时 -0500, 夏令时 -0400, 负偏移跨 1970 边界准确.
+        let z_us_ts = [0u64, 1_704_067_200u64, 1_719_792_000u64];
+        let z_us_out = concat!(
+            "HIPSSH_ZONE America/New_York\n",
+            "HIPSSH_POSIX_TZ EST5EDT,M3.2.0,M11.1.0\n",
+            "HIPSSH_NOW_LOCAL 1704067200 2023-12-31 19:00:00 EST -0500\n",
+        );
+        let z_us = parse_file_times(z_us_out.as_bytes(), &z_us_ts).expect("美东夏令时 POSIX TZ 应解析成功");
+        assert_eq!(z_us.formatted.get(&0).map(String::as_str), Some("1969-12-31 19:00 EST -0500"));
+        assert_eq!(z_us.formatted.get(&1_704_067_200).map(String::as_str), Some("2023-12-31 19:00 EST -0500"));
+        assert_eq!(z_us.formatted.get(&1_719_792_000).map(String::as_str), Some("2024-06-30 20:00 EDT -0400"));
+
+        // 4) 南半球跨年夏令时 POSIX TZ (AEST-10AEDT,M10.1.0,M4.1.0/3): 1 月为夏令时 +1100, 7 月为冬令时 +1000.
+        let z_au_out = concat!(
+            "HIPSSH_ZONE Australia/Sydney\n",
+            "HIPSSH_POSIX_TZ AEST-10AEDT,M10.1.0,M4.1.0/3\n",
+            "HIPSSH_NOW_LOCAL 1704067200 2024-01-01 11:00:00 AEDT +1100\n",
+        );
+        let z_au = parse_file_times(z_au_out.as_bytes(), &z_ts_list).expect("南半球夏令时 POSIX TZ 应解析成功");
+        assert_eq!(z_au.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 11:00 AEDT +1100"));
+        assert_eq!(z_au.formatted.get(&1_719_792_000).map(String::as_str), Some("2024-07-01 10:00 AEST +1000"));
+
+        // 5) 交叉校验防错选: 陈旧 /etc/TZ (UTC0) 与实测 date (+0800) 冲突时自动弃用陈旧 /etc/TZ, 信任实测偏移.
+        let z_stale_tz_out = concat!(
+            "HIPSSH_ZONE \n",
+            "HIPSSH_POSIX_TZ UTC0\n",
+            "HIPSSH_NOW_LOCAL 1704067200 2024-01-01 08:00:00 CST +0800\n",
+        );
+        let z_stale = parse_file_times(z_stale_tz_out.as_bytes(), &[1_704_067_200]).expect("冲突时应回退单次 date 偏移");
+        assert_eq!(z_stale.timezone.as_deref(), Some("CST +0800"));
+        assert_eq!(z_stale.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 08:00 CST +0800"));
+
+        // 6) 极旧 BusyBox 不支持 %z (原样输出 "%z") 时, 用同一次 date 的墙钟与 %s 精确算出 +0800 偏移.
+        let z_no_pct_z = concat!(
+            "HIPSSH_ZONE \n",
+            "HIPSSH_POSIX_TZ \n",
+            "HIPSSH_NOW_LOCAL 1704067200 2024-01-01 08:00:00 CST %z\n",
+        );
+        let z_legacy = parse_file_times(z_no_pct_z.as_bytes(), &[1_704_067_200]).expect("缺 %z 时应由墙钟与 %s 推出精确偏移");
+        assert_eq!(z_legacy.timezone.as_deref(), Some("CST +0800"));
+        assert_eq!(z_legacy.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 08:00 CST +0800"));
+
+        // 7) 尖括号缩写、半小时偏移与非法/无规则夏令时拒绝测试.
+        assert_eq!(parse_posix_tz("<+08>-8").unwrap().std_utc_offset, 8 * 3600);
+        assert_eq!(parse_posix_tz("IST-5:30").unwrap().std_utc_offset, 5 * 3600 + 1800);
+        assert!(parse_posix_tz("EST5EDT").is_none(), "无切换规则的夏令时缩写不得猜测规则");
+        assert!(parse_posix_tz("Asia/Shanghai").is_none(), "IANA 时区名不得误解析为 POSIX TZ");
+        assert!(parse_posix_tz(":Asia/Shanghai").is_none());
+
+        // 8) 精确夏令时切换边界 (切换前 1 秒 vs 切换瞬间)、M.5.d (4/5 周月)、J<n> (闰/平年)、<n> 与负/超 24h 切换时刻.
+        // 2024-03-10 02:00 EST (-0500) = 2024-03-10 07:00:00 UTC = 1_710_054_000.
+        // 2024-11-03 02:00 EDT (-0400) = 2024-11-03 06:00:00 UTC = 1_730_613_600.
+        let z_us_tz = parse_posix_tz("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        assert_eq!(z_us_tz.resolve(1_710_053_999), (-5 * 3600, "EST"));
+        assert_eq!(z_us_tz.resolve(1_710_054_000), (-4 * 3600, "EDT"));
+        assert_eq!(z_us_tz.resolve(1_730_613_599), (-4 * 3600, "EDT"));
+        assert_eq!(z_us_tz.resolve(1_730_613_600), (-5 * 3600, "EST"));
+
+        // M3.5.0: 2024 年 3 月有 5 个周日 (3 月 31 日); 2023 年 3 月只有 4 个周日 (3 月 26 日).
+        let z_eu_tz = parse_posix_tz("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // 2024-03-31 01:00 UTC (02:00 CET) = 1_711_846_800; 2023-03-26 01:00 UTC = 1_679_792_400.
+        assert_eq!(z_eu_tz.resolve(1_711_846_799), (3600, "CET"));
+        assert_eq!(z_eu_tz.resolve(1_711_846_800), (7200, "CEST"));
+        assert_eq!(z_eu_tz.resolve(1_679_792_399), (3600, "CET"));
+        assert_eq!(z_eu_tz.resolve(1_679_792_400), (7200, "CEST"));
+
+        // J60 (闰年/平年均为 3 月 1 日) vs 零基 59 (闰年为 2 月 29 日, 平年为 3 月 1 日).
+        let z_j_tz = parse_posix_tz("STD0DST,J60/0,J300/0").unwrap();
+        // 2024 (闰年) 2024-02-29 23:59:59 UTC = 1_709_251_199; 2024-03-01 00:00:00 UTC = 1_709_251_200.
+        assert_eq!(z_j_tz.resolve(1_709_251_199), (0, "STD"));
+        assert_eq!(z_j_tz.resolve(1_709_251_200), (3600, "DST"));
+        let z_z_tz = parse_posix_tz("STD0DST,59/0,300/0").unwrap();
+        // 2024 (闰年) 2024-02-29 00:00:00 UTC = 1_709_164_800.
+        assert_eq!(z_z_tz.resolve(1_709_164_799), (0, "STD"));
+        assert_eq!(z_z_tz.resolve(1_709_164_800), (3600, "DST"));
+
+        // 负时刻与 >=24h 切换时刻 (如格陵兰 M3.5.0/-1、圣地亚哥 M9.1.6/24).
+        let z_gl_tz = parse_posix_tz("<-03>3<-02>,M3.5.0/-1,M10.5.0/0").unwrap();
+        // 2024-03-31 00:00 - 1h = 2024-03-30 23:00 (-0300) = 2024-03-31 02:00:00 UTC = 1_711_850_400.
+        assert_eq!(z_gl_tz.resolve(1_711_850_399), (-3 * 3600, "-03"));
+        assert_eq!(z_gl_tz.resolve(1_711_850_400), (-2 * 3600, "-02"));
+        let z_cl_tz = parse_posix_tz("<-04>4<-03>,M9.1.6/24,M4.1.6/24").unwrap();
+        // 2024-09-07 24:00 (-0400) = 2024-09-08 04:00:00 UTC = 1_725_768_000.
+        assert_eq!(z_cl_tz.resolve(1_725_767_999), (-4 * 3600, "-04"));
+        assert_eq!(z_cl_tz.resolve(1_725_768_000), (-3 * 3600, "-03"));
+
+        // 9) 极端/畸形输入安全边界: 超大 u64 时间戳不溢出 (负偏移扣减 5h, 正偏移钳位到 9999-12-31 23:59),
+        // 越界 epoch 与非数字日期格式严格拒绝, 空/%Z 不重复输出偏移.
+        let z_huge_us = parse_file_times(z_us_out.as_bytes(), &[u64::MAX]).expect("超大 u64 负偏移应安全钳位不溢出");
+        assert_eq!(z_huge_us.formatted.get(&u64::MAX).map(String::as_str), Some("9999-12-31 18:59 EST -0500"));
+        let z_huge_cn = parse_file_times(z_owrt_out.as_bytes(), &[u64::MAX]).expect("超大 u64 正偏移应安全钳位不溢出");
+        assert_eq!(z_huge_cn.formatted.get(&u64::MAX).map(String::as_str), Some("9999-12-31 23:59 CST +0800"));
+
+        let z_bad_epoch_min = format!("HIPSSH_ZONE \nHIPSSH_NOW_LOCAL {} 2024-01-01 08:00:00 CST\n", i64::MIN);
+        assert!(parse_file_times(z_bad_epoch_min.as_bytes(), &[]).is_err());
+        let z_bad_epoch_max = format!("HIPSSH_ZONE \nHIPSSH_POSIX_TZ EST5EDT,M3.2.0,M11.1.0\nHIPSSH_NOW_LOCAL {} 2024-01-01 08:00:00 EST -0500\n", i64::MAX);
+        assert!(parse_file_times(z_bad_epoch_max.as_bytes(), &[]).is_err());
+        let z_bad_sign_date = "HIPSSH_ZONE \nHIPSSH_NOW_LOCAL 1704067200 2024-+1-+1 +0:+0:+0 UTC +0000\n";
+        assert!(parse_file_times(z_bad_sign_date.as_bytes(), &[]).is_err());
+
+        let z_empty_abbr = concat!(
+            "HIPSSH_ZONE \n",
+            "HIPSSH_POSIX_TZ \n",
+            "HIPSSH_NOW_LOCAL 1704067200 2024-01-01 08:00:00 %Z +0800\n",
+        );
+        let z_no_dup = parse_file_times(z_empty_abbr.as_bytes(), &[1_704_067_200]).expect("空缩写不应重复拼接偏移");
+        assert_eq!(z_no_dup.timezone.as_deref(), Some("+0800"));
+        assert_eq!(z_no_dup.formatted.get(&1_704_067_200).map(String::as_str), Some("2024-01-01 08:00 +0800"));
+    }
+
+    #[test]
+    fn file_owners_script_keeps_getent_and_adds_etc_fallback() {
+        let z_script = build_file_owners_script(&[('U', 0), ('G', 0), ('U', 65534)]);
+        assert!(z_script.contains("command -v getent"));
+        assert!(z_script.contains("getent passwd"));
+        assert!(z_script.contains("getent group"));
+        assert!(z_script.contains("/etc/passwd"));
+        assert!(z_script.contains("/etc/group"));
+        assert!(z_script.contains("id -un"));
+        assert!(z_script.contains(" U:0 G:0 U:65534"));
+    }
+
+    #[test]
+    fn monitor_script_auxv_and_smaps_fallback_and_elf_auxv_decoding() {
+        let z_loop_pos = MONITOR_SCRIPT
+            .find("while IFS= read -r m; do")
+            .expect("监控脚本应包含采样主循环");
+        let z_ps_pos = MONITOR_SCRIPT.find("getconf PAGESIZE").expect("应保留 getconf PAGESIZE");
+        let z_ct_pos = MONITOR_SCRIPT.find("getconf CLK_TCK").expect("应保留 getconf CLK_TCK");
+        let z_auxv_pos = MONITOR_SCRIPT.find("/proc/self/auxv").expect("应包含 /proc/self/auxv 兜底");
+        let z_smaps_pos = MONITOR_SCRIPT.find("/proc/self/smaps").expect("应保留 /proc/self/smaps 二级兜底");
+        let z_uname_pos = MONITOR_SCRIPT.find("uname -m").expect("应保留 uname -m 二级兜底");
+        assert!(z_ps_pos < z_auxv_pos && z_ct_pos < z_auxv_pos && z_auxv_pos < z_loop_pos, "auxv 兜底必须位于 getconf 之后且外提至循环前");
+        assert!(z_auxv_pos < z_smaps_pos && z_smaps_pos < z_loop_pos, "smaps 二级兜底应位于 auxv 之后");
+        assert!(z_auxv_pos < z_uname_pos && z_uname_pos < z_loop_pos, "uname 二级兜底应位于 auxv 之后");
+        assert!(MONITOR_SCRIPT.contains("HIPSSH_NET_LOWER"), "监控脚本应采集内核 lower_* 网卡层级关系");
+
+        // 1) 64 位小端 ARM64 (ImmortalWrt N30 Pro 实测向量): AT_PAGESZ=4096, AT_CLKTCK=100.
+        let z_n30_auxv = concat!(
+            "0600000000000000", "0010000000000000", // AT_PAGESZ = 4096
+            "1100000000000000", "6400000000000000", // AT_CLKTCK = 100
+            "0000000000000000", "0000000000000000", // AT_NULL
+        );
+        assert_eq!(parse_elf_auxv("7f454c460201", z_n30_auxv), Some((Some(4096), Some(100))));
+
+        // 2) 64 位小端 64K 页内核 (如 ARM64 64K 页): 精确解出 65536, 绝不硬编码 4096.
+        let z_64k_auxv = concat!(
+            "0600000000000000", "0000010000000000", // AT_PAGESZ = 65536
+            "1100000000000000", "6400000000000000", // AT_CLKTCK = 100
+            "0000000000000000", "0000000000000000", // AT_NULL
+        );
+        assert_eq!(parse_elf_auxv("7f454c460201", z_64k_auxv), Some((Some(65536), Some(100))));
+
+        // 3) 32 位小端 ARMv7 与 32 位大端 MIPS (老款 OpenWrt 路由常见架构).
+        let z_arm32_auxv = "060000000010000011000000640000000000000000000000";
+        assert_eq!(parse_elf_auxv("7f454c460101", z_arm32_auxv), Some((Some(4096), Some(100))));
+        let z_mips32_be_auxv = "000000060000100000000011000000640000000000000000";
+        assert_eq!(parse_elf_auxv("7f454c460102", z_mips32_be_auxv), Some((Some(4096), Some(100))));
+
+        // 4) 非法 ELF 头、奇数 hex、非法页大小安全拒绝.
+        assert_eq!(parse_elf_auxv("000000000201", z_n30_auxv), None);
+        assert_eq!(parse_elf_auxv("7f454c460301", z_n30_auxv), None);
+        assert_eq!(parse_elf_auxv("7f454c460203", z_n30_auxv), None);
+        assert_eq!(parse_elf_auxv("7f454c460201", "060"), None);
+        let z_bad_ps = "0600000000000000c80000000000000000000000000000000000000000000000"; // 200 非 2 的幂且 <4096
+        assert_eq!(parse_elf_auxv("7f454c460201", z_bad_ps), Some((None, None)));
+
+        // 5) 启动段解码 + 采样帧默认参数回退 (模拟无 getconf 与无 smaps 的 N30 Pro 完整流).
+        let z_startup = format!(
+            "HIPSSH_ELF\t7f454c460201\nHIPSSH_AUXV\t{z_n30_auxv}\nHIPSSH_PAGE_SIZE\t\nHIPSSH_CLK_TCK\t\n"
+        );
+        let (z_ps, z_ct) = parse_monitor_startup_params(&z_startup);
+        assert_eq!((z_ps, z_ct), (4096, 100));
+        let z_frame = concat!(
+            "HIPSSH_PROC_BEGIN\n",
+            "C\t1\t10\t20\t1\t512\tprocd\n",
+            "HIPSSH_PROC_END\t0\n",
+            "HIPSSH_PAGE_SIZE\t\n",
+            "HIPSSH_CLK_TCK\t\n",
+            "HIPSSH_UPTIME\t100.00\n",
+            "cpu  100 0 50 850 0 0 0 0 0 0\n",
+            "cpu0 100 0 50 850 0 0 0 0 0 0\n",
+            "MemTotal:        500000 kB\n",
+            "MemAvailable:    250000 kB\n",
+            "HIPSSH_NET_BEGIN\n",
+            "  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n",
+            "HIPSSH_NET_END\n",
+        );
+        let z_parsed = parse_proc_sample_with_defaults(z_frame, z_ps, z_ct).unwrap();
+        assert!(z_parsed.has_processes);
+        assert_eq!(z_parsed.processes.len(), 1);
+        assert_eq!(z_parsed.processes[0].name, "procd");
+        assert_eq!(z_parsed.processes[0].rss_bytes, 512 * 4096);
+    }
+
+    #[test]
+    fn interface_topology_dedup_via_sysfs_lower_and_virtual_filters() {
+        for l_virt in [
+            "eth0.1", "eth0.2", "wan.100", "pppoe-wan", "ppp0", "ifb4eth0", "ifb0",
+            "sit0", "gre0", "ip6tnl0", "dummy0",
+            "zt1234", "mihomo", "Meta", "sing-tun", "br-lan",
+        ] {
+            assert!(is_virtual_interface(l_virt), "应识别为虚拟叠加网卡: {l_virt}");
+        }
+        for l_phys in [
+            "eth0", "eth1", "ens3", "ens33", "enp1s0", "eno1", "em1",
+            "wlan0", "phy0-ap0", "ra0", "rax0", "lan1", "lan4", "wan", "venet0", "bond0",
+        ] {
+            assert!(!is_virtual_interface(l_phys), "不应按名称黑名单误杀常规网卡: {l_phys}");
+        }
+
+        // 真实旁路由 N30 Pro 拓扑: lan1..lan4 依附 eth0, br-wan 依附 eth1+lan4, br-lan 依附 lan1..lan3+rax0;
+        // 外加独立物理 Wi-Fi 口 rax0 与仅依赖缺失下层的独立口 eth2 (不得误判为依附口).
+        let z_frame1 = concat!(
+            "cpu  100 0 50 850 0 0 0 0 0 0\n",
+            "MemTotal:        500000 kB\n",
+            "MemAvailable:    250000 kB\n",
+            "HIPSSH_NET_BEGIN\n",
+            "  lan4: 1000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0\n",
+            "  eth0: 1000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0\n",
+            "  eth1: 500 5 0 0 0 0 0 0 600 5 0 0 0 0 0 0\n",
+            "  rax0: 200 2 0 0 0 0 0 0 300 2 0 0 0 0 0 0\n",
+            "  br-wan: 1500 15 0 0 0 0 0 0 2600 15 0 0 0 0 0 0\n",
+            "  br-lan: 200 2 0 0 0 0 0 0 300 2 0 0 0 0 0 0\n",
+            "  bond0: 1500 15 0 0 0 0 0 0 2600 15 0 0 0 0 0 0\n",
+            "  eth2: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n",
+            "HIPSSH_NET_LOWER\tlan4/lower_eth0\n",
+            "HIPSSH_NET_LOWER\tbr-wan/lower_eth1\n",
+            "HIPSSH_NET_LOWER\tbr-wan/lower_lan4\n",
+            "HIPSSH_NET_LOWER\tbr-lan/lower_rax0\n",
+            "HIPSSH_NET_LOWER\tbond0/lower_eth0\n",
+            "HIPSSH_NET_LOWER\tbond0/lower_eth1\n",
+            "HIPSSH_NET_LOWER\teth2/lower_missing0\n",
+            "HIPSSH_NET_END\n",
+        );
+        let z_frame2 = concat!(
+            "cpu  120 0 60 920 0 0 0 0 0 0\n",
+            "MemTotal:        500000 kB\n",
+            "MemAvailable:    250000 kB\n",
+            "HIPSSH_NET_BEGIN\n",
+            "  lan4: 5000 50 0 0 0 0 0 0 8000 50 0 0 0 0 0 0\n",
+            "  eth0: 5000 50 0 0 0 0 0 0 8000 50 0 0 0 0 0 0\n",
+            "  eth1: 1500 15 0 0 0 0 0 0 1600 15 0 0 0 0 0 0\n",
+            "  rax0: 700 7 0 0 0 0 0 0 900 7 0 0 0 0 0 0\n",
+            "  br-wan: 6500 65 0 0 0 0 0 0 9600 65 0 0 0 0 0 0\n",
+            "  br-lan: 700 7 0 0 0 0 0 0 900 7 0 0 0 0 0 0\n",
+            "  bond0: 6500 65 0 0 0 0 0 0 9600 65 0 0 0 0 0 0\n",
+            "  eth2: 300 3 0 0 0 0 0 0 400 3 0 0 0 0 0 0\n",
+            "HIPSSH_NET_LOWER\tlan4/lower_eth0\n",
+            "HIPSSH_NET_LOWER\tbr-wan/lower_eth1\n",
+            "HIPSSH_NET_LOWER\tbr-wan/lower_lan4\n",
+            "HIPSSH_NET_LOWER\tbr-lan/lower_rax0\n",
+            "HIPSSH_NET_LOWER\tbond0/lower_eth0\n",
+            "HIPSSH_NET_LOWER\tbond0/lower_eth1\n",
+            "HIPSSH_NET_LOWER\teth2/lower_missing0\n",
+            "HIPSSH_NET_END\n",
+        );
+        let z_s1 = parse_proc_sample(z_frame1).unwrap();
+        let z_s2 = parse_proc_sample(z_frame2).unwrap();
+        // 主网卡 eth0/eth1/rax0/eth2 排在依附口 lan4/bond0 与虚拟口 br-* 之前.
+        let z_names: Vec<&str> = z_s2.interfaces.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(&z_names[..4], &["eth0", "eth1", "rax0", "eth2"]);
+        assert!(z_s2.interfaces.iter().find(|c| c.name == "lan4").unwrap().layered);
+        assert!(z_s2.interfaces.iter().find(|c| c.name == "bond0").unwrap().layered);
+        assert!(!z_s2.interfaces.iter().find(|c| c.name == "eth2").unwrap().layered);
+
+        let z_old_map: HashMap<&str, &InterfaceSample> = z_s1
+            .interfaces
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let (z_ifaces, z_rx, z_tx) = build_interface_metrics(&z_s2.interfaces, &z_old_map, 1.0);
+        assert_eq!(z_ifaces.len(), 8, "所有接口均须保留在下拉列表供用户单选");
+        // 只汇总 eth0 (4000/6000) + eth1 (1000/1000) + rax0 (500/600) + eth2 (200/300) = (5700, 7900), 不重复叠加 lan4/br-wan/br-lan/bond0.
+        assert_eq!((z_rx, z_tx), (5700, 7900));
+        // 单独查看 lan4 时仍显示其完整真实速率 (4000, 6000).
+        let z_lan4 = z_ifaces.iter().find(|c| c.name == "lan4").unwrap();
+        assert_eq!((z_lan4.rx_bytes_per_sec, z_lan4.tx_bytes_per_sec), (4000, 6000));
+    }
+
+    #[test]
+    fn sftp_subsystem_unavailable_is_not_retryable_and_distinct_from_closed() {
+        let z_unavail = anyhow::Error::new(SftpError::SubsystemUnavailable(
+            "服务器未安装 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)".into(),
+        ))
+        .context("初始化 SFTP 通道失败");
+        assert!(is_sftp_subsystem_unavailable(&z_unavail));
+        assert!(!is_transfer_retryable(&z_unavail), "无 SFTP 服务属于永久不可重试错误");
+        assert!(!is_browse_retryable(&z_unavail), "无 SFTP 服务不得触发外层目录浏览重试");
+
+        let z_closed = anyhow::Error::new(SftpError::Closed).context("初始化 SFTP 通道失败");
+        assert!(!is_sftp_subsystem_unavailable(&z_closed));
+        assert!(is_transfer_retryable(&z_closed), "普通 SFTP 通道中断必须保持可重试");
+        assert!(is_browse_retryable(&z_closed), "普通 SFTP 通道中断必须保持目录浏览可重试");
     }
 }

@@ -2393,7 +2393,11 @@ impl TransferPool {
                     self.remove_dead_link(meta.link_id);
                     return Ok(OpenOutcome::RetryDeadLink);
                 }
-                self.mark_link_suspect(meta.link_id);
+                if super::sftp::is_sftp_subsystem_unavailable(&err) {
+                    self.remove_unused_link_gracefully(meta.link_id);
+                } else {
+                    self.mark_link_suspect(meta.link_id);
+                }
                 Err(err)
             }
             Err(_) => {
@@ -2848,6 +2852,31 @@ impl TransferPool {
         abort_all(to_abort);
         force_close_all(to_close);
         self.shared.state_notify.notify_waiters();
+    }
+
+    // 服务端缺少 SFTP 子系统时移除尚未承载任何通道的独立专连并礼貌断开, 避免遗留常驻僵尸 slots[0].
+    fn remove_unused_link_gracefully(&self, link_id: u64) {
+        let mut to_close = Vec::new();
+        {
+            let mut inner = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = inner.slots.iter().position(|s| {
+                s.meta.link_id == link_id
+                    && s.in_use_total() == 0
+                    && s.idle_channels.is_empty()
+            }) {
+                let mut slot = inner.slots.remove(pos);
+                slot.retired = true;
+                to_close.push(slot.link);
+            }
+        }
+        if !to_close.is_empty() {
+            graceful_close_all(to_close);
+            self.shared.state_notify.notify_waiters();
+        }
     }
 
     fn retired_error(&self) -> PoolError {
@@ -5275,5 +5304,83 @@ mod tests {
         assert!(!dl.is_shared_bidirectional());
         assert!(!pool.is_link_shared_bidirectional(dl.link_id()));
         drop(dl);
+    }
+
+    #[tokio::test]
+    async fn subsystem_unavailable_removes_unused_dedicated_slot_without_retry_or_suspect() {
+        struct NoSftpLink {
+            meta: PoolLinkMeta,
+            opens: AtomicUsize,
+            graceful_closed: AtomicUsize,
+        }
+
+        impl PoolLinkHandle for NoSftpLink {
+            fn meta(&self) -> &PoolLinkMeta {
+                &self.meta
+            }
+            fn open_sftp(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn SftpClient>, Error>> + Send + '_>> {
+                self.opens.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async {
+                    Err(Error::new(super::super::sftp::SftpError::SubsystemUnavailable(
+                        "服务器未安装 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)".into(),
+                    )))
+                })
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn force_close(&self) {}
+            fn graceful_close(&self) {
+                self.graceful_closed.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        struct NoSftpDialer {
+            link: Arc<NoSftpLink>,
+            dials: AtomicUsize,
+        }
+
+        impl LinkDialer for NoSftpDialer {
+            fn dial_transfer_link(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn PoolLinkHandle>, Error>> + Send + '_>> {
+                self.dials.fetch_add(1, Ordering::AcqRel);
+                let link = Arc::clone(&self.link);
+                Box::pin(async move { Ok(link as Arc<dyn PoolLinkHandle>) })
+            }
+        }
+
+        let link = Arc::new(NoSftpLink {
+            meta: PoolLinkMeta {
+                link_id: 901,
+                via_proxy: false,
+                route_label: "直连",
+                remote_banner: "SSH-2.0-dropbear_2022.83".into(),
+                supports_parallel_upload: false,
+                write_stats: Arc::new(TransferWriteStats::new()),
+                max_channels: 4,
+            },
+            opens: AtomicUsize::new(0),
+            graceful_closed: AtomicUsize::new(0),
+        });
+        let dialer = Arc::new(NoSftpDialer {
+            link: Arc::clone(&link),
+            dials: AtomicUsize::new(0),
+        });
+        let pool = TransferPool::new(dialer.clone());
+        let (_tx, cancel_rx) = watch::channel(false);
+
+        let err = pool
+            .acquire_channel(TransferLane::Upload, &cancel_rx)
+            .await
+            .err()
+            .expect("无 SFTP 服务时申请通道必须报错");
+        assert!(super::super::sftp::is_sftp_subsystem_unavailable(&err));
+        assert_eq!(dialer.dials.load(Ordering::Acquire), 1, "不得重复拨号重试");
+        assert_eq!(link.opens.load(Ordering::Acquire), 1, "不得重复打开 SFTP 通道");
+        assert_eq!(link.graceful_closed.load(Ordering::Acquire), 1, "不可用专连应立即礼貌关闭");
+        assert!(!pool.has_dedicated_links(), "不得在 slots[0] 遗留常驻僵尸专连");
     }
 }

@@ -58,7 +58,7 @@ pub use resume::{
 };
 pub use sftp::{
     DEFAULT_HANDSHAKE_TIMEOUT, RusshSftpV3, SftpAttrs, SftpClient, SftpDirEntry, SftpError,
-    SftpHandle, SftpLimits, SftpOpenFlags, SftpStatusCode,
+    SftpHandle, SftpLimits, SftpOpenFlags, SftpStatusCode, is_sftp_subsystem_unavailable,
 };
 pub use telemetry::{
     CancellationToken, ProgressCallback, ProgressSink, ProgressUpdate, ReportPublishCallback,
@@ -66,7 +66,7 @@ pub use telemetry::{
 };
 pub use transport::{
     LinkRole, LinkTrafficObserver, LinkTrafficState, PreparedTcpLink, ProxyRoute, RemoteBannerCell,
-    TransferWriteStats, WriteMetricsSnapshot,
+    TransferWriteStats, WriteMetricsSnapshot, is_dropbear_banner,
 };
 
 /// 单会话上传通道在途写块并发信号量上限 (防止多并发上传同时把高延迟链路内存打满).

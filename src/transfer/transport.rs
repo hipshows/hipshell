@@ -918,6 +918,16 @@ impl RemoteBannerCell {
     pub fn supports_parallel_upload(&self) -> bool {
         supports_parallel_upload_banner(self.as_str())
     }
+
+    pub fn is_dropbear(&self) -> bool {
+        is_dropbear_banner(self.as_str())
+    }
+}
+
+// 识别嵌入式/软路由常见的 Dropbear SSH 服务端 Banner (如 SSH-2.0-dropbear_2022.83),
+// 供连接池按服务端能力温和收敛并发专连数, 不影响常规 OpenSSH 服务器.
+pub fn is_dropbear_banner(banner: &str) -> bool {
+    banner.to_ascii_lowercase().contains("dropbear")
 }
 
 // 多连接并行上传 (OpenWriterAt) 对端 Banner 白名单校验:
@@ -1873,5 +1883,19 @@ mod tests {
         }
         transfer_link.force_shutdown();
         accept_task.await.expect("接收任务异常");
+    }
+
+    #[test]
+    fn dropbear_banner_detection_isolates_from_openssh() {
+        assert!(is_dropbear_banner("SSH-2.0-dropbear_2022.83"));
+        assert!(is_dropbear_banner("SSH-2.0-Dropbear_2024.85"));
+        assert!(!is_dropbear_banner("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13"));
+        assert!(!is_dropbear_banner(""));
+
+        let cell = RemoteBannerCell::new();
+        assert!(!cell.is_dropbear());
+        cell.record_raw(b"SSH-2.0-dropbear_2022.83\r\n");
+        assert!(cell.is_dropbear());
+        assert!(!cell.supports_parallel_upload());
     }
 }

@@ -733,6 +733,8 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     // 传输、SFTP、文件操作与命令
     ("打开 SFTP 通道失败", "Failed to open SFTP channel"),
     ("服务器拒绝启动 SFTP 子系统", "Server refused to start SFTP subsystem"),
+    ("服务器未启用 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)", "SFTP service is disabled on server (e.g. install openssh-sftp-server on OpenWrt)"),
+    ("服务器未安装 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)", "SFTP service is not installed on server (e.g. install openssh-sftp-server on OpenWrt)"),
     ("启动 SFTP 时通道已关闭", "Channel closed while starting SFTP"),
     ("SFTP 写入 60 秒无进展", "SFTP write stalled for 60s"),
     ("SFTP 关闭 60 秒无进展", "SFTP close stalled for 60s"),
@@ -943,13 +945,17 @@ const ZH_TO_EN: &[(&str, &str)] = &[
     ("远程命令超时", "Remote command timed out"),
     ("打开命令通道失败", "Failed to open command channel"),
     ("命令通道已关闭, 未收到退出码", "Command channel closed without exit code"),
+    // 较长复合错误须排在短串「命令执行失败」之前, 防止英文替换被子串提前截断.
+    ("服务器没有可用的 GNU date/Python 3 批量转换或命令执行失败", "Server lacks GNU date/Python 3 or command failed"),
+    ("服务器没有可用的时间查询命令或命令执行失败", "Server lacks a supported time command or command failed"),
     ("命令执行失败", "Command failed"),
     ("命令为空、含 NUL 或超过 8 KiB", "Command is empty, contains NUL, or exceeds 8 KiB"),
     ("命令为空或超过 16 KiB", "Command is empty or exceeds 16 KiB"),
     // 时区与监控
     ("服务器时区查询失败, 修改时间按 UTC 显示: ", "Failed to query server timezone; showing UTC times: "),
-    ("服务器没有可用的 GNU date/Python 3 批量转换或命令执行失败", "Server lacks GNU date/Python 3 or command failed"),
     ("服务器时区名称无效", "Invalid server timezone"),
+    ("服务器时间行无效", "Invalid server time entry"),
+    ("服务器时间戳无效", "Invalid server timestamp"),
     ("服务器时间格式无效", "Invalid server time format"),
     ("服务器时间缺少有效UTC偏移", "Server time missing valid UTC offset"),
     ("服务器时间戳重复或超出请求范围", "Duplicate or out-of-range server timestamps"),
@@ -1272,6 +1278,11 @@ mod tests {
             "打开命令通道失败",
             "目录批量传输因链路中断暂停",
             "等待上传流控配额超时",
+            "服务器没有可用的时间查询命令或命令执行失败",
+            "服务器时间行无效",
+            "服务器时间戳无效",
+            "服务器未启用 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)",
+            "服务器未安装 SFTP 服务 (如 OpenWrt 可安装 openssh-sftp-server)",
         ] {
             let l_en = localize_error(l_msg);
             assert!(!has_cjk(&l_en), "英文模式错误信息不应残留中文: {l_msg} -> {l_en}");
